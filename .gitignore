@@ -219,3 +219,6 @@ gradio_outputs/
 gradio_outputs_voicedesign/
 outputs/
 data/
+
+script_output/
+script.txt
