@@ -1,3 +1,7 @@
+"""Optimizers and learning-rate schedules of training: AdamW, or Muon for the matrix
+parameters with AdamW for the rest, each with a separate learning rate for the
+pretrained text backbones."""
+
 from __future__ import annotations
 
 import math
@@ -82,45 +86,32 @@ class ScalarLRScheduler:
 
 
 def _use_weight_decay(name: str, p: torch.nn.Parameter) -> bool:
-    """
-    Approximate Echo/JAX no-decay mask semantics for PyTorch modules.
-
-    Flax side no-decay keys include:
-      bias, scale, weight, gate, shift, freqs, phases, out_proj,
-      adaln_rank_shift, adaln_rank_scale, adaln_rank_gate.
-
-    In PyTorch:
-    - keep all `.bias` no-decay,
-    - map Flax `weight` mostly to normalization weights (`*norm*.weight`),
-    - apply token-based exclusions for AdaLN / out-proj / freq-phase terms.
-    """
+    """No weight decay for biases, normalization weights, AdaLN shift/scale/gate and
+    output projections."""
     lname = name.lower()
 
     if lname.endswith(".bias"):
         return False
 
-    # Flax `weight` token mostly corresponds to norm weights in this model family.
     if lname.endswith(".weight") and "norm" in lname:
         return False
 
-    # Echo Flax wd_mask matches exact keys. In this PyTorch model the closest
-    # equivalent is to restrict shift/scale/gate exclusions to AdaLN modules.
     if (".attention_adaln." in lname or ".mlp_adaln." in lname) and any(
-        token in lname for token in ("shift", "scale", "gate", "adaln_rank_")
+        token in lname for token in ("shift", "scale", "gate")
     ):
         return False
 
     if "out_proj" in lname:
         return False
 
-    if "freqs" in lname or "phases" in lname:
-        return False
-
     return True
 
 
 def _is_pretrained_text_backbone_parameter(name: str) -> bool:
-    return name.startswith("pretrained_text_backbone.") or (".pretrained_text_backbone." in name)
+    return any(
+        name.startswith(prefix + ".") or ("." + prefix + "." in name)
+        for prefix in ("pretrained_text_backbone", "pretrained_caption_backbone")
+    )
 
 
 def _partition_adamw_params(
@@ -250,6 +241,13 @@ def _append_param_group(
 
 
 def build_optimizer(model: torch.nn.Module, cfg: TrainConfig):
+    """Build the optimizer of ``cfg.optimizer`` over the trainable parameters of ``model``.
+
+    Parameters are grouped by weight decay (see ``_use_weight_decay``) and by whether
+    they belong to a pretrained text backbone, which trains at
+    ``pretrained_text_encoder_learning_rate``. The groups and the parameters inside them
+    follow ``named_parameters()`` order; saved optimizer state is matched by position.
+    """
     opt_name = cfg.optimizer.lower()
     pretrained_opt_name = cfg.pretrained_text_encoder_optimizer.lower()
     if pretrained_opt_name not in {"adamw", "muon"}:
@@ -258,9 +256,7 @@ def build_optimizer(model: torch.nn.Module, cfg: TrainConfig):
             f"got {cfg.pretrained_text_encoder_optimizer!r}"
         )
     if pretrained_opt_name == "muon" and opt_name != "muon":
-        raise ValueError(
-            "pretrained_text_encoder_optimizer='muon' requires optimizer='muon'."
-        )
+        raise ValueError("pretrained_text_encoder_optimizer='muon' requires optimizer='muon'.")
     if opt_name == "adamw":
         decay, no_decay, pretrained_decay, pretrained_no_decay = _partition_adamw_params(model)
         param_groups: list[dict] = []
@@ -410,6 +406,11 @@ def build_scheduler(
     optimizer,
     cfg: TrainConfig,
 ):
+    """The schedule of ``cfg.lr_scheduler``, or None for a constant learning rate.
+
+    ``cosine``: linear warmup, then cosine decay to ``min_lr_scale`` at ``max_steps``.
+    ``wsd``: warmup, ``stable_steps`` at the full rate, then the same cosine decay.
+    """
     sched_name = cfg.lr_scheduler.lower()
     if sched_name == "none":
         return None
@@ -442,10 +443,13 @@ def build_scheduler(
 
 
 def current_lr(optimizer) -> float:
+    """Learning rate of the first parameter group (the main one)."""
     return float(optimizer.param_groups[0]["lr"])
 
 
 def current_pretrained_text_encoder_lr(optimizer) -> float | None:
+    """Learning rate of the pretrained text backbones, or None when no trainable
+    parameter belongs to them."""
     for group in optimizer.param_groups:
         if str(group.get("group_name", "")).startswith("pretrained_text_encoder_"):
             return float(group["lr"])

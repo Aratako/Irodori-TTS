@@ -1,26 +1,26 @@
-"""Attention dispatch helpers.
+"""Masked self-attention dispatch for the reference and preceding-audio encoders.
 
 Boolean key-padding masks make ``F.scaled_dot_product_attention`` ineligible for
 the FlashAttention backend, so masked attention silently falls back to slower
 kernels. This module routes masked attention to FlashAttention-3 varlen kernels
 when available (Hopper+, fp16/bf16) and otherwise to SDPA with a cuDNN-first
 backend priority, which is markedly faster than the default dispatch for
-bool-masked inputs.
+bool-masked inputs. The diffusion blocks do not use it: condition dropout leaves
+holes in their key masks.
 
 All helpers take tensors in (B, S, H, D) layout.
 
-Invariant: key-padding masks in this codebase are prefix-contiguous (right
-padding). The FA3 ``seqused`` paths rely on that invariant; callers must not
-pass masks with holes.
+Invariant: key-padding masks passed here are prefix-contiguous (right padding).
+The FA3 ``seqused`` path relies on that invariant; callers must not pass masks
+with holes.
 
-Set ``IRODORI_ATTENTION_BACKEND=sdpa`` to disable the FA3 paths at runtime.
+Set ``IRODORI_ATTENTION_BACKEND=sdpa`` to disable the FA3 path at runtime.
 Set ``IRODORI_SDPA_CUDNN=0`` to drop cuDNN from the SDPA priority.
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
@@ -78,27 +78,19 @@ def _fa3_device_ok(device: torch.device) -> bool:
     ok = _fa3_device_ok_cache.get(index)
     if ok is None:
         major, _ = torch.cuda.get_device_capability(index)
-        ok = major >= _FA3_MIN_COMPUTE_CAPABILITY and _fa3_probe(
-            torch.device("cuda", index)
-        )
+        ok = major >= _FA3_MIN_COMPUTE_CAPABILITY and _fa3_probe(torch.device("cuda", index))
         _fa3_device_ok_cache[index] = ok
     return ok
 
 
 def fa3_usable(device: torch.device, dtype: torch.dtype) -> bool:
+    """Whether the FlashAttention-3 varlen kernel can run for this device and dtype."""
     return (
         _fa3_varlen_func is not None
         and not _fa3_disabled()
         and dtype in _FA3_DTYPES
         and _fa3_device_ok(device)
     )
-
-
-def effective_attention_dtype(x: torch.Tensor) -> torch.dtype:
-    """Dtype attention inputs will have after autocast, if it is active."""
-    if x.is_cuda and torch.is_autocast_enabled("cuda"):
-        return torch.get_autocast_dtype("cuda")
-    return x.dtype
 
 
 def _fa3(q, k, v, cu_q, cu_k, max_q, max_k, *, seqused_q=None, seqused_k=None):
@@ -170,8 +162,8 @@ def prefix_key_mask_attention(
 
     Output matches SDPA-with-bool-mask semantics on valid rows. Padding rows
     are zeroed on the FA3 path (SDPA leaves finite garbage there); rows whose
-    mask is entirely False yield zeros on both paths, matching the efficient
-    backend's behavior the previous implementation relied on.
+    mask is entirely False yield zeros on both paths, provided their inputs are
+    zero, which the callers guarantee.
     """
     if key_mask is None:
         # No mask: the default dispatch already picks FlashAttention.
@@ -212,89 +204,3 @@ def prefix_key_mask_attention(
     safe_mask = key_mask.clone()
     safe_mask[:, 0] |= ~key_mask.any(dim=1)
     return masked_sdpa(q, k, v, safe_mask[:, None, None, :])
-
-
-@dataclass
-class ContextAttentionPlan:
-    """
-    Precomputed packing info for attention over concatenated context segments.
-
-    The concatenated key mask is not prefix-contiguous (each segment is padded
-    independently), so the FA3 path gathers valid keys into a packed layout.
-    Build the plan once per forward and reuse it across blocks: constructing
-    ``pack_index`` requires a device sync.
-    """
-
-    kv_mask: torch.Tensor  # (B, S_kv) bool, concatenated segment masks
-    query_len: int
-    use_fa3: bool
-    pack_index: torch.Tensor | None = None  # (N_valid,) into flattened (B * S_kv)
-    cu_seqlens_q: torch.Tensor | None = None
-    cu_seqlens_k: torch.Tensor | None = None
-    max_seqlen_k: int = 0
-
-
-def build_context_attention_plan(
-    segment_masks: list[torch.Tensor],
-    *,
-    query_len: int,
-    attention_dtype: torch.dtype,
-) -> ContextAttentionPlan:
-    kv_mask = segment_masks[0] if len(segment_masks) == 1 else torch.cat(segment_masks, dim=1)
-    device = kv_mask.device
-    if not fa3_usable(device, attention_dtype):
-        return ContextAttentionPlan(kv_mask=kv_mask, query_len=int(query_len), use_fa3=False)
-    bsz = kv_mask.shape[0]
-    pack_index = torch.nonzero(kv_mask.reshape(-1), as_tuple=False).flatten()
-    kv_lens = kv_mask.sum(dim=1, dtype=torch.int32)
-    cu_k = F.pad(torch.cumsum(kv_lens, dim=0, dtype=torch.int32), (1, 0))
-    return ContextAttentionPlan(
-        kv_mask=kv_mask,
-        query_len=int(query_len),
-        use_fa3=True,
-        pack_index=pack_index,
-        cu_seqlens_q=_fixed_stride_cu_seqlens(bsz, int(query_len), device),
-        cu_seqlens_k=cu_k,
-        max_seqlen_k=int(kv_lens.max()),
-    )
-
-
-def context_attention(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    plan: ContextAttentionPlan,
-) -> torch.Tensor:
-    """
-    Attention of q over concatenated (and independently padded) kv segments.
-
-    q: (B, S_q, H, D); k, v: (B, S_kv, H, D). All query rows are computed,
-    matching SDPA behavior (padding query rows hold garbage either way and are
-    masked downstream). Every kv row must have at least one valid key, which
-    holds because the self segment always contains valid tokens.
-    """
-    if (
-        plan.use_fa3
-        and fa3_usable(q.device, q.dtype)
-        and k.dtype == q.dtype
-        and v.dtype == q.dtype
-    ):
-        bsz, sq, heads, head_dim = q.shape
-        if sq != plan.query_len:
-            raise ValueError(
-                f"context plan was built for query_len={plan.query_len}, got {sq}"
-            )
-        skv = k.shape[1]
-        k_packed = k.reshape(bsz * skv, heads, head_dim).index_select(0, plan.pack_index)
-        v_packed = v.reshape(bsz * skv, heads, head_dim).index_select(0, plan.pack_index)
-        out = _fa3(
-            q.reshape(bsz * sq, heads, head_dim),
-            k_packed,
-            v_packed,
-            plan.cu_seqlens_q,
-            plan.cu_seqlens_k,
-            sq,
-            plan.max_seqlen_k,
-        )
-        return out.view(bsz, sq, heads, head_dim)
-    return masked_sdpa(q, k, v, plan.kv_mask[:, None, None, :])

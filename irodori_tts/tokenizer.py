@@ -1,6 +1,36 @@
-from collections.abc import Iterable
+"""The text tokenizer of the model: a Hugging Face tokenizer plus the model's control
+tokens, used for the transcript and for the voice and style captions."""
+
+import copy
+from collections.abc import Sequence
 
 import torch
+from torch.nn.utils.rnn import pad_sequence
+
+from .text_normalization import tag_dropout_text
+
+
+def register_special_tokens(tokenizer, tokens: Sequence[str], *, base_vocab_size: int) -> None:
+    """Append control tokens with stable IDs, or verify an exported tokenizer."""
+    if not tokens:
+        return
+    from tokenizers import AddedToken
+
+    if len(set(tokens)) != len(tokens) or any(not isinstance(t, str) or not t for t in tokens):
+        raise ValueError("Special tokens must be unique nonempty strings")
+    if len(tokenizer) not in (base_vocab_size, base_vocab_size + len(tokens)):
+        raise ValueError(
+            "Tokenizer size does not match the configured base vocabulary and special tokens"
+        )
+    tokenizer.add_special_tokens(
+        {"extra_special_tokens": [AddedToken(t, normalized=False, special=True) for t in tokens]},
+        replace_extra_special_tokens=False,
+    )
+    ids = [tokenizer.convert_tokens_to_ids(t) for t in tokens]
+    if ids != list(range(base_vocab_size, base_vocab_size + len(tokens))):
+        raise ValueError("Special token IDs do not match checkpoint token order/base vocabulary")
+    if len(tokenizer) != base_vocab_size + len(tokens):
+        raise ValueError("Unexpected tokenizer vocabulary after special token registration")
 
 
 class PretrainedTextTokenizer:
@@ -29,11 +59,17 @@ class PretrainedTextTokenizer:
             raise ValueError("Tokenizer has no bos_token_id but add_bos=True.")
         self.rare_token_splitter = None
 
-    def enable_rare_token_split(self) -> None:
-        """Encode without rare long tokens (inference only; see token_split.py)."""
+    def with_rare_token_split(self) -> "PretrainedTextTokenizer":
+        """This tokenizer for reading text at inference, without rare long tokens.
+
+        See token_split.py. The result shares the Hugging Face tokenizer; this object keeps
+        encoding as before (captions, and everything in training).
+        """
         from .token_split import RareTokenSplitter
 
-        self.rare_token_splitter = RareTokenSplitter(self.tokenizer.backend_tokenizer)
+        splitting = copy.copy(self)
+        splitting.rare_token_splitter = RareTokenSplitter(self.tokenizer.backend_tokenizer)
+        return splitting
 
     @classmethod
     def from_pretrained(
@@ -42,7 +78,14 @@ class PretrainedTextTokenizer:
         add_bos: bool = True,
         local_files_only: bool = False,
         revision: str | None = None,
+        special_tokens: Sequence[str] = (),
+        base_vocab_size: int | None = None,
     ) -> "PretrainedTextTokenizer":
+        """Load the tokenizer ``repo_id`` (a Hugging Face repository or a local directory).
+
+        ``special_tokens`` are the model's control tokens, registered after the
+        ``base_vocab_size`` tokens of the tokenizer itself, in the given order.
+        """
         try:
             from transformers import AutoTokenizer
         except ImportError as exc:
@@ -58,6 +101,10 @@ class PretrainedTextTokenizer:
             local_files_only=local_files_only,
             revision=revision,
         )
+        if special_tokens:
+            if base_vocab_size is None:
+                raise ValueError("base_vocab_size is required when registering special tokens")
+            register_special_tokens(tokenizer, special_tokens, base_vocab_size=base_vocab_size)
         return cls(tokenizer=tokenizer, add_bos=add_bos)
 
     @property
@@ -76,6 +123,8 @@ class PretrainedTextTokenizer:
         return int(pad_id)
 
     def encode(self, text: str, add_bos: bool | None = None) -> torch.Tensor:
+        """Token ids of ``text``, (tokens,) int64, without truncation; BOS is prepended if
+        ``add_bos`` (default: the tokenizer's setting) says so."""
         if self.rare_token_splitter is not None:
             token_ids = self.rare_token_splitter.encode(text)
         else:
@@ -88,69 +137,84 @@ class PretrainedTextTokenizer:
             token_ids.insert(0, int(bos_id))
         return torch.tensor(token_ids, dtype=torch.long)
 
-    def batch_encode(
-        self,
-        texts: Iterable[str],
-        max_length: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        texts = list(texts)
-        if not texts:
-            raise ValueError("texts must contain at least one item.")
-        if max_length is None:
-            encoded = [self.encode(t) for t in texts]
-            max_length = max(max(x.numel(), 1) for x in encoded)
-        if max_length <= 0:
-            raise ValueError(f"max_length must be > 0, got {max_length}")
 
-        if self.add_bos:
-            bos_id = self.bos_token_id
-            if bos_id is None:
-                raise ValueError("Tokenizer has no bos_token_id but BOS prepend was requested.")
-            if max_length == 1:
-                batch = torch.full(
-                    (len(texts), 1),
-                    fill_value=int(bos_id),
-                    dtype=torch.long,
-                )
-                mask = torch.ones((len(texts), 1), dtype=torch.bool)
-                return batch, mask
-            body_max_length = max_length - 1
-        else:
-            body_max_length = max_length
+def encode_strict(
+    tokenizer: PretrainedTextTokenizer, texts: Sequence[str], limit: int, name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Token ids (B, S), right-padded, and their mask (B, S) for a batch of strings.
 
-        if self.rare_token_splitter is not None:
-            body_ids = torch.full(
-                (len(texts), body_max_length), self.pad_token_id, dtype=torch.long
+    Nothing is truncated: a row with no token or with more than ``limit`` tokens is an
+    error, reported under ``name``.
+    """
+    if limit <= 0:
+        raise ValueError(f"{name} token limit must be positive")
+    encoded = [tokenizer.encode(text) for text in texts]
+    for row, ids in enumerate(encoded):
+        if ids.numel() == 0 or ids.numel() > limit:
+            raise ValueError(
+                f"{name} row {row}: {ids.numel()} tokens outside [1,{limit}]; truncation is disabled"
             )
-            body_mask = torch.zeros((len(texts), body_max_length), dtype=torch.bool)
-            for row, text in enumerate(texts):
-                ids = self.rare_token_splitter.encode(text)[:body_max_length]
-                body_ids[row, : len(ids)] = torch.tensor(ids, dtype=torch.long)
-                body_mask[row, : len(ids)] = True
-        else:
-            encoded_batch = self.tokenizer(
-                texts,
-                add_special_tokens=False,
-                padding="max_length",
-                truncation=True,
-                max_length=body_max_length,
-                return_tensors="pt",
-                return_attention_mask=True,
+    ids = pad_sequence(encoded, batch_first=True, padding_value=tokenizer.pad_token_id)
+    mask = torch.arange(ids.shape[1])[None] < torch.tensor([len(x) for x in encoded])[:, None]
+    return ids, mask
+
+
+def encode_text_conditions(
+    tokenizer: PretrainedTextTokenizer,
+    texts: Sequence[str],
+    voices: Sequence[str],
+    styles: Sequence[str],
+    *,
+    max_text_len: int,
+    max_voice_len: int,
+    max_style_len: int,
+    caption_tokenizer: PretrainedTextTokenizer | None = None,
+    include_untagged_text: bool = False,
+    tags_already_dropped: Sequence[bool] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Tokenize the text conditions of a batch the way the model is trained on them.
+
+    ``texts`` are the transcripts, ``voices`` and ``styles`` the captions of each row (an
+    empty caption means the row has none). Returns ``text_ids`` / ``text_mask``,
+    ``voice_ids`` / ``voice_mask`` and ``style_ids`` / ``style_mask``: ids (B, S) with
+    their bool masks, on the CPU. A caption is encoded behind its ``"Voice: "`` or
+    ``"Style: "`` prefix, and the mask row of a missing caption is all False. Lengths are
+    checked strictly against the ``max_*_len`` token limits (see :func:`encode_strict`).
+
+    ``caption_tokenizer`` encodes the captions when it is not ``tokenizer`` (inference
+    with rare-token splitting, which applies to reading text only).
+
+    ``include_untagged_text`` adds ``untagged_ids`` / ``untagged_mask``: each transcript
+    with its annotation tags removed, for the tag-drop branch of guidance. The mask row is
+    all False for a transcript without tags, and for rows flagged in
+    ``tags_already_dropped`` (tag dropout has removed the tags from ``texts`` itself).
+    """
+    text_ids, text_mask = encode_strict(tokenizer, texts, max_text_len, "text")
+    out = {"text_ids": text_ids, "text_mask": text_mask}
+    if include_untagged_text:
+        skipped = tags_already_dropped or [False] * len(texts)
+        stripped = [
+            None if skip else tag_dropout_text(text)
+            for text, skip in zip(texts, skipped, strict=True)
+        ]
+        rows = [i for i, text in enumerate(stripped) if text is not None]
+        ids, mask = text_ids[:, :0], text_mask[:, :0]
+        if rows:
+            encoded, valid = encode_strict(
+                tokenizer, [stripped[i] for i in rows], max_text_len, "untagged text"
             )
-            body_ids = encoded_batch["input_ids"].to(dtype=torch.long)
-            body_mask = encoded_batch["attention_mask"].to(dtype=torch.bool)
-
-        if not self.add_bos:
-            return body_ids, body_mask
-
-        batch = torch.full(
-            (len(texts), max_length),
-            fill_value=self.pad_token_id,
-            dtype=torch.long,
+            ids = encoded.new_full((len(texts), encoded.shape[1]), tokenizer.pad_token_id)
+            mask = valid.new_zeros(ids.shape)
+            ids[rows], mask[rows] = encoded, valid
+        out.update(untagged_ids=ids, untagged_mask=mask)
+    caption_tokenizer = caption_tokenizer or tokenizer
+    for name, captions, limit in (
+        ("voice", voices, max_voice_len),
+        ("style", styles, max_style_len),
+    ):
+        ids, mask = encode_strict(
+            caption_tokenizer, [name.title() + ": " + caption for caption in captions], limit, name
         )
-        mask = torch.zeros((len(texts), max_length), dtype=torch.bool)
-        batch[:, 0] = int(self.bos_token_id)
-        mask[:, 0] = True
-        batch[:, 1:] = body_ids
-        mask[:, 1:] = body_mask
-        return batch, mask
+        mask &= torch.tensor([bool(caption.strip()) for caption in captions])[:, None]
+        out[name + "_ids"], out[name + "_mask"] = ids, mask
+    return out

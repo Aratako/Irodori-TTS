@@ -1,3 +1,6 @@
+"""Weight quantization of an exported model with torchao, and the safetensors layout of a
+quantized checkpoint (flattened torchao tensors plus a description in the header)."""
+
 from __future__ import annotations
 
 import importlib.metadata
@@ -111,6 +114,8 @@ def _build_torchao_config(
 
 
 def parse_quantization_metadata(metadata: Mapping[str, str]) -> dict[str, Any] | None:
+    """The quantization description in a safetensors header, validated, or None for a
+    checkpoint that is not quantized."""
     raw = metadata.get(QUANTIZATION_METADATA_KEY)
     if raw is None:
         return None
@@ -122,37 +127,43 @@ def parse_quantization_metadata(metadata: Mapping[str, str]) -> dict[str, Any] |
         raise ValueError("Irodori quantization metadata must be a JSON object.")
     if payload.get("format_version") != QUANTIZATION_FORMAT_VERSION:
         raise ValueError(
-            "Unsupported Irodori quantization format_version="
-            f"{payload.get('format_version')!r}."
+            f"Unsupported Irodori quantization format_version={payload.get('format_version')!r}."
         )
     if payload.get("backend") != QUANTIZATION_BACKEND:
         raise ValueError(f"Unsupported quantization backend={payload.get('backend')!r}.")
     quantization_type = payload.get("quantization_type")
     if quantization_type not in QUANTIZATION_TYPES:
-        raise ValueError(
-            f"Unsupported quantization_type={quantization_type!r}."
-        )
+        raise ValueError(f"Unsupported quantization_type={quantization_type!r}.")
     return payload
 
 
 def is_torchao_quantized_state_dict(state_dict: Mapping[str, torch.Tensor]) -> bool:
+    """Whether any tensor of the state dict is a torchao quantized tensor."""
     return any(type(tensor).__module__.startswith("torchao.") for tensor in state_dict.values())
+
+
+# Transformer stacks whose attention and MLP weights the `core` profile quantizes: the text
+# and caption backbones, the reference (speaker) and prefix latent encoders and the
+# diffusion blocks. tests/test_quantization.py pins the selected modules.
+_CORE_BACKBONE_PREFIXES = (
+    "pretrained_text_backbone.backbone.layers.",
+    "pretrained_caption_backbone.backbone.layers.",
+)
+_CORE_TRANSFORMER_PREFIXES = (
+    "speaker_encoder.blocks.",
+    "prefix_encoder.blocks.",
+    "blocks.",
+)
 
 
 def _core_quantization_filter(module: torch.nn.Module, fqn: str) -> bool:
     if not isinstance(module, torch.nn.Linear):
         return False
-    if fqn.startswith("pretrained_text_backbone.backbone.layers."):
+    if fqn.startswith(_CORE_BACKBONE_PREFIXES):
         return True
-    transformer_prefixes = (
-        "text_encoder.blocks.",
-        "caption_encoder.blocks.",
-        "speaker_encoder.blocks.",
-        "blocks.",
-    )
-    if not fqn.startswith(transformer_prefixes):
+    if not fqn.startswith(_CORE_TRANSFORMER_PREFIXES):
         return False
-    return ".attention." in fqn or ".attn." in fqn or ".mlp." in fqn
+    return ".attention." in fqn or ".mlp." in fqn
 
 
 def _all_linear_filter(module: torch.nn.Module, _fqn: str) -> bool:
@@ -166,6 +177,14 @@ def quantize_model(
     profile: str = "core",
     int4_group_size: int = DEFAULT_INT4_GROUP_SIZE,
 ) -> list[str]:
+    """Quantize the Linear layers of ``model`` that ``profile`` selects, in place; returns
+    the names of the quantized modules.
+
+    ``core`` selects the attention and MLP layers of the text and caption backbones, the
+    reference and prefix latent encoders and the diffusion blocks; projectors, AdaLN, the
+    timestep embedding and the Duration Predictor keep their precision. ``all-linear``
+    selects every Linear layer.
+    """
     normalized_profile = str(profile).strip().lower()
     if normalized_profile not in QUANTIZATION_PROFILES:
         raise ValueError(
@@ -178,11 +197,7 @@ def quantize_model(
     else:
         filter_fn = _all_linear_filter
 
-    selected = [
-        fqn
-        for fqn, module in model.named_modules()
-        if fqn and filter_fn(module, fqn)
-    ]
+    selected = [fqn for fqn, module in model.named_modules() if fqn and filter_fn(module, fqn)]
     if not selected:
         raise ValueError(f"Quantization profile {normalized_profile!r} selected no modules.")
 
@@ -210,18 +225,6 @@ def quantize_model(
     return quantized
 
 
-def quantize_model_int8_weight_only(
-    model: torch.nn.Module,
-    *,
-    profile: str = "core",
-) -> list[str]:
-    return quantize_model(
-        model,
-        quantization_type=QUANTIZATION_TYPE_INT8_WEIGHT_ONLY,
-        profile=profile,
-    )
-
-
 def flatten_quantized_state_dict(
     state_dict: Mapping[str, torch.Tensor],
     *,
@@ -232,6 +235,9 @@ def flatten_quantized_state_dict(
     quantized_modules: int,
     int4_group_size: int = DEFAULT_INT4_GROUP_SIZE,
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Turn the state dict of a quantized model into plain tensors and the safetensors
+    header that describes them: ``base_metadata`` (the header of the source checkpoint)
+    extended by torchao's layout and the quantization description."""
     if not is_torchao_quantized_state_dict(state_dict):
         raise ValueError("State dictionary does not contain torchao quantized tensors.")
     normalized_type = normalize_quantization_type(quantization_type)
@@ -271,6 +277,8 @@ def unflatten_quantized_state_dict(
     *,
     metadata: Mapping[str, str],
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """The inverse of :func:`flatten_quantized_state_dict`: the state dict with torchao
+    tensors restored, and the quantization description."""
     payload = parse_quantization_metadata(metadata)
     if payload is None:
         raise ValueError("Checkpoint has no Irodori quantization metadata.")
@@ -278,8 +286,7 @@ def unflatten_quantized_state_dict(
     state_dict, leftover = unflatten_tensor_state_dict(dict(flattened), dict(metadata))
     if leftover:
         raise ValueError(
-            "TorchAO safetensors deserialization left unexpected tensors: "
-            f"{sorted(leftover)[:8]}"
+            f"TorchAO safetensors deserialization left unexpected tensors: {sorted(leftover)[:8]}"
         )
     if not is_torchao_quantized_state_dict(state_dict):
         raise ValueError("Quantized checkpoint metadata did not reconstruct quantized tensors.")

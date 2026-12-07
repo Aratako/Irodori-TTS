@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+"""Encode the audio of a Hugging Face dataset to codec latents and write the training
+manifest (JSONL) that ``train.py`` reads."""
+
 from __future__ import annotations
 
 import argparse
@@ -167,12 +170,18 @@ def _parse_speaker_columns(items: list[str] | None) -> list[str]:
     return out
 
 
+# Unlike the other per-row failures, a malformed caption list stops the run: it means the
+# column is not in the expected form (a list of strings), which skipping rows would hide.
+_INVALID_CAPTIONS = "invalid_captions"
+
+
 @dataclass
 class _PreparedItem:
     idx: int
     status: str  # "ok", "skip", "error"
     text: str | None = None
-    caption: str | None = None
+    voice_captions: list[str] | None = None
+    style_captions: list[str] | None = None
     wav: torch.Tensor | None = None
     sample_rate: int | None = None
     speaker_id: str | None = None
@@ -191,12 +200,28 @@ def _prepare_example(
     try:
         text = _coerce_text(sample.get(args.text_column, ""))
         if args.text_normalize:
-            text = normalize_text(text)
+            text = normalize_text(text, preserve_tags=True)
         text = text.strip()
-        caption = None
-        if args.caption_column is not None:
-            caption = _coerce_text(sample.get(args.caption_column, ""))
-            caption = caption.strip() or None
+
+        captions = {}
+        for key, column in (
+            ("voice_captions", args.voice_caption_column),
+            ("style_captions", args.style_caption_column),
+        ):
+            # No column, or a row whose value is null or an empty list: no caption.
+            values = None if column is None else sample.get(column)
+            if values is None or values == []:
+                continue
+            if not isinstance(values, list) or any(
+                not isinstance(v, str) or not v.strip() for v in values
+            ):
+                return _PreparedItem(
+                    idx=idx,
+                    status="error",
+                    skip_reason=_INVALID_CAPTIONS,
+                    error=f"{column} must be an array of nonempty strings (or null / empty)",
+                )
+            captions[key] = values
 
         if not text:
             return _PreparedItem(idx=idx, status="skip", skip_reason="empty_text")
@@ -233,16 +258,14 @@ def _prepare_example(
         if args.min_sample_rate > 0 and sr < args.min_sample_rate:
             return _PreparedItem(idx=idx, status="skip", skip_reason="low_sample_rate")
 
-        if args.max_seconds is not None:
-            wav = wav[:, : int(args.max_seconds * sr)]
-            if wav.numel() == 0:
-                return _PreparedItem(idx=idx, status="skip", skip_reason="trimmed_empty")
+        if args.max_seconds is not None and wav.shape[-1] / sr > args.max_seconds:
+            return _PreparedItem(idx=idx, status="skip", skip_reason="overlong_audio")
 
         return _PreparedItem(
             idx=idx,
             status="ok",
             text=text,
-            caption=caption,
+            **captions,
             wav=wav,
             sample_rate=sr,
             speaker_id=speaker_id,
@@ -508,8 +531,9 @@ def _run_worker(
         raise ValueError(f"audio column '{args.audio_column}' not found: {ds.column_names}")
     if args.text_column not in ds.column_names:
         raise ValueError(f"text column '{args.text_column}' not found: {ds.column_names}")
-    if args.caption_column is not None and args.caption_column not in ds.column_names:
-        raise ValueError(f"caption column '{args.caption_column}' not found: {ds.column_names}")
+    for column in (args.voice_caption_column, args.style_caption_column):
+        if column is not None and column not in ds.column_names:
+            raise ValueError(f"Caption column {column!r} not found")
     if args.speaker_columns:
         missing_speaker_columns = [c for c in args.speaker_columns if c not in ds.column_names]
         if missing_speaker_columns:
@@ -582,11 +606,11 @@ def _run_worker(
         skipped_empty = skip_counts.get("empty_text", 0)
         skipped_speaker = skip_counts.get("missing_speaker", 0)
         skipped_low_sr = skip_counts.get("low_sample_rate", 0)
+        skipped_overlong = skip_counts.get("overlong_audio", 0)
         skipped_audio = sum(
             skip_counts.get(k, 0)
             for k in (
                 "audio_decode",
-                "trimmed_empty",
                 "prepare_error",
                 "encode_error",
                 "dataset_iter_error",
@@ -599,6 +623,7 @@ def _run_worker(
             f"skipped_empty={skipped_empty} "
             f"skipped_speaker={skipped_speaker} "
             f"skipped_audio={skipped_audio} skipped_low_sr={skipped_low_sr} "
+            f"skipped_overlong={skipped_overlong} "
             f"skipped_max={skipped_max}"
         )
         if show_progress:
@@ -610,6 +635,7 @@ def _run_worker(
                         + skipped_speaker
                         + skipped_audio
                         + skipped_low_sr
+                        + skipped_overlong
                         + skipped_max
                     ),
                 },
@@ -629,6 +655,8 @@ def _run_worker(
             _log_progress()
             return
         if item.status == "error":
+            if item.skip_reason == _INVALID_CAPTIONS:
+                raise ValueError(f"Row {item.idx}: {item.error}")
             _inc_skip(item.skip_reason or "prepare_error")
             _log_progress()
             return
@@ -640,7 +668,6 @@ def _run_worker(
         wav = item.wav
         sr = item.sample_rate
         text = item.text
-        caption = item.caption
         speaker_id = item.speaker_id
         if wav is None or sr is None or text is None:
             _inc_skip("prepare_error")
@@ -667,8 +694,10 @@ def _run_worker(
             "latent_path": latent_rel,
             "num_frames": int(latent.shape[0]),
         }
-        if caption is not None:
-            payload["caption"] = caption
+        if item.voice_captions is not None:
+            payload["voice_captions"] = item.voice_captions
+        if item.style_captions is not None:
+            payload["style_captions"] = item.style_captions
         if speaker_id is not None:
             payload["speaker_id"] = speaker_id
         out_f.write(json.dumps(payload, ensure_ascii=False) + "\n")
@@ -714,12 +743,12 @@ def _run_worker(
     skipped_empty = skip_counts.get("empty_text", 0)
     skipped_speaker = skip_counts.get("missing_speaker", 0)
     skipped_low_sr = skip_counts.get("low_sample_rate", 0)
+    skipped_overlong = skip_counts.get("overlong_audio", 0)
     skipped_max = skip_counts.get("max_samples_limit", 0)
     skipped_audio = sum(
         skip_counts.get(k, 0)
         for k in (
             "audio_decode",
-            "trimmed_empty",
             "prepare_error",
             "encode_error",
             "dataset_iter_error",
@@ -730,6 +759,7 @@ def _run_worker(
         f"skipped_empty={skipped_empty} "
         f"skipped_speaker={skipped_speaker} "
         f"skipped_audio={skipped_audio} skipped_low_sr={skipped_low_sr} "
+        f"skipped_overlong={skipped_overlong} "
         f"skipped_max={skipped_max} manifest={output_manifest}"
     )
     if skip_counts:
@@ -747,7 +777,8 @@ def main() -> None:
         description=(
             "Precompute DACVAE latents directly from a Hugging Face dataset "
             "(without saving intermediate audio files)."
-        )
+        ),
+        allow_abbrev=False,
     )
     parser.add_argument("--dataset", required=True, help="HF dataset name, e.g. myorg/my_dataset")
     parser.add_argument("--config", default=None, help="HF dataset config/subset")
@@ -774,9 +805,16 @@ def main() -> None:
         ),
     )
     parser.add_argument(
-        "--caption-column",
+        "--voice-caption-column",
         default=None,
-        help="Optional caption/style-control text column name. Output manifest key is always 'caption'.",
+        help="Column with a list of voice (speaker identity) captions per row; a row may "
+        "hold null or an empty list. Without the option the manifest has no voice captions.",
+    )
+    parser.add_argument(
+        "--style-caption-column",
+        default=None,
+        help="Column with a list of style (delivery) captions per row; a row may hold null "
+        "or an empty list. Without the option the manifest has no style captions.",
     )
     parser.add_argument(
         "--speaker-column",
@@ -874,7 +912,7 @@ def main() -> None:
         "--max-seconds",
         type=float,
         default=None,
-        help="Optional trim duration before encode",
+        help="Skip samples longer than this duration in seconds; audio is never truncated",
     )
     parser.add_argument(
         "--max-samples",

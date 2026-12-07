@@ -1,3 +1,5 @@
+"""Progress bar of the training loop."""
+
 from __future__ import annotations
 
 from collections import deque
@@ -8,6 +10,12 @@ from tqdm import tqdm
 
 
 class TrainProgress:
+    """A tqdm bar over optimizer steps with smoothed metrics and throughput.
+
+    With DDP only rank 0 shows a bar unless ``show_all_ranks`` is set. ``write`` prints
+    a log line without breaking the bar.
+    """
+
     def __init__(
         self,
         *,

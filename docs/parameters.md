@@ -1,593 +1,619 @@
-# Irodori-TTS Parameter Guide
-
-This document explains the main inference and training parameters used by Irodori-TTS.
-
-## Version Notes
-
-`main` targets the unified `Aratako/Irodori-TTS-v4.1-Small` release. One checkpoint supports
-text, speaker/reference, and caption conditioning, including multiple reference clips with
-a combined trained limit of 120 seconds.
-
-- v4-Small uses a shared, fine-tuned ModernBERT backbone for text and captions, with separate
-  condition projectors. Its safetensors metadata and bundled tokenizer are sufficient to
-  reconstruct the trained encoder without loading the original ModernBERT weights.
-- v4-Small includes its duration predictor and estimates output length automatically when
-  `--seconds` is omitted.
-- MeanFlow checkpoints are selected automatically from `flow_parameterization` metadata and
-  default to four sampling steps.
-- Released v2/v3 checkpoints remain supported for inference. v2 checkpoints use fixed
-  30-second targets; v3 base and VoiceDesign checkpoints include duration prediction.
-- Legacy v2 VoiceDesign is caption-only. Legacy v3 VoiceDesign and v4-Small support
-  text + speaker/reference + caption conditioning.
-
-## Inference Parameters
-
-### Checkpoint Selection
-
-| Parameter | Default | Notes |
-|-----------|---------|-------|
-| `--checkpoint` | required unless `--hf-checkpoint` is set | Local `.pt` or `.safetensors` checkpoint. Use this for converted local checkpoints or downloaded model files that you want to reference directly. |
-| `--hf-checkpoint` | required unless `--checkpoint` is set | Hugging Face repo id or `repo/subfolder`. The runtime downloads `model.safetensors` and bundled tokenizer assets from the selected location. |
-| `--lora-adapter` | `None` | Optional PEFT LoRA adapter directory loaded dynamically at inference time. The adapter is not merged into the base checkpoint. |
-| `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | DACVAE codec used to encode reference audio and decode generated latents. It should normally match the checkpoint metadata. |
-
-Use either `--checkpoint` or `--hf-checkpoint`, not both.
-
-### Text, Caption, and Reference Conditioning
-
-| Parameter | Default | Notes |
-|-----------|---------|-------|
-| `--text` | required | Text to synthesize. It is tokenized with the checkpoint's text tokenizer. |
-| `--caption` | `None` | Voice and style-control text for v4-Small and other VoiceDesign checkpoints. Ignored or ineffective for checkpoints without caption conditioning. |
-| `--ref-wav` | `None` | Reference waveform used for speaker/style conditioning in speaker-enabled checkpoints, including v4-Small. |
-| `--ref-wavs PATH [PATH ...]` | `None` | Multiple reference waveforms. Each clip is encoded independently, then the raw latents are concatenated in input order and capped by `--max-ref-seconds`. For v4-Small, multiple shorter clips from the same speaker match long-reference training. |
-| `--ref-latent` | `None` | Precomputed reference latent (`.pt`) used instead of encoding `--ref-wav` at inference time. Useful for repeated inference with the same reference. |
-| `--ref-latents PATH [PATH ...]` | `None` | Multiple precomputed reference latents concatenated in input order and then capped by `--max-ref-seconds`. |
-| `--no-ref` | `False` | Disables speaker/reference conditioning for the request. Use this for v4-Small text-only/text+caption-only inference and legacy caption-only checkpoints. |
-| `--ref-embed` | `None` | Speaker Inversion embedding (`.speaker.safetensors`) path. Mutually exclusive with waveform/latent reference options and `--no-ref`. Use the file produced by Speaker Inversion training instead of reference audio. |
-| `--max-ref-seconds` | checkpoint metadata or `30.0` | Caps the reference duration for both waveform and precomputed-latent inputs. When omitted, inference uses the checkpoint's `ref_max_seconds`; v4-Small specifies 120 seconds and checkpoints without metadata fall back to 30 seconds. Set `<=0` only when you intentionally want to disable the cap. |
-| `--ref-normalize-db` | `-16.0` | Loudness target applied to reference audio before DACVAE encode. This normalization was used when training the codec, so keeping the default is recommended. Use `none` only for controlled experiments. |
-| `--ref-ensure-max` | `True` | When loudness normalization is disabled, scales the reference down only if peak amplitude exceeds `1.0`. In normal use, prefer leaving loudness normalization enabled instead of relying on this fallback. |
-| `--max-text-len` | checkpoint metadata or `256` | Maximum text token length. Longer text is truncated. Keeping the checkpoint/training-time setting is recommended. |
-| `--max-caption-len` | checkpoint metadata or `max_text_len` | Maximum caption token length for VoiceDesign checkpoints. Keeping the checkpoint/training-time setting is recommended. |
-
-Reference audio is a conditioning signal, not the generated target. Short, clean
-references may work well, but the more important point is to avoid music, noise, or
-multiple speakers.
-
-For v4-Small long-reference cloning, prefer multiple clean, shorter clips from the same
-speaker. Training formed long references by randomly concatenating short utterances, and the
-reported reference-length evaluation used the same construction. Approximately 30 seconds of
-combined reference audio captured most of the measured speaker-similarity gain. A single
-uninterrupted long recording is accepted, but its benefit has not been evaluated.
-
-The reference options are mutually exclusive: use one of `--ref-wav`, `--ref-wavs`,
-`--ref-latent`, `--ref-latents`, `--ref-embed`, or `--no-ref`. For plural inputs,
-ordering is significant. Clips are concatenated in the order given, and once the combined
-latent reaches the maximum reference length, later clips have no effect.
-
-The checkpoint-aware default gives v4-Small its trained 120-second limit while preserving
-the 30-second fallback for legacy checkpoints without this metadata.
-`convert_checkpoint_to_safetensors.py` copies `ref_max_seconds` from the training checkpoint
-into safetensors inference metadata.
-
-For speaker-conditioned checkpoints, `--ref-latent` is the fastest path when the same
-speaker reference is reused many times.
-
-### Duration Control
-
-| Parameter | Default | Notes |
-|-----------|---------|-------|
-| `--seconds` | `None` | Manual output duration. If set, it always overrides the default duration behavior. |
-| `--duration-scale` | `1.0` | Multiplies the predicted duration when duration prediction is used. Values above `1.0` produce longer audio; values below `1.0` produce shorter audio. |
-| `--length-check` | `off` | `on`: two-pass synthesis for an overlong predicted duration (see below). Also available as "Length Check (two-pass)" in `gradio_app.py`. |
-
-The recommended duration behavior depends on the checkpoint:
-
-- v2 checkpoints, including the v2 VoiceDesign release, were trained with fixed 30-second
-  targets. Setting a different duration is not recommended because it moves inference
-  away from the training setup.
-- v4-Small and the v3 checkpoint families use variable-length targets and an integrated
-  duration predictor. Leaving `--seconds` unset is recommended so the model can choose the
-  duration automatically. Manual `--seconds` remains available for exact control.
-
-When `--seconds` is omitted, the runtime checks whether the loaded checkpoint has
-duration-predictor weights. If it does, the predicted frame count is used and then scaled
-by `--duration-scale`. If it does not, the runtime falls back to 30 seconds.
-
-When the predicted duration is longer than the text needs (often for short sentences, or with
-`--duration-scale` above `1.0`), the model finishes reading at its usual pace and fills the
-rest with words that are not in the text or by reading part of it again. `--length-check on`
-reads from the first pass's attention where the reading ended, and re-synthesizes with the
-same seed at that length when the first pass is at least 10% too long. It applies to RF
-checkpoints with the v4.1-Small architecture, with the default `independent` CFG mode, one
-candidate and without `--seconds`;
-a re-synthesized line takes about twice as long. Details are in
-`irodori_tts/length_check.py`.
-
-### Sampling and Candidate Generation
-
-| Parameter | Default | Notes |
-|-----------|---------|-------|
-| `--num-steps` | `40` (RF), `4` (MeanFlow) | Number of sampling steps. |
-| `--t-schedule-mode` | `linear` | Timestep schedule for RF Euler sampling. Use `sway` to enable Sway Sampling. |
-| `--sway-coeff` | `-1.0` | Sway Sampling coefficient. Negative values allocate more schedule resolution to the noise side. |
-| `--num-candidates` | `1` | Number of candidates generated in one batched sampling pass. Higher values increase VRAM use. |
-| `--decode-mode` | `sequential` | `sequential` decodes candidates one by one and uses less VRAM. `batch` decodes all candidates together and can be faster. |
-| `--seed` | random | Sampling seed. Set it for reproducible results with the same checkpoint and parameters. |
-| `--truncation-factor` | `None` | Scales the initial Gaussian noise before sampling. Values such as `0.8` or `0.9` can reduce variation, but may also reduce expressiveness. |
-| `--rescale-k` / `--rescale-sigma` | `None` | Temporal score rescaling parameters. Set both together or leave both unset. |
-
-`--num-steps` is usually the first quality/speed knob to try. RF checkpoints should start from
-the default before making other changes.
-
-For lower-latency experiments, try Sway Sampling with fewer steps:
-
-```bash
-uv run python infer.py \
-  --hf-checkpoint Aratako/Irodori-TTS-v4.1-Small \
-  --text "こんにちは、私はAIです。これは音声合成のテストです。" \
-  --ref-wav path/to/reference.wav \
-  --num-steps 6 \
-  --t-schedule-mode sway \
-  --sway-coeff -1.0 \
-  --output-wav outputs/sample_sway.wav
-```
-
-### Classifier-Free Guidance
-
-| Parameter | Default | Notes |
-|-----------|---------|-------|
-| `--cfg-scale-text` | `3.0` | Guidance strength for text conditioning. Higher values force the text condition more strongly. |
-| `--cfg-scale-caption` | `3.0` | Guidance strength for caption/style conditioning. Applies to VoiceDesign checkpoints. |
-| `--cfg-scale-speaker` | `5.0` | Guidance strength for reference speaker conditioning. Ignored when speaker conditioning is disabled. |
-| `--cfg-guidance-mode` | `independent` | CFG formulation: `independent`, `joint`, or `alternating`. |
-| `--cfg-scale` | `None` | Deprecated shared override for all enabled CFG scales. Prefer the per-condition scale parameters. |
-| `--cfg-min-t` | `0.5` | Lower timestep bound where CFG is active. |
-| `--cfg-max-t` | `1.0` | Upper timestep bound where CFG is active. |
-
-In `independent` mode, each enabled condition gets its own unconditional branch in a
-single larger batch. This is the most flexible mode for using different text, caption,
-and speaker scales, but the batch size during CFG steps grows with the number of enabled
-conditions, so it can use more VRAM and compute. In NFE terms, it is
-`1 + number_of_enabled_cfg_conditions` during CFG-active steps. Three-branch v4-Small
-inference can enable text, speaker, and caption CFG at the same time.
-`joint` drops all enabled conditions together and expects equal CFG scales; it uses the
-conditional branch plus one joint unconditional branch during CFG steps, so it is 2x
-NFE. `alternating` also uses one unconditional branch per CFG step, so it is 2x NFE,
-but alternates which condition is dropped at each step.
-
-MeanFlow checkpoints do not evaluate runtime CFG branches. Their text, caption, and speaker
-guidance was fused into the teacher target during distillation, so CFG scales, guidance mode,
-and CFG time bounds are ignored. Applying runtime CFG again would change the trained inference
-contract.
-
-Increasing a CFG scale can improve adherence to that condition, but very high values may
-make speech less natural. If pronunciation is weak, try increasing `--cfg-scale-text`
-slightly. If speaker similarity is weak, try `--cfg-scale-speaker` or the speaker K/V
-controls below.
-
-### Speaker K/V Scaling
-
-| Parameter | Default | Notes |
-|-----------|---------|-------|
-| `--speaker-kv-scale` | `None` | Extra scaling applied to speaker context K/V projections. Values above `1.0` can strengthen speaker identity. |
-| `--speaker-kv-min-t` | `0.9` | Applies speaker K/V scaling only while `t >= value`. |
-| `--speaker-kv-max-layers` | `None` | Limits speaker K/V scaling to the first N diffusion layers. |
-
-These parameters are experimental speaker-similarity controls. They are only meaningful
-for speaker-conditioned checkpoints with reference conditioning enabled. If the generated
-voice drifts from the reference, try moderate `--speaker-kv-scale` values before making
-large CFG changes.
-
-### Speaker Inversion
-
-Speaker Inversion trains a compact set of learned tokens that represent a speaker identity.
-At inference, load the resulting `.speaker.safetensors` file with `--ref-embed` instead of
-a reference waveform.
-
-| Parameter | Default | Notes |
-|-----------|---------|-------|
-| `--speaker-uncond-mode` | `mask` | Unconditional speaker formulation for CFG when using `--ref-embed`. `mask`: zero tokens with a false mask (default, lower VRAM). `noise`: Gaussian noise scaled to the standard deviation of the embedding. |
-
-### Devices, Precision, and Compilation
-
-| Parameter | Default | Notes |
-|-----------|---------|-------|
-| `--model-device` | auto | Device for the RF-DiT model, for example `cuda`, `mps`, or `cpu`. |
-| `--codec-device` | auto | Device for DACVAE encode/decode. It can differ from `--model-device`. |
-| `--model-precision` | `fp32` | Model compute precision: `fp32` or `bf16`. |
-| `--codec-precision` | `fp32` | Codec compute precision: `fp32` or `bf16`. |
-| `--compile-model` | `False` | Enables `torch.compile` for core inference methods. First run is slower due to compilation. |
-| `--compile-dynamic` | `False` | Uses `dynamic=True` with `torch.compile`. |
-| `--context-kv-cache` | `True` | Precomputes text/speaker/caption K/V projections for faster sampling. |
-
-For CUDA inference, `bf16` can reduce memory use and improve speed on supported GPUs.
-For CPU or MPS, `fp32` is the safer default. `--compile-model` is most useful when
-running many requests with similar shapes.
-
-When a compatible `flash_attn_interface` installation and GPU kernel are available, masked
-attention uses FlashAttention-3 automatically. Unsupported devices or wheels fall back to PyTorch
-SDPA. Set `IRODORI_ATTENTION_BACKEND=sdpa` to force the fallback for troubleshooting or numerical
-comparisons.
-
-Masked SDPA tries cuDNN first. cuDNN builds an execution plan for each new input shape, so a
-server whose request lengths vary can run faster with `IRODORI_SDPA_CUDNN=0`, which skips cuDNN.
-
-### Tail Trimming and Timings
-
-| Parameter | Default | Notes |
-|-----------|---------|-------|
-| `--trim-tail` | `True` | Trims trailing near-zero latent regions with a flattening heuristic. |
-| `--tail-window-size` | `20` | Window size used by the tail-trimming heuristic. |
-| `--tail-std-threshold` | `0.05` | Standard deviation threshold for tail trimming. |
-| `--tail-mean-threshold` | `0.1` | Mean threshold for tail trimming. |
-| `--show-timings` | `True` | Prints timing breakdowns for major inference stages. |
-
-Tail trimming was mainly introduced for v2 checkpoints, which generate fixed 30-second
-outputs and can leave unused trailing regions after the spoken content. It is less
-important for v4-Small and v3 checkpoints because they predict a more appropriate output
-length.
-If valid audio is being trimmed too aggressively, disable `--trim-tail` first.
-Adjust the tail thresholds only when you need fine control over the trimming heuristic.
-
-## Training Parameters
-
-Training is configured through YAML files with `model` and `train` sections. CLI options
-override YAML values when explicitly provided.
-
-### Data and Checkpoint Flow
-
-| Parameter | Default | Notes |
-|-----------|---------|-------|
-| `--config` | required | YAML file containing the `model` and `train` settings. |
-| `--manifest` | required | JSONL manifest produced by `prepare_manifest.py`. Each row must include `text` and `latent_path`; `speaker_id` and `caption` are optional depending on the model. `caption` may be either a string or a list of strings; list captions are sampled randomly each time the row is loaded. |
-| `--output-dir` | `outputs/irodori_tts` | Directory for checkpoints, trainer state, configs, and logs. |
-| `--init-checkpoint` | `None` | Initializes model weights from a `.pt` or `.safetensors` checkpoint, then starts optimizer/scheduler state from scratch. |
-| `--resume` | `None` | Restores full training state from a training checkpoint. Use `.pt` for full-model runs and checkpoint directories for LoRA runs. |
-
-Use `--init-checkpoint` for fine-tuning from released inference weights. Use `--resume`
-only to continue an interrupted training run.
-
-### Model Config
-
-| Field | Notes |
-|-------|-------|
-| `latent_dim` | DACVAE latent dimension expected by the model. v4-Small and the released v2/v3 checkpoints use `32`. |
-| `latent_patch_size` | Number of latent frames grouped per model token. |
-| `model_dim`, `num_layers`, `num_heads`, `mlp_ratio` | Main diffusion transformer width, depth, attention heads, and MLP expansion. |
-| `text_tokenizer_repo`, `text_vocab_size`, `text_add_bos` | Tokenizer and vocabulary settings for the text encoder. In pretrained mode, the same repository supplies the tokenizer and backbone; `text_vocab_size` is retained for checkpoint compatibility but is not used to build an embedding. |
-| `text_encoder_revision` | Optional Hugging Face revision used for both the tokenizer and pretrained backbone. Pin a commit SHA for reproducible checkpoints. |
-| `text_encoder_type` | `scratch` (default) builds the Irodori text Transformer. `pretrained` initializes a shared, trainable Hugging Face backbone (or only its encoder for encoder-decoder models) and adds a projector into `text_dim`. |
-| `pretrained_projector_type` | Projector used in pretrained mode: `linear` (default) or `residual_mlp`. The latter adds a zero-initialized residual `RMSNorm -> Linear -> SiLU -> Linear` branch around the base Linear mapping. |
-| `pretrained_projector_hidden_ratio`, `pretrained_projector_dropout` | Residual MLP hidden width relative to the condition output dimension and its dropout. Defaults are `2.0` and `0.0`. |
-| `text_dim`, `text_layers`, `text_heads`, `text_mlp_ratio` | Text condition output size and scratch encoder architecture. In pretrained mode only `text_dim` is used (as the projector output size). |
-| `speaker_dim`, `speaker_layers`, `speaker_heads`, `speaker_patch_size`, `speaker_mlp_ratio` | Reference/speaker encoder size. Used when resolved speaker conditioning is enabled. |
-| `use_caption_condition` | Enables the VoiceDesign caption path. |
-| `use_speaker_condition` | Optional explicit speaker-conditioning flag. `null` keeps legacy behavior: caption-free configs enable speaker conditioning, caption-enabled configs disable it. v4-Small explicitly enables it together with caption conditioning. |
-| `caption_*` fields | Caption encoder tokenizer and architecture. When left unset, many fields inherit the corresponding text settings. In pretrained mode the caption tokenizer repository must match the text repository; one backbone is shared while text and caption keep separate trainable projectors. |
-| `timestep_embed_dim`, `adaln_rank`, `norm_eps` | Diffusion conditioning and normalization parameters. |
-| `use_duration_predictor` | Enables integrated duration prediction. |
-| `duration_*` fields | Duration predictor architecture, hidden size, depth, dropout, speaker conditioning, and token-sum initialization. |
-
-Architecture fields should match the checkpoint you initialize from. Changing dimensions,
-layer counts, vocabulary sizes, or conditioning branches usually prevents checkpoint
-loading unless you are intentionally training from scratch or using an upgrade path
-handled by the code.
-
-With `text_encoder_type: pretrained`, the Hugging Face backbone is optimized with the TTS model
-and saved in full for exact resume and inference. Text and caption calls share these weights and
-accumulate gradients into the same backbone. The checkpoint converter embeds the encoder
-architecture config in `model.safetensors` and exports its tokenizer under `tokenizer/`. Inference
-prefers these bundled assets; legacy checkpoints without them continue to resolve their tokenizer
-from `text_tokenizer_repo`.
-
-### Batch Size, Length, and Masking
-
-| Parameter / Field | Default in dataclass | Notes |
-|-------------------|----------------------|-------|
-| `batch_size` / `--batch-size` | `8` | Per-process micro-batch size. In DDP, global batch size is multiplied by world size. |
-| `gradient_accumulation_steps` / `--gradient-accumulation-steps` | `1` | Accumulates gradients over multiple micro-batches before optimizer update. |
-| `max_text_len` / `--max-text-len` | `256` | Maximum token length for text conditioning. |
-| `max_caption_len` / `--max-caption-len` | `None` | Maximum token length for caption conditioning; defaults to `max_text_len`. |
-| `max_latent_steps` / `--max-latent-steps` | `750` | Maximum latent length loaded from each sample. At 25 fps, `750` is about 30 seconds. |
-| `fixed_target_latent_steps` / `--fixed-target-latent-steps` | `750` | If set, all training targets are padded/truncated to this length. Set to `null` in YAML for variable-length training. |
-| `fixed_target_full_mask` / `--fixed-target-full-mask` | `True` | For fixed-length training, includes padded tail positions in the loss mask. |
-| `rf_loss_mode` / `--rf-loss-mode` | `echo` | RF loss normalization. `utterance_mean` averages per utterance and is used by v4-Small and variable-length v3 configs. |
-
-The v2 configs use fixed 30-second targets. v4-Small and the variable-length v3 configs set
-`fixed_target_latent_steps: null`, `fixed_target_full_mask: false`, and
-`rf_loss_mode: utterance_mean` so samples can keep their natural lengths.
-
-### Optimizer and Schedule
-
-| Parameter / Field | Default in dataclass | Notes |
-|-------------------|----------------------|-------|
-| `precision` / `--precision` | `bf16` | Forward-pass compute precision. Weights and optimizer states remain FP32. |
-| `allow_tf32` / `--tf32` | `False` | Enables TF32 CUDA kernels for speed. |
-| `compile_model` / `--compile-model` | `False` | Enables `torch.compile` during training. |
-| `gradient_checkpointing` / `--gradient-checkpointing` | `False` | Enables activation checkpointing on diffusion blocks and, when supported, a trainable pretrained text encoder. Reduces memory usage at the cost of extra compute. |
-| `gradient_checkpointing_store_every` | `0` | With diffusion-block checkpointing enabled, keeps activations for one out of every N blocks to reduce recomputation. `0` checkpoints every block. Configured through YAML. |
-| `optimizer` / `--optimizer` | `muon` | `muon` or `adamw`. |
-| `learning_rate` / `--lr` | `1e-4` | Base learning rate. |
-| `pretrained_text_encoder_learning_rate` / `--pretrained-text-encoder-learning-rate` | `1e-5` | Learning rate for a trainable pretrained text/caption backbone. It receives the same scheduler multiplier as the main LR and should be tuned for the selected backbone. |
-| `pretrained_text_encoder_optimizer` / `--pretrained-text-encoder-optimizer` | `adamw` | Optimizer for pretrained-backbone hidden matrices: `adamw` or `muon`. Muon requires the main `optimizer` to also be `muon`; embeddings, norms, and biases remain on AdamW. |
-| `weight_decay` / `--weight-decay` | `0.01` | Weight decay for optimizer groups that use it. |
-| `adam_beta1`, `adam_beta2`, `adam_eps` | `0.9`, `0.999`, `1e-8` | AdamW hyperparameters. |
-| `muon_momentum` / `--muon-momentum` | `0.95` | Momentum used by Muon. |
-| `lr_scheduler` / `--lr-scheduler` | `none` | `none`, `cosine`, or `wsd`. |
-| `warmup_steps` / `--warmup-steps` | `0` | Number of optimizer steps for LR warmup. |
-| `stable_steps` / `--stable-steps` | `0` | Stable plateau length for the WSD schedule. |
-| `min_lr_scale` / `--min-lr-scale` | `0.1` | Minimum LR multiplier at the end of decay. |
-| `grad_clip_norm` | `1.0` | Gradient clipping norm. Currently configured through YAML. |
-
-The v4-Small and full-training v3 example configs use `optimizer: muon` and
-`lr_scheduler: wsd`.
-When changing effective batch size, revisit the learning rate and warmup length together.
-During full training, pretrained-backbone parameters use dedicated groups with their own learning
-rate. They use AdamW by default. With `pretrained_text_encoder_optimizer: muon`, compatible hidden
-matrices use Muon while embeddings, norms, and biases remain on AdamW. The remaining TTS model
-keeps the selected main optimizer. During LoRA training, PEFT freezes base parameters and saves
-only LoRA weights plus explicitly selected `modules_to_save`; LoRA can therefore also be used with
-a pretrained text encoder.
-
-### Condition Dropout and Timesteps
-
-| Parameter / Field | Default in dataclass | Notes |
-|-------------------|----------------------|-------|
-| `text_condition_dropout` / `--text-condition-dropout` | `0.1` | Probability of replacing text conditioning with the null condition during training. |
-| `caption_condition_dropout` / `--caption-condition-dropout` | `0.1` | Same idea for caption conditioning. |
-| `speaker_condition_dropout` / `--speaker-condition-dropout` | `0.1` | Same idea for speaker/reference conditioning. |
-| `timestep_stratified` / `--timestep-stratified` | `True` | Uses stratified logit-normal timestep sampling. |
-| `timestep_logit_mean`, `timestep_logit_std` | `0.0`, `1.0` | Logit-normal timestep distribution parameters. |
-| `timestep_min`, `timestep_max` | `0.001`, `0.999` | Lower and upper timestep sampling bounds. |
-
-Condition dropout is required for classifier-free guidance to work at inference time.
-Very low dropout can weaken CFG behavior; very high dropout can reduce conditioning
-quality.
-
-### MeanFlow Distillation
-
-Set `train_mode: meanflow_distill` and `model.flow_parameterization: meanflow` to distill a
-compatible RF checkpoint. New runs initialize both teacher and student from `teacher_checkpoint`;
-`--init-checkpoint` is unnecessary. Use `--resume` to continue a MeanFlow training run.
-
-| Parameter / Field | Default in dataclass | Notes |
-|-------------------|----------------------|-------|
-| `teacher_checkpoint` | `None` | Local RF `.pt` or `.safetensors` checkpoint used to initialize the frozen teacher and MeanFlow student. Required for a new distillation run. |
-| `teacher_steps` | `40` | Euler substeps per sampled teacher interval. |
-| `meanflow_anchor_prob` | `0.5` | Probability of a zero-length interval using the analytic RF velocity target. |
-| `meanflow_time_logit_mean` / `meanflow_time_logit_std` | `0.4` / `1.0` | Logit-normal endpoint distribution in Irodori's `t=0` data, `t=1` noise convention. |
-| `meanflow_adaptive_weight_power` / `meanflow_adaptive_weight_eps` | `0.5` / `0.001` | Detached per-utterance adaptive loss weighting. |
-| `meanflow_cfg_text_scale` | `3.0` | Text CFG fused into the teacher trajectory. |
-| `meanflow_cfg_caption_scale` | `4.0` | Caption CFG fused into the teacher trajectory. |
-| `meanflow_cfg_speaker_scale` | `5.0` | Speaker CFG fused into the teacher trajectory. |
-| `meanflow_cfg_min_t` / `meanflow_cfg_max_t` | `0.5` / `1.0` | Teacher timestep range where CFG is active. |
-| `meanflow_teacher_chunk_size` | `8` | Maximum number of non-anchor samples sharing one reusable FP32 teacher KV cache. Smaller values reduce peak VRAM and increase calls. |
-| `meanflow_teacher_branch_batch_size` | `1` | Number of active dropped-condition branches evaluated in one teacher call; valid values are 1–3. |
-| `meanflow_teacher_fuse_base_branch` | `False` | Evaluates the base branch together with the first dropped-condition group. The supplied v4.1 recipe enables it. |
-| `meanflow_compile_teacher` | `False` | Optionally compiles the frozen teacher DiT. Disabled by default because varying packed batch sizes may trigger recompilation. |
-| `meanflow_teacher_device_offset` | `0` | `0` shares each student GPU; a positive offset pairs each local student rank with another visible GPU. |
-
-The supplied `configs/train_v4_small_meanflow.yaml` sets teacher chunk size to `24`, branch batch
-size to `3`, and base-branch fusion to `true`. The table above lists dataclass defaults; the
-[MeanFlow guide](meanflow.md#main-configuration-fields) lists the supplied config values.
-
-MeanFlow trains the entire student DiT, including its interval-length embedding. Condition encoders
-and the duration predictor are frozen. Condition dropout is configurable: the supplied config
-uses `text_condition_dropout: 0.0`, `speaker_condition_dropout: 0.1`, and
-`caption_condition_dropout: 0.1`. Validation uses the same teacher-generated targets and loss
-as training.
-
-On resume, chunk size, branch batch size, compilation, and device placement can change. The
-training code requires the saved teacher checkpoint path, teacher steps, time distribution,
-anchor probability, CFG, loss, and condition-dropout settings to match the current config.
-See the [MeanFlow guide](meanflow.md) for training and inference examples.
-
-### VoiceDesign and Caption Warmup
-
-| Parameter / Field | Default in dataclass | Notes |
-|-------------------|----------------------|-------|
-| `use_caption_condition` | `False` | Model config field that enables caption conditioning. |
-| `use_speaker_condition` | `None` | Explicit speaker branch control. `None` preserves legacy caption-implies-no-speaker behavior. |
-| `caption_warmup` / `--caption-warmup` | `False` | During early training, updates only caption-only parameters. |
-| `caption_warmup_steps` / `--caption-warmup-steps` | `0` | Number of optimizer steps for caption-only warmup. |
-| `pretrained_projector_warmup_steps` / `--pretrained-projector-warmup-steps` | `0` | When upgrading to a pretrained encoder, update only the new text/caption projectors for this many optimizer steps. Afterward the rest of the TTS model and a trainable backbone update normally. |
-
-`caption_warmup` is useful when adapting a base architecture to VoiceDesign because the
-caption branch may need to catch up before normal joint training. `warmup_steps` still
-controls the learning-rate scheduler; `caption_warmup_steps` controls which parameters
-receive gradients during the caption warmup phase.
-
-Pretrained projector warmup is intended for `--init-checkpoint` conversion from a trained
-scratch text encoder. It requires `train_mode: rf` and is incompatible with caption warmup,
-LoRA, duration-only mode, and Speaker Inversion. The old text/caption encoder keys are the
-only checkpoint keys discarded; compatible DiT, speaker, duration, normalization, and
-conditioning parameters must still match and are loaded. Use `--init-checkpoint`, because
-`--resume` expects an already-upgraded checkpoint and optimizer state.
-
-When the pretrained backbone width matches `text_dim`, the new linear projector starts as
-identity. When the dimensions differ, it uses Xavier initialization. The appropriate backbone
-learning rate depends on the selected model and training setup.
-
-`residual_mlp` preserves that base initialization and zero-initializes its final residual
-projection, so its initial output is exactly equal to `linear`. The residual branch is then
-learned during projector-only warmup. Set `pretrained_projector_type: linear` for the
-lower-capacity baseline.
-
-The v4-Small config trains RF and duration losses jointly with text, speaker/reference,
-and caption conditions. Its ModernBERT backbone remains trainable through a dedicated
-AdamW parameter group.
+# Parameter reference
+
+This document lists every setting of Irodori-TTS v5: the three sections of a training
+config, the options of each command-line script, and the fields of the Python inference
+API. Defaults are the values in the code. For what the settings act on, see
+[architecture.md](architecture.md); for how to use them in a training run, see
+[training.md](training.md).
+
+Units used throughout:
+
+- A **frame** is one latent vector of the audio codec. There are 25 frames per second of
+  audio, so 1500 frames are 60 seconds.
+- A **token** is one unit of the text tokenizer. Token limits (`max_*_len`) count tokens,
+  including the BOS token and, for captions, the `Voice: ` / `Style: ` prefix.
+- **Flow time** `t` runs from 1 (pure noise) to 0 (audio). Guidance intervals and timestep
+  settings are expressed in it.
+
+## Where settings live
+
+| Setting | Defined in | Set by |
+| --- | --- | --- |
+| Model architecture | `ModelConfig` | `model` section of the config file |
+| Training windows | `SamplingConfig` | `sampling` section of the config file |
+| Training run | `TrainConfig` | `train` section of the config file, or a `train.py` option |
+| What inference loads | `RuntimeKey` | `infer.py` option, Gradio control, or Python |
+| One utterance to synthesize | `SamplingRequest` | `infer.py` option, Gradio control, or Python |
+
+A config file is YAML with the top-level keys `model`, `train` and `sampling`. All three are
+validated strictly: an unknown key, a key in the wrong section, or a value of the wrong type
+(for example `null` for a number) stops the run with an error that names the key. A key that
+is left out takes the default listed here. `train.py` writes the resolved configuration to
+`config.json` in the output directory; that file can itself be passed to `--config`.
+
+## Model configuration (`model`)
+
+The `model` section fills `ModelConfig` (`irodori_tts/config.py`). It describes the network,
+so it is stored in every checkpoint and a checkpoint can only be loaded into a model with
+the same sizes. The defaults are the Small model; the example configs repeat them
+explicitly. When you fine-tune released weights, copy the `model` section of the matching
+example config and change only `use_duration_predictor` where a training mode asks for it.
+
+### Latents and diffusion transformer
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `latent_dim` | `32` | Values per latent frame. It must equal the latent dimension of the codec; inference refuses a codec that differs. |
+| `model_dim` | `1280` | Width of the diffusion transformer. |
+| `num_layers` | `12` | Number of diffusion blocks. |
+| `num_heads` | `20` | Attention heads of a diffusion block. `model_dim / num_heads` must be an even integer (rotary positions). |
+| `mlp_ratio` | `2.875` | Hidden width of the SwiGLU MLP of a diffusion block, as a multiple of `model_dim`. |
+| `timestep_embed_dim` | `512` | Size of the sinusoidal embedding of the flow time (and, in a MeanFlow model, of the interval length). |
+| `adaln_rank` | `192` | Rank of the low-rank refinement in the adaptive normalization of each block (clamped to `[1, model_dim]`). |
+| `norm_eps` | `1e-05` | Epsilon of every RMS normalization. The example configs do not set it. |
+| `dropout` | `0.0` | Residual dropout of the diffusion blocks and of the two latent encoders. Not set in the example configs. |
+| `flow_parameterization` | `rf_velocity` | `rf_velocity` (the model predicts the instantaneous velocity) or `meanflow` (the average velocity over an interval). `meanflow` is valid only with `train_mode: meanflow_distill`, which also sets it by itself. |
+
+### Text and caption encoders
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `text_tokenizer_repo` | `sbintuitions/modernbert-ja-310m` | Hugging Face repository of the pretrained backbone and its tokenizer. The text encoder and the caption encoder each hold their own copy of this backbone. |
+| `text_encoder_revision` | `77675fc96a7e445e982e2ba90246b816efc74ec6` | Revision of that repository, pinned so that the tokenizer and the backbone architecture stay reproducible. `null` follows the repository head. |
+| `text_vocab_size` | `102400` | Vocabulary size of the backbone before the control tokens are appended. |
+| `text_special_tokens` | the 14 tag tokens | Control tokens appended to the vocabulary, in this order: the opening and closing token of each of the seven scoped tags. Their ids follow the base vocabulary. A checkpoint can never drop or reorder them. |
+| `text_add_bos` | `true` | Prepend the tokenizer's BOS token to the text and to both captions. |
+| `text_dim` | `512` | Width of the text condition (output of the text projector). |
+| `caption_dim` | `512` | Width of the Voice caption and Style caption conditions. |
+| `pretrained_projector_hidden_ratio` | `2.0` | Hidden width of the residual MLP of a condition projector, as a multiple of its output width. |
+| `pretrained_projector_dropout` | `0.0` | Dropout inside that residual MLP. |
+
+### Speaker reference encoder
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `speaker_dim` | `768` | Width of the speaker reference encoder and of the speaker condition. A Speaker Inversion embedding has this width. |
+| `speaker_layers` | `8` | Transformer blocks of the speaker reference encoder. |
+| `speaker_heads` | `12` | Attention heads of the speaker reference encoder. |
+| `speaker_mlp_ratio` | `2.6` | MLP ratio of the speaker reference encoder. |
+| `speaker_patch_size` | `4` | Latent frames merged into one input token of the speaker reference encoder (4 frames are 160 ms). |
+
+### Prefix encoder (preceding audio of a continuation)
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `prefix_dim` | `768` | Width of the prefix encoder and of the prefix condition. |
+| `prefix_layers` | `8` | Transformer blocks of the prefix encoder. |
+| `prefix_heads` | `12` | Attention heads of the prefix encoder. `prefix_dim / prefix_heads` must be an even integer. |
+| `prefix_mlp_ratio` | `2.6` | MLP ratio of the prefix encoder. |
+| `prefix_patch_size` | `4` | Latent frames merged into one input token of the prefix encoder. |
 
 ### Duration Predictor
 
-| Parameter / Field | Default in dataclass | Notes |
-|-------------------|----------------------|-------|
-| `use_duration_predictor` | `False` | Enables duration prediction in the model. |
-| `train_mode` / `--train-mode` | `rf` | `rf` trains the RF model; `duration_only` freezes non-duration parameters and trains only the duration predictor; `meanflow_distill` runs frozen-teacher MeanFlow distillation. |
-| `duration_loss_weight` / `--duration-loss-weight` | `0.1` | Weight of duration loss when training jointly with RF loss. |
-| `duration_backprop_to_condition` / `--duration-backprop-to-condition` | `False` | In joint `train_mode: rf`, allows duration loss to update text/caption projectors and the speaker condition path. `duration_only` always detaches these condition states. |
-| `duration_speaker_dropout` / `--duration-speaker-dropout` | `0.1` | Dropout for speaker features in duration prediction. |
-| `duration_caption_dropout` / `--duration-caption-dropout` | `0.1` | Dropout for caption features in duration prediction. |
-| `duration_huber_delta` / `--duration-huber-delta` | `0.1` | Huber delta for the log-duration regression loss. |
-| `duration_architecture` | `token_sum_adarn_zero_no_aux` | Duration predictor architecture. v4-Small uses `token_sum_dual_adarn_zero_no_aux`. |
-| `duration_hidden_dim`, `duration_layers`, `duration_dropout` | `1024`, `3`, `0.1` | Duration predictor residual SwiGLU width, depth, and dropout. |
-| `duration_attention_heads` | `8` | Attention heads used by pooled duration predictor variants. |
-| `duration_speaker_fusion` | `adarn_zero` | Speaker conditioning mode. `token_sum_adarn_zero_no_aux` requires `adarn_zero`. |
-| `duration_caption_fusion` | `adarn_zero` | Caption conditioning mode for duration prediction. `token_sum_dual_adarn_zero_no_aux` requires `adarn_zero`. |
-| `duration_caption_pooling` | `masked_mean` | Caption pooling strategy used before caption-conditioned duration fusion. |
-| `duration_token_init_frames` | `9.0` | Initial frames-per-token for token-sum duration heads. Initial predictions are roughly `valid_token_count * duration_token_init_frames`. |
-| `duration_aux_dim` | `14` | Size of auxiliary duration features produced by the dataset pipeline. Used only by duration architectures that consume auxiliary features. |
+| Key | Default | Description |
+| --- | --- | --- |
+| `use_duration_predictor` | `false` | Whether the model has a Duration Predictor. `false` for RF training (`train_mode: rf` without LoRA or Speaker Inversion refuses `true`), `true` for `duration_only`, and for MeanFlow, LoRA and Speaker Inversion on a base that has one. |
+| `duration_hidden_dim` | `1024` | Width of the Duration Predictor. |
+| `duration_layers` | `3` | Number of blocks of the Duration Predictor. |
+| `duration_dropout` | `0.1` | Dropout inside the Duration Predictor. |
+| `duration_token_init_frames` | `8.2` | Frames a plain text token predicts before training (the bias of the output layer). |
+| `duration_bracket_init_frames` | `13.0` | Frames a `[...]` unit predicts before training. |
 
-The duration target is `log1p(num_frames)` and the runtime converts predictions back to
-latent frames for inference. v4-Small and the v3 releases use this predictor as an
-integrated part of inference. Use `duration_only` when you want to add or refine duration
-prediction without updating the main RF model.
+The 14 default `text_special_tokens` are `<whisper>`, `</whisper>`, `<emphasis>`,
+`</emphasis>`, `<soft>`, `</soft>`, `<fast>`, `</fast>`, `<slow>`, `</slow>`, `<stress>`,
+`</stress>`, `<forceful>`, `</forceful>`.
 
-The legacy v3 phase-2 duration config uses a token contribution sum predictor after
-ablation against pooled-vector speaker fusion variants. It keeps the encoded text sequence,
-conditions residual SwiGLU blocks with speaker AdaRN-Zero, predicts a non-negative
-per-token frame contribution with `softplus`, sums those contributions under the text
-mask, and returns `log1p(total_frames)`.
+## Clip window sampling (`sampling`)
 
-### LoRA Fine-Tuning
+The top-level `sampling` section fills `SamplingConfig`. All lengths are latent frames (25
+per second). It decides which part of a clip a training read generates and how much
+preceding audio it is given; [architecture.md](architecture.md#training-windows) describes
+the procedure. The section is stored in the checkpoint: inference reads `max_clip_frames`,
+`max_prefix_frames` and `min_frames` from it, and a resumed run must use the same values.
 
-| Parameter / Field | Default in dataclass | Notes |
-|-------------------|----------------------|-------|
-| `lora_enabled` / `--lora` | `False` | Enables PEFT LoRA fine-tuning. |
-| `lora_r` / `--lora-r` | `16` | LoRA rank. Higher values increase trainable capacity and checkpoint size. |
-| `lora_alpha` / `--lora-alpha` | `32` | LoRA scaling factor. |
-| `lora_dropout` / `--lora-dropout` | `0.0` | Dropout inside LoRA layers. |
-| `lora_bias` / `--lora-bias` | `none` | Bias handling passed to PEFT: `none`, `all`, or `lora_only`. |
-| `lora_target_modules` / `--lora-target-modules` | `diffusion_attn` | Preset name, regex, or comma-separated module suffix list. |
-| `lora_modules_to_save` / `--lora-modules-to-save` | `auto` | Extra modules saved with the adapter. `auto` saves `duration_predictor` for duration-enabled models. Use `none` to disable. |
+| Key | Default | Description |
+| --- | --- | --- |
+| `max_clip_frames` | `1500` | Longest clip accepted in training, and therefore the longest audio generated in one pass (1500 frames are 60 s). A continuation keeps preceding audio plus target within this length. |
+| `max_prefix_frames` | `1500` | Longest preceding audio the prefix encoder is given, in training and at inference. |
+| `min_frames` | `25` | Shortest target. A sampled stretch of preceding audio is at least this long, unless less audio precedes the target. Clips of this length or shorter are always generated whole. |
+| `full_probability` | `0.9` | Probability that a training read generates the whole clip without preceding audio. The remaining reads train continuation. |
+| `start_probability` | `0.1` | Within a continuation read: probability that the target starts at frame 0 (so it has no preceding audio); otherwise the start is uniform over the rest of the clip. |
+| `target_max_probability` | `0.5` | Within a continuation read: probability that the target runs to the end of the clip; otherwise its length is uniform between `min_frames` and the rest of the clip. |
+| `prefix_max_probability` | `0.5` | Within a continuation read: probability that all the audio before the target (up to `max_prefix_frames`) is given; otherwise the length is uniform between `min_frames` and that maximum. |
 
-For inference, pass the saved adapter directory to `infer.py --lora-adapter`.
-Dynamic LoRA loading requires `--compile-model` to remain disabled.
+## Training configuration (`train`) and `train.py` options
 
-Common presets:
+The `train` section fills `TrainConfig`. The *Option* column names the `train.py` option
+that overrides the key; `-` means the key can only be set in the config file. An option that
+is not given leaves the config value unchanged. Boolean options come in pairs (`--x` /
+`--no-x`).
 
-- `diffusion_attn`: small, focused adaptation of diffusion attention.
-- `diffusion_attn_mlp`: broader diffusion adaptation.
-- `pretrained_backbone_attn`: attention projections in the shared ModernBERT or T5Gemma2
-  text/caption backbone.
-- `pretrained_backbone_attn_mlp`: attention and MLP projections in either supported backbone.
-- `conditioning`: adapts conditioning projections.
-- `all_attn_mlp`: broad adaptation across encoders and diffusion blocks; includes the supported
-  ModernBERT or T5Gemma2 backbone when present.
-- `all_linear`: largest preset; useful only when you intentionally want broad coverage.
+### Options that are not config keys
 
-The pretrained-backbone presets explicitly support ModernBERT and the T5Gemma2 encoder. Other
-Hugging Face architectures are not matched automatically because their attention and MLP module
-names vary; provide a custom target-module regex or suffix list for another backbone.
+| Option | Default | Description |
+| --- | --- | --- |
+| `--config` | (required) | Required. The config file: YAML with the `model`, `train` and `sampling` sections (or the `config.json` a run wrote). |
+| `--device` | `cuda` | Training device. Defaults to `cuda` when available, else `cpu`. Under `torchrun`, `cuda` gives each process its own GPU and `cpu` uses the Gloo backend. |
+| `--resume` | - | Continue a run from a training checkpoint: a `.pt` file, or a LoRA checkpoint directory. Restores weights, optimizer, schedule, step and data position. |
+| `--init-checkpoint` | - | Start a new run from the weights of a checkpoint (`.pt` or `.safetensors`): a v5 checkpoint, or the published v4.1 weights for RF training. Optimizer and step start fresh. |
 
-LoRA checkpoints are saved as adapter directories. During conversion, adapter weights are
-merged into the base model so the exported `.safetensors` can be used directly for
-inference. If the base checkpoint has a bundled `tokenizer/`, conversion copies those exact
-assets to the output instead of resolving the original Hugging Face tokenizer again.
-Use `configs/train_v4_small_lora.yaml` as the v4-Small LoRA example.
+### Run and data
+
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `train_mode` | `--train-mode` | `rf` | The objective: `rf` trains the flow model, `duration_only` trains the Duration Predictor on a frozen model, `meanflow_distill` distills a few-step student from a frozen RF teacher. |
+| `manifest_path` | `--manifest` / `--manifest-path` | (required) | JSONL manifest written by `prepare_manifest.py`. Required, here or with `--manifest`. |
+| `output_dir` | `--output-dir` | `outputs/irodori_tts` | Directory of the run: `config.json`, `initialization.json` and the checkpoints. |
+| `max_steps` | `--max-steps` | `200000` | Optimizer steps of the run; also the end of the `cosine` / `wsd` schedule. |
+| `seed` | `--seed` | `0` | Seed of the train/validation split, the data order, the window sampling and the model-side random draws (each DDP rank adds its rank). |
+| `batch_size` | `--batch-size` | `8` | Clips per micro-batch on each process. Set it for your GPU memory. |
+| `gradient_accumulation_steps` | `--gradient-accumulation-steps` | `1` | Micro-batches per optimizer step. The effective batch size is `batch_size` x this value x the number of processes. |
+| `num_workers` | `--num-workers` | `2` | Data loader worker processes per training process. |
+| `dataloader_persistent_workers` | - | `false` | Keep the workers alive between epochs. Ignored with `num_workers: 0`. |
+| `dataloader_prefetch_factor` | - | `2` | Batches each worker prepares in advance. |
+| `dataloader_cuda_prefetch` | - | `false` | Move the next batch to the GPU while the current one trains. Ignored off CUDA. |
+| `length_bucket_enabled` | - | `false` | Build batches from clips of similar length to reduce padding. The epoch is still a random permutation: it is cut into windows, and only clips inside a window are sorted by length. |
+| `length_bucket_window_batches` | - | `64` | Size of such a window, in batches. Larger windows pad less but make batches more uniform in length. |
+| `length_repeat` | - | `null` | Extra reads of long clips per epoch: `[[750, 4]]` reads every clip longer than 750 frames four times, each read with its own window, reference, captions and tag dropout. Several rules may be given; the largest matching threshold wins. It cannot change on resume. |
+
+### Precision, memory and compilation
+
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `precision` | `--precision` | `bf16` | `bf16` runs the forward pass under bfloat16 autocast; weights and optimizer state stay in FP32. Falls back to `fp32` off CUDA or on a GPU without bfloat16. |
+| `allow_tf32` | `--tf32` / `--no-tf32` | `false` | Allow TF32 matmul and cuDNN kernels on CUDA (faster, slightly less precise). |
+| `compile_model` | `--compile-model` / `--no-compile-model` | `false` | Wrap the training model in `torch.compile(dynamic=True)`. |
+| `gradient_checkpointing` | `--gradient-checkpointing` / `--no-gradient-checkpointing` | `false` | Recompute block activations in the backward pass instead of storing them (diffusion blocks, and the text backbones in `rf` mode). Saves memory at the cost of time. |
+| `gradient_checkpointing_store_every` | - | `0` | With gradient checkpointing: keep the activations of one of every N diffusion blocks, trading memory back for speed. `0` checkpoints every block. |
+
+### Optimizer and learning-rate schedule
+
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `optimizer` | `--optimizer` | `muon` | `muon` (Muon for matrix weights, AdamW for embeddings, biases, norms and output projections) or `adamw`. Speaker Inversion has no matrix weight: a default `muon` becomes `adamw`, an explicit `muon` is an error. |
+| `learning_rate` | `--lr` | `0.0001` | Learning rate of everything outside the pretrained backbones. |
+| `pretrained_text_encoder_learning_rate` | `--pretrained-text-encoder-learning-rate` | `1e-05` | Learning rate of the text and caption backbones. The schedule multiplies it like the main rate. |
+| `pretrained_text_encoder_optimizer` | `--pretrained-text-encoder-optimizer` | `adamw` | Optimizer of the backbone matrices: `adamw`, or `muon` (which requires `optimizer: muon`). Embeddings, norms and biases stay on AdamW. |
+| `weight_decay` | `--weight-decay` | `0.01` | Weight decay. Biases, normalization weights, AdaLN projections and output projections are never decayed. |
+| `adam_beta1` | `--adam-beta1` | `0.9` | AdamW beta1 (also of the AdamW part of `muon`). |
+| `adam_beta2` | `--adam-beta2` | `0.999` | AdamW beta2. |
+| `adam_eps` | `--adam-eps` | `1e-08` | AdamW epsilon. |
+| `muon_momentum` | `--muon-momentum` | `0.95` | Momentum of Muon. |
+| `muon_adjust_lr_fn` | - | `match_rms_adamw` | How Muon scales its learning rate by matrix shape: `match_rms_adamw` or `original`. |
+| `grad_clip_norm` | - | `1.0` | Global gradient-norm clip applied before every optimizer step. |
+| `lr_scheduler` | `--lr-scheduler` | `none` | `none` (constant), `cosine` (linear warmup, cosine decay to `min_lr_scale` at `max_steps`) or `wsd` (warmup, `stable_steps` at the full rate, then the same decay). |
+| `warmup_steps` | `--warmup-steps` | `0` | Linear warmup steps of `cosine` and `wsd`. |
+| `stable_steps` | `--stable-steps` | `0` | Steps at the full rate after the warmup (`wsd` only). |
+| `min_lr_scale` | `--min-lr-scale` | `0.01` | Final learning rate as a fraction of the configured rate. |
+
+### Text limits and control tokens
+
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `max_text_len` | `--max-text-len` | `1024` | Token limit of a text. A longer text is an error in training and at inference; nothing is truncated. The limit is stored in the checkpoint and is the default at inference. |
+| `max_voice_len` | - | `256` | Token limit of a Voice caption, including its `Voice: ` prefix. |
+| `max_style_len` | - | `256` | Token limit of a Style caption, including its `Style: ` prefix. |
+| `special_token_init` | - | `null` | For RF training that appends control tokens the starting weights do not have: for each new token, the existing vocabulary tokens whose embedding rows are averaged to initialize it. Tokens without an entry start at the mean of all rows. Every listed name must be a single token of the base vocabulary. |
+
+### Conditions and dropout
+
+These settings shape what the RF model and the MeanFlow student see. The Duration Predictor
+has its own rates (next table).
+
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `voice_probability_with_reference` | - | `0.25` | A row that has both a Voice caption and a reference keeps exactly one as its speaker source: the caption with this probability, the reference otherwise. |
+| `voice_condition_dropout` | - | `0.1` | Probability of dropping the Voice caption of a row that uses it. The MeanFlow recipe sets `1.0`: the student is distilled without Voice captions. Inference with a MeanFlow training checkpoint (`.pt`) accepts a Voice caption only when this stored value is below 1; an exported `.safetensors` does not store it. |
+| `speaker_condition_dropout` | `--speaker-condition-dropout` | `0.1` | Probability of dropping the reference of a row that uses it. |
+| `style_condition_dropout` | - | `0.1` | Probability of dropping the Style caption, drawn independently of the speaker source. |
+| `style_condition_dropout_tagged` | - | `null` | Style dropout of rows whose text still contains a scoped tag, replacing `style_condition_dropout` for them. If your Style captions repeat what a scoped tag already says, a higher rate here makes the tag the only carrier of that information more often. `null` uses the same rate for all rows. |
+| `text_condition_dropout` | `--text-condition-dropout` | `0.1` | Probability of dropping the whole text (the unconditional branch of text guidance). |
+| `tag_dropout` | `--tag-dropout` | `0.1` | Probability of removing every `[...]` and `<...>` tag from a training text while keeping the spoken words (the tag-drop branch of tag guidance). Rows whose text would become empty keep their tags. |
+| `ref_min_seconds` | `--ref-min-seconds` | `1.0` | A training reference is built by concatenating other clips of the same speaker until a length drawn between `ref_min_seconds` and `ref_max_seconds` is reached. |
+| `ref_max_seconds` | `--ref-max-seconds` | `120.0` | Upper end of that range and hard cap of the reference. Stored in the checkpoint as the default reference cap at inference. `<= 0` turns the concatenation off (one clip of the speaker is used). |
+
+### RF timesteps
+
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `timestep_logit_mean` | - | `0.0` | Mean of the logit-normal distribution of the RF training time (stratified over the batch). |
+| `timestep_logit_std` | - | `1.0` | Standard deviation of that distribution. |
+| `timestep_min` | - | `0.001` | Lower clamp of the sampled time. |
+| `timestep_max` | - | `0.999` | Upper clamp of the sampled time. |
+
+### Duration Predictor training
+
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `duration_loss_weight` | `--duration-loss-weight` | `1.0` | Weight of the duration loss when it is trained jointly with the RF loss (LoRA on a base with a Duration Predictor). In a Speaker Inversion run the predictor is frozen and the weight only changes the logged loss. |
+| `duration_huber_delta` | `--duration-huber-delta` | `0.1` | Delta of the Huber loss on `log1p(frames)`. |
+| `duration_speaker_dropout` | `--duration-speaker-dropout` | `0.1` | Probability that the Duration Predictor does not see the reference of a row. |
+| `duration_voice_dropout` | `--duration-voice-dropout` | `0.1` | The same for the Voice caption. |
+| `duration_style_dropout` | `--duration-style-dropout` | `0.1` | The same for the Style caption. |
+
+### MeanFlow distillation
+
+Used with `train_mode: meanflow_distill` only. A resumed run must keep every setting that
+defines the target (the teacher, the interval distribution, the guidance, the loss weighting
+and the condition dropout); the settings marked *free on resume* may change.
+
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `teacher_checkpoint` | - | `null` | The RF checkpoint (`.pt` or `.safetensors`) that is the frozen teacher and the starting weights of the student. Required. |
+| `teacher_steps` | - | `40` | Euler steps of the teacher over each sampled interval. |
+| `meanflow_anchor_prob` | - | `0.5` | Share of rows that use a zero-length interval, for which the target is the plain RF velocity and no teacher rollout is needed. |
+| `meanflow_time_logit_mean` | - | `0.4` | Mean of the logit-normal distribution both interval ends are drawn from. |
+| `meanflow_time_logit_std` | - | `1.0` | Standard deviation of that distribution. |
+| `meanflow_adaptive_weight_power` | - | `0.5` | Exponent `p` of the adaptive loss weight `(loss + eps)^-p` per utterance. |
+| `meanflow_adaptive_weight_eps` | - | `0.001` | The `eps` of that weight. |
+| `meanflow_cfg_text_scale` | - | `3.0` | Teacher guidance scale of the text. |
+| `meanflow_cfg_tag_scale` | - | `5.0` | Teacher guidance scale of the tags. |
+| `meanflow_cfg_speaker_scale` | - | `5.0` | Teacher guidance scale of the reference audio. |
+| `meanflow_cfg_voice_scale` | - | `3.0` | Teacher guidance scale of the Voice caption. |
+| `meanflow_cfg_style_scale` | - | `5.0` | Teacher guidance scale of the Style caption. |
+| `meanflow_cfg_min_t` | - | `0.5` | Text and reference are guided for flow times in `[meanflow_cfg_min_t, meanflow_cfg_max_t]` (t = 1 is noise). |
+| `meanflow_cfg_max_t` | - | `1.0` | Upper end of every guidance interval. |
+| `meanflow_cfg_min_t_voice` | - | `0.7` | Lower end of the Voice caption guidance interval. |
+| `meanflow_cfg_min_t_style` | - | `0.7` | Lower end of the Style caption guidance interval. |
+| `meanflow_cfg_min_t_tag` | - | `0.7` | Lower end of the tag guidance interval. |
+| `meanflow_teacher_chunk_size` | - | `8` | Rows rolled out together on the teacher. Lower it when the teacher runs out of memory. *Free on resume.* |
+| `meanflow_teacher_branch_batch_size` | - | `1` | Dropped-condition branches evaluated in one teacher forward (1 to 5). *Free on resume.* |
+| `meanflow_teacher_fuse_base_branch` | - | `false` | Evaluate the conditioned branch together with the first group of dropped branches: one teacher forward less per Euler step, more memory. *Free on resume.* |
+| `meanflow_compile_teacher` | - | `false` | Compile the teacher's velocity function with `torch.compile`. *Free on resume.* |
+| `meanflow_teacher_device_offset` | - | `0` | `0` keeps each teacher on its student's GPU. A positive value puts the teacher of local rank `i` on `cuda:(i + offset)`; the offset must be at least the number of student processes. *Free on resume.* |
+
+### LoRA
+
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `lora_enabled` | `--lora` / `--no-lora` | `false` | Train a LoRA adapter (PEFT) instead of the full model. Requires `--init-checkpoint` with a v5 RF checkpoint. |
+| `lora_r` | `--lora-r` | `16` | LoRA rank. |
+| `lora_alpha` | `--lora-alpha` | `32` | LoRA scaling numerator (`alpha / r` scales the update). |
+| `lora_dropout` | `--lora-dropout` | `0.0` | Dropout on the LoRA input. |
+| `lora_bias` | `--lora-bias` | `none` | Biases trained beside the LoRA weights: `none` or `all`. PEFT's `lora_only` is refused, because the saved adapter would not contain the biases it trained. |
+| `lora_target_modules` | `--lora-target-modules` | `diffusion_attn` | Modules that receive an adapter: a preset name (see below), a regular expression over module names, or a comma-separated list (YAML: also a list) of module-name suffixes. |
+| `lora_modules_to_save` | `--lora-modules-to-save` | `auto` | Modules trained in full and saved with the adapter: `auto` (the Duration Predictor, if the model has one), `none` / `null`, or a comma-separated list (YAML: also a list). |
+
+Presets of `lora_target_modules` (defined in `irodori_tts/lora.py`). The Duration Predictor
+is in no preset; `lora_modules_to_save` trains it in full instead.
+
+| Preset | Modules that receive an adapter |
+| --- | --- |
+| `diffusion_attn` | Every attention projection of the diffusion blocks: query, key, value, output and gate, and the key/value projections of each condition. The default. |
+| `diffusion_attn_mlp` | `diffusion_attn` plus the MLPs of the diffusion blocks. |
+| `diffusion_full` | The whole diffusion transformer: timestep embedding, input and output projections, and the attention, MLP and adaptive-normalization projections of every block. |
+| `adaln` | The adaptive-normalization projections of the diffusion blocks. |
+| `conditioning` | Where conditions enter: the timestep embedding, the input projections of the two latent encoders, the condition projectors, and the per-condition key/value projections of the blocks. |
+| `speaker_attn_mlp` | The speaker reference encoder (input projection, attention, MLPs). |
+| `pretrained_backbone_attn` | The attention layers of the text and caption backbones. |
+| `pretrained_backbone_attn_mlp` | The attention and MLP layers of the text and caption backbones. |
+| `all_attn` | Attention of the diffusion blocks, of both latent encoders and of both backbones. |
+| `all_attn_mlp` | `all_attn` plus the MLPs of those modules and the input projections of the latent encoders. |
+| `all_linear` | Every Linear layer outside the Duration Predictor. |
+
+The two `pretrained_backbone_*` presets, and the backbone part of the `all_*` presets, match
+the layer names of ModernBERT-style and T5Gemma 2 backbones. Another backbone that the model
+can load is not covered by them; name its modules with a regular expression instead.
+
+When a LoRA run is resumed, the adapter settings are taken from the checkpoint. Settings
+that the config file or the command line also names must agree with it.
 
 ### Speaker Inversion
 
-Speaker Inversion freezes the entire model and trains only a small set of learned speaker
-embedding tokens. The output is a `.speaker.safetensors` file used at inference with
-`--ref-embed`. An example config is provided at
-`configs/train_v4_small_speaker_inversion.yaml`.
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `speaker_inversion_enabled` | `--speaker-inversion` / `--no-speaker-inversion` | `false` | Train only a learned speaker embedding on a frozen model. Requires `train_mode: rf` and `--init-checkpoint` with a v5 RF checkpoint; cannot be combined with LoRA or `--resume`. |
+| `speaker_inversion_tokens` | `--speaker-inversion-tokens` | `16` | Number of embedding tokens (each `speaker_dim` wide). |
+| `speaker_inversion_init_std` | `--speaker-inversion-init-std` | `0.02` | Standard deviation of the random initialization. |
+| `speaker_inversion_init_embedding` | `--speaker-inversion-init-embedding` | `null` | A `.speaker.safetensors` file to continue from, with the same number of tokens. |
 
-| Parameter / Field | Default in dataclass | Notes |
-|-------------------|----------------------|-------|
-| `speaker_inversion_enabled` / `--speaker-inversion` | `False` | Enables Speaker Inversion mode. All model parameters are frozen; only the speaker embedding tokens receive gradients. |
-| `speaker_inversion_tokens` / `--speaker-inversion-tokens` | `16` | Number of learned speaker embedding tokens. |
-| `speaker_inversion_init_std` / `--speaker-inversion-init-std` | `0.02` | Standard deviation for random initialization of the embedding tokens. |
-| `speaker_inversion_init_embedding` / `--speaker-inversion-init-embedding` | `None` | Path to an existing `.speaker.safetensors` to resume from or warm-start a new optimization. |
+### Logging, validation and checkpoints
 
-Use `--init-checkpoint` with the base model weights and `--manifest` with audio from the
-target speaker. All condition dropout values should be set to `0.0` so the embedding
-learns to represent the target speaker unconditionally.
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `log_every` | `--log-every` | `100` | Log the losses every N optimizer steps. |
+| `progress` | `--progress` / `--no-progress` | `true` | Show a progress bar. |
+| `progress_all_ranks` | `--progress-all` / `--no-progress-all` | `false` | Show a progress bar on every DDP rank instead of rank 0 only. |
+| `save_every` | `--save-every` | `1000` | Save a periodic checkpoint every N steps (`0`: only the final one). |
+| `checkpoint_best_n` | `--checkpoint-best-n` | `0` | `0` keeps every periodic checkpoint. `N > 0` with validation keeps the latest periodic checkpoint plus the N with the lowest validation loss; without validation it keeps the latest N + 1. |
+| `valid_ratio` | `--valid-ratio` | `0.0` | Share of the manifest rows held out for validation (at least one row). `0` disables validation. |
+| `valid_every` | `--valid-every` | `0` | Run validation every N steps. Must be positive when `valid_ratio` is. |
+| `wandb_enabled` | `--wandb` / `--no-wandb` | `false` | Log to Weights & Biases. |
+| `wandb_project` | `--wandb-project` | `Irodori-TTS` | W&B project. |
+| `wandb_entity` | `--wandb-entity` | `null` | W&B entity (user or team). |
+| `wandb_run_name` | `--wandb-run-name` | `null` | W&B run name. |
+| `wandb_mode` | `--wandb-mode` | `online` | `online`, `offline` or `disabled`. |
 
-### Logging, Validation, and DDP
+### Distributed training
 
-| Parameter / Field | Default in dataclass | Notes |
-|-------------------|----------------------|-------|
-| `log_every` / `--log-every` | `100` | Logging interval in optimizer steps. |
-| `save_every` / `--save-every` | `1000` | Checkpoint interval in optimizer steps. |
-| `checkpoint_best_n` / `--checkpoint-best-n` | `0` | Keeps best validation checkpoints when validation is enabled; otherwise limits periodic checkpoint count. |
-| `valid_ratio` / `--valid-ratio` | `0.0` | Splits a ratio of the manifest for validation. |
-| `valid_every` / `--valid-every` | `0` | Validation interval. Set `<=0` to disable validation. |
-| `wandb_enabled` / `--wandb` | `False` | Enables Weights & Biases logging. |
-| `wandb_project`, `wandb_entity`, `wandb_run_name`, `wandb_mode` | varies | W&B run metadata and mode. |
-| `ddp_find_unused_parameters` / `--ddp-find-unused-parameters` | `False` | Enables DDP unused-parameter detection for conditional branches. |
-| `progress` / `--progress` | `True` | Enables tqdm progress bars. |
-| `progress_all_ranks` / `--progress-all` | `False` | Shows progress bars for all DDP ranks. |
-| `seed` / `--seed` | `0` | Random seed for training setup and data split behavior. |
+| Key | Option | Default | Description |
+| --- | --- | --- | --- |
+| `ddp_find_unused_parameters` | `--ddp-find-unused-parameters` / `--no-ddp-find-unused-parameters` | `true` | `find_unused_parameters` of DDP. Leave it on unless every trainable parameter receives a gradient in every step on every rank; turning it off then saves one graph traversal per step. |
 
-For multi-GPU training, launch with `uv run torchrun --nproc_per_node N train.py ...`.
-The configured `batch_size` is per process, so the effective global batch size is
-`batch_size * gradient_accumulation_steps * world_size`.
+## Inference: `RuntimeKey`, `SamplingRequest` and `infer.py` options
 
-## Manifest Preparation Parameters
+Inference is driven by two dataclasses, both importable from
+`irodori_tts.inference_runtime`. `RuntimeKey` says what to load (checkpoint, codec, devices,
+precision); `SamplingRequest` describes one utterance. Every `infer.py` option is named
+after the field it sets (`--cfg-scale-text` sets `SamplingRequest.cfg_scale_text`), so the
+tables below serve the command line and the Python API alike. *Option* is `-` for a field
+without an option.
 
-`prepare_manifest.py` encodes dataset audio into DACVAE latents and writes a JSONL
-manifest consumed by `train.py`.
+```python
+from irodori_tts.inference_runtime import (
+    InferenceRuntime, RuntimeKey, SamplingRequest, save_wav,
+)
 
-| Parameter | Default | Notes |
-|-----------|---------|-------|
-| `--dataset` | required | Hugging Face dataset name or local dataset script/path accepted by `datasets.load_dataset`. |
-| `--config` | `None` | Dataset config/subset. |
-| `--split` | `train` | Dataset split to read. |
-| `--data-files` | `None` | Optional data file paths/globs or split-qualified entries. |
-| `--audio-column` | required | Column containing audio. |
-| `--text-column` | required | Column containing transcript text. |
-| `--text-normalize` | `True` | Applies Irodori-TTS text normalization before writing manifest text. |
-| `--caption-column` | `None` | Optional style caption column. Written as `caption` in the manifest. |
-| `--speaker-column` | `None` | Optional speaker/source column. Can be specified multiple times or as comma-separated names. |
-| `--speaker-id-prefix` | dataset name | Namespace prefix for generated `speaker_id` values. |
-| `--output-manifest` | required | Output JSONL path. |
-| `--latent-dir` | required | Directory where `.pt` latent files are written. |
-| `--normalize-db` | `-16.0` | Loudness normalization before codec encode. Use `none` to disable. |
-| `--target-sample-rate` | `None` | Optional decode sample rate. |
-| `--min-sample-rate` | `0` | Skips decoded samples below this sample rate. |
-| `--max-seconds` | `None` | Trims source audio before encode. |
-| `--max-samples` | `None` | Maximum number of accepted samples to write per rank. |
-| `--num-gpus` | `None` | Spawns local multiprocessing with one process per GPU. |
-| `--shard-strategy` | `auto` | Sample sharding strategy for multiprocessing. |
-| `--merge-output` | `False` | Merges per-rank manifest shards after multi-GPU preprocessing. |
-| `--streaming` | `False` | Loads the dataset in streaming mode. |
+runtime = InferenceRuntime.from_key(
+    RuntimeKey(checkpoint="path/to/model.safetensors", model_device="cuda")
+)
+result = runtime.synthesize(SamplingRequest(text="こんにちは。", style_caption="明るく元気に"))
+save_wav("output.wav", result.audio, result.sample_rate)
+```
 
-For v4-style training, include both `caption` and a stable `speaker_id` so all three
-condition branches can be trained. Legacy v2 VoiceDesign requires `caption` but does not
-use speaker/reference conditioning.
+A request takes its speaker from at most one source: reference audio (`ref_wav`,
+`ref_wavs`, `ref_latent` or `ref_latents`), a Speaker Inversion embedding (`ref_embed`), or
+a Voice caption. With none of them the voice is not constrained.
 
-## Tuning Recipes
+The fields in the guidance table, together with `t_schedule_mode`, `sway_coeff`,
+`truncation_factor`, `rescale_k` and `rescale_sigma`, apply to RF checkpoints only. A
+MeanFlow checkpoint has its guidance distilled into the weights; it ignores those fields and
+reports that in the result's `messages`.
 
-### Better Text Adherence (RF)
+### Options of `infer.py` itself
 
-Start with the default `--num-steps 40`. If pronunciation or text following is weak,
-try a slightly higher `--cfg-scale-text`. If artifacts increase, back off the scale
-before increasing other guidance values.
+| Option | Default | Description |
+| --- | --- | --- |
+| `--checkpoint` | - | A local checkpoint (`.safetensors` or `.pt`). Exactly one of `--checkpoint` and `--hf-checkpoint` is required. |
+| `--hf-checkpoint` | - | A Hugging Face repository (`owner/repo`) or `owner/repo/subfolder` that holds `model.safetensors`; the file and its `tokenizer/` are downloaded. |
+| `--output-wav` | `output.wav` | Output file. With several candidates the files are named `<stem>_001.wav`, `<stem>_002.wav`, ... |
+| `--show-timings` / `--no-show-timings` | `True` | Print the time of every stage after the model has loaded. |
 
-### Stronger Speaker Similarity (RF)
+### `RuntimeKey`: what is loaded
 
-Use clean reference audio and keep `--ref-normalize-db` enabled. With v4-Small, first try
-multiple shorter clips from the same speaker totaling approximately 30 seconds. Then try increasing
-`--cfg-scale-speaker` modestly. If that is not enough, test a moderate
-`--speaker-kv-scale` with the default `--speaker-kv-min-t 0.9`.
+| Field | Option | Default | Description |
+| --- | --- | --- | --- |
+| `checkpoint` | - | (required) | Local path of the checkpoint (`.safetensors` or `.pt`). `infer.py` fills it from `--checkpoint` or from the download of `--hf-checkpoint`. |
+| `model_device` | `--model-device` | (required) | Device of the model: `cuda`, `cuda:1`, `mps`, `xpu`, `cpu`. `infer.py` defaults to the best available device. |
+| `codec_repo` | `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | The DACVAE codec: a Hugging Face repository with `weights.pth` (downloaded on first use), or a local path. |
+| `model_precision` | `--model-precision` | `fp32` | `fp32` or `bf16` (CUDA and XPU only). For a quantized checkpoint this sets the layers that are not quantized. |
+| `codec_device` | `--codec-device` | `cpu` | Device of the codec. The dataclass default is `cpu`; `infer.py` defaults to the best available device. |
+| `codec_precision` | `--codec-precision` | `fp32` | `fp32` or `bf16`. |
+| `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |
+| `codec_deterministic_decode` | `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Decode with the deterministic path of the codec. |
+| `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `False` | Encode the text without rare long tokens of the `sbintuitions/modernbert-ja-310m` tokenizer (an error for a checkpoint with another tokenizer). Captions and tags are not affected. Off by default: the rule has not been evaluated on v5. |
 
-### Faster Inference
+### `SamplingRequest`: text, captions and adapter
 
-Reduce `--num-steps`, keep `--context-kv-cache` enabled, and use `--decode-mode batch`
-when VRAM allows. On supported CUDA GPUs, try `--model-precision bf16` and
-`--codec-precision bf16`. Use `--compile-model` when serving many requests with similar
-lengths.
+| Field | Option | Default | Description |
+| --- | --- | --- | --- |
+| `text` | `--text` | (required) | Required. The text to speak, with optional tags. For a continuation it is only the new part. |
+| `voice_caption` | `--voice-caption` | `None` | Voice caption: a description of the speaker. It is a speaker source and cannot be combined with reference audio or a Speaker Inversion embedding. An exported MeanFlow checkpoint (`.safetensors`) does not accept it; a MeanFlow training checkpoint (`.pt`) accepts it only if it was distilled with `voice_condition_dropout` below 1. |
+| `style_caption` | `--style-caption` | `None` | Style caption: a description of the delivery. It can be combined with any speaker source. |
+| `max_text_len` | `--max-text-len` | `None` | Token limit of the text (for a continuation: original plus new text). `None` uses the limit stored in the checkpoint. A longer text is an error. |
+| `max_voice_len` | `--max-voice-len` | `None` | Token limit of the Voice caption; `None` uses the checkpoint's. |
+| `max_style_len` | `--max-style-len` | `None` | Token limit of the Style caption; `None` uses the checkpoint's. |
+| `lora_adapter` | `--lora-adapter` | `None` | A LoRA adapter directory to apply at run time, without merging. `None` (or `none`, `off`, `base`, ...) runs the base model. |
 
-### Lower VRAM Inference
+### `SamplingRequest`: speaker reference
 
-Use `--decode-mode sequential`, keep `--num-candidates 1`, and prefer `fp32`/`bf16`
-settings that are stable on your device. Avoid large `--seconds` values and high
-candidate counts.
+| Field | Option | Default | Description |
+| --- | --- | --- | --- |
+| `ref_wav` | `--ref-wav` | `None` | Reference audio file for voice cloning. |
+| `ref_wavs` | `--ref-wavs` | `None` | Several reference audio files; each is encoded on its own and the latents are concatenated in the given order. |
+| `ref_latent` | `--ref-latent` | `None` | A precomputed reference latent (`.pt`). |
+| `ref_latents` | `--ref-latents` | `None` | Several precomputed reference latents, concatenated in the given order. |
+| `ref_embed` | `--ref-embed` | `None` | A Speaker Inversion embedding (`.speaker.safetensors`), used in place of reference audio. |
+| `max_ref_seconds` | `--max-ref-seconds` | `None` | Cap of the (concatenated) reference. `None` uses the cap the checkpoint was trained with (30 s if it stores none); a value `<= 0` disables the cap. |
+| `ref_normalize_db` | `--ref-normalize-db` | `-16.0` | Loudness target applied to reference waveforms before encoding. `none` on the command line (`None` in Python) leaves the level alone. |
+| `ref_ensure_max` | `--ref-ensure-max` / `--no-ref-ensure-max` | `True` | Without loudness normalization: scale a reference down when its peak exceeds 1.0. |
 
-### Fine-Tuning Released Weights
+### `SamplingRequest`: continuation
 
-Use `--init-checkpoint` with the released `.safetensors`, choose the closest YAML config,
-and start with LoRA unless you intentionally need full-model updates. For small datasets,
-keep validation enabled with a small `valid_ratio` and monitor overfitting.
+| Field | Option | Default | Description |
+| --- | --- | --- | --- |
+| `original_text` | `--original-text` | `None` | Continuation: the transcript of the existing audio. The model is conditioned on `original_text + text`, joined without a separator. |
+| `continuation_wav` | `--continuation-wav` | `None` | Continuation: the existing audio. Requires `original_text`. |
+| `continuation_latent` | `--continuation-latent` | `None` | Continuation: the existing audio as a precomputed latent (`.pt`), instead of `continuation_wav`. |
+
+### `SamplingRequest`: length
+
+| Field | Option | Default | Description |
+| --- | --- | --- | --- |
+| `seconds` | `--seconds` | `None` | Length of the generated audio. `None` lets the Duration Predictor decide; a checkpoint without one requires it. |
+| `duration_scale` | `--duration-scale` | `1.0` | Multiplier of the predicted length (above 1 is slower speech). Not applied to a manual `seconds`. |
+| `min_seconds` | - | `0.5` | Lower bound of the generated length. It has no command-line option. |
+| `max_seconds` | `--max-seconds` | `None` | Upper bound of the generated length. `None`, and the maximum, is the training clip length (60 s in the provided recipe). A continuation is limited further so that some preceding audio fits (59 s with the default `sampling` section). |
+
+### `SamplingRequest`: sampling
+
+| Field | Option | Default | Description |
+| --- | --- | --- | --- |
+| `num_steps` | `--num-steps` | `None` | Sampling steps. `None`: 40 for an RF checkpoint, 4 for a MeanFlow checkpoint. |
+| `seed` | `--seed` | `None` | Seed of the initial noise; `None` draws a random one (reported as `used_seed`). Candidate `i` uses `seed + 100000 * i`. |
+| `num_candidates` | `--num-candidates` | `1` | Number of candidates generated in one batched pass. |
+| `context_kv_cache` | `--context-kv-cache` / `--no-context-kv-cache` | `True` | Project the condition keys and values once and reuse them at every step. |
+| `t_schedule_mode` | `--t-schedule-mode` | `linear` | RF time schedule: `linear`, or `sway` (Sway Sampling). |
+| `sway_coeff` | `--sway-coeff` | `-1.0` | Sway Sampling coefficient; negative values spend more steps near the noise end. |
+| `truncation_factor` | `--truncation-factor` | `None` | Multiply the initial noise by this factor. `None` leaves it unscaled. |
+| `rescale_k` | `--rescale-k` | `None` | Temporal score rescaling, parameter k. Set together with `rescale_sigma`. |
+| `rescale_sigma` | `--rescale-sigma` | `None` | Temporal score rescaling, parameter sigma. |
+
+### `SamplingRequest`: classifier-free guidance (RF checkpoints)
+
+| Field | Option | Default | Description |
+| --- | --- | --- | --- |
+| `cfg_guidance_mode` | `--cfg-guidance-mode` | `independent` | `independent`: every guided condition is evaluated at every step, in one batched forward. `alternating`: one guided condition per step, in turn (two forward passes per step; three on a text turn that also evaluates the tag branch). |
+| `cfg_scale_text` | `--cfg-scale-text` | `3.0` | Guidance scale of the text. `0` disables the guidance of a condition. |
+| `cfg_scale_speaker` | `--cfg-scale-speaker` | `5.0` | Guidance scale of the reference audio or Speaker Inversion embedding. |
+| `cfg_scale_voice` | `--cfg-scale-voice` | `3.0` | Guidance scale of the Voice caption. |
+| `cfg_scale_style` | `--cfg-scale-style` | `5.0` | Guidance scale of the Style caption. |
+| `cfg_scale_tag` | `--cfg-scale-tag` | `5.0` | Guidance scale of the tags in the text. |
+| `cfg_min_t` | `--cfg-min-t` | `0.5` | Text and speaker are guided for flow times in `[cfg_min_t, cfg_max_t]` (t = 1 is noise). |
+| `cfg_max_t` | `--cfg-max-t` | `1.0` | Upper end of every guidance interval. |
+| `cfg_min_t_voice` | `--cfg-min-t-voice` | `0.7` | Lower end of the Voice caption guidance interval. |
+| `cfg_min_t_style` | `--cfg-min-t-style` | `0.7` | Lower end of the Style caption guidance interval. |
+| `cfg_min_t_tag` | `--cfg-min-t-tag` | `0.7` | Lower end of the tag guidance interval (never below `cfg_min_t`). |
+| `speaker_kv_scale` | `--speaker-kv-scale` | `None` | Multiply the speaker keys and values in the attention by this factor to strengthen the speaker identity. `None` disables it. |
+| `speaker_kv_min_t` | `--speaker-kv-min-t` | `None` | The scaling applies while `t >= speaker_kv_min_t`. `None` is 0.9 (which `infer.py` passes whenever `--speaker-kv-scale` is set). |
+| `speaker_kv_max_layers` | `--speaker-kv-max-layers` | `None` | Scale only the first N diffusion blocks; `None` scales all. |
+| `speaker_uncond_mode` | `--speaker-uncond-mode` | `mask` | The speaker-dropped guidance branch: `mask` removes the speaker, `noise` replaces it with Gaussian noise of the same standard deviation. `noise` requests cannot share a batch. |
+
+### `SamplingRequest`: decoding
+
+| Field | Option | Default | Description |
+| --- | --- | --- | --- |
+| `decode_mode` | `--decode-mode` | `sequential` | `sequential` decodes one candidate at a time, `batch` all at once (faster, more memory). |
+| `trim_tail` | `--trim-tail` / `--no-trim-tail` | `True` | Cut each candidate where its latent goes flat, which the model produces after the end of the speech. |
+| `tail_window_size` | `--tail-window-size` | `20` | Frames of the window that must be flat. |
+| `tail_std_threshold` | `--tail-std-threshold` | `0.05` | The window is flat when its standard deviation is below this value ... |
+| `tail_mean_threshold` | `--tail-mean-threshold` | `0.1` | ... and its mean is within this distance of zero. |
+
+### `SamplingResult`
+
+`InferenceRuntime.synthesize` returns one `SamplingResult`; `synthesize_batch` returns one
+per request.
+
+| Field | Meaning |
+| --- | --- |
+| `audio` | The first candidate: a tensor of shape `(1, samples)`. |
+| `audios` | All candidates, one `(1, samples)` tensor each. |
+| `sample_rate` | Sample rate of the audio in Hz (the codec's). |
+| `used_seed` | The seed that was used, also when it was drawn at random. |
+| `messages` | `info:` and `warning:` notes for the user, such as a clamped length or an ignored option. |
+| `stage_timings` | `(stage name, seconds)` pairs in execution order. |
+| `total_to_decode` | Seconds from the end of request validation to the finished audio. |
+
+### Batching several requests
+
+`synthesize_batch` runs several requests through one sampler pass. Requests can share a
+batch when `batch_compatibility_key(request)` returns equal keys: they must agree on the
+adapter, the step count, all guidance and sampler settings, the kind of speaker source and
+on whether a Voice caption and a Style caption are present. Text, captions, reference,
+length, seed and number of candidates may differ. A key of `None` (a request with
+`speaker_uncond_mode="noise"`) means the request must run alone.
+
+### Public names of `irodori_tts.inference_runtime`
+
+`InferenceRuntime` (`from_key`, `synthesize`, `synthesize_batch`, `unload`), `RuntimeKey`,
+`SamplingRequest`, `SamplingResult`, `batch_compatibility_key`, `get_cached_runtime`,
+`clear_cached_runtime`, `default_runtime_device`, `list_available_runtime_devices`,
+`list_available_runtime_precisions`, `download_hf_checkpoint` and `save_wav`.
+`get_cached_runtime(key)` keeps one runtime per process and replaces it when the key
+changes.
+
+## `gradio_app.py`
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--checkpoint` | `Aratako/Irodori-TTS-v5-Small` | Checkpoint the page starts with: a local path or a Hugging Face repository id. |
+| `--output-dir` | `gradio_outputs` | Directory the generated WAV files are saved to. |
+| `--server-name` | `127.0.0.1` | Address to bind. Use `0.0.0.0` to accept connections from other machines. |
+| `--server-port` | `7860` | Port. |
+| `--share` | `False` | Create a public Gradio share link. |
+| `--debug` | `False` | Run Gradio in debug mode. |
+
+The page exposes the `RuntimeKey` and `SamplingRequest` fields above as controls, with the
+same defaults.
+
+## `prepare_manifest.py`
+
+### Source dataset
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--dataset` | (required) | Required. Name of a Hugging Face dataset, or a loader name such as `json` or `parquet` together with `--data-files`. |
+| `--config` | - | Dataset config (subset). |
+| `--split` | `train` | Dataset split. |
+| `--data-files` | - | `data_files` of `datasets.load_dataset`: paths or globs, or split-qualified entries such as `train=data/train.jsonl`. |
+| `--streaming` | `False` | Load the dataset in streaming mode. |
+| `--trust-remote-code` / `--no-trust-remote-code` | `False` | Pass `trust_remote_code` to `datasets.load_dataset`. |
+| `--cache-dir` | - | Cache directory of `datasets`. |
+
+### Columns and text
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--audio-column` | (required) | Required. Column with the audio. |
+| `--text-column` | (required) | Required. Column with the transcript. |
+| `--text-normalize` / `--no-text-normalize` | `True` | Apply the text normalization of `irodori_tts/text_normalization.py`, keeping tags verbatim. Inference applies the same normalization. |
+| `--voice-caption-column` | `None` | Column with a list of Voice captions (non-empty strings) per row; a row may hold null or an empty list. Without the option the manifest has no Voice captions. A malformed value stops the script with an error. |
+| `--style-caption-column` | `None` | Column with a list of Style captions (non-empty strings) per row; a row may hold null or an empty list. Without the option the manifest has no Style captions. A malformed value stops the script with an error. |
+| `--speaker-column` | - | Column(s) that identify the speaker; may be repeated or comma-separated. Rows then get a `speaker_id`, which training needs to pick reference audio. |
+| `--speaker-id-prefix` | - | Namespace put in front of the speaker value. Defaults to the dataset name (and config). |
+
+### Output and codec
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--output-manifest` | (required) | Required. Path of the JSONL manifest to write. An existing file is overwritten. |
+| `--latent-dir` | (required) | Required. Directory for the latent `.pt` files. Files are named by row number, so use one directory per dataset. |
+| `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | The DACVAE codec: a Hugging Face repository with `weights.pth` (downloaded on first use), or a local path. |
+| `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Use the deterministic encode path of the codec. |
+| `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Use the deterministic decode path of the codec. |
+| `--normalize-db` | `-16.0` | Loudness target applied before encoding; `none` disables it. |
+
+### Filtering
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--target-sample-rate` | - | Decode the audio column at this sample rate. |
+| `--min-sample-rate` | `0` | Skip rows whose audio has a lower sample rate (`0`: keep all). |
+| `--max-seconds` | - | Skip rows longer than this. Audio is never truncated. Use the clip length of the training config (60 for the provided recipe). |
+| `--max-samples` | - | Stop after this many written rows (per process with `--num-gpus`). |
+| `--skip-samples` | `0` | Skip the first N source rows. |
+
+### Execution
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--device` | `cuda` | Device of the codec. |
+| `--num-gpus` | - | Run one process per GPU; each writes its own manifest shard. |
+| `--shard-strategy` | `auto` | How rows are divided between processes. Choices: `auto`, `stride`, `contiguous`, `dataset`. |
+| `--merge-output` | `False` | Merge the shards into `--output-manifest` after a `--num-gpus` run. |
+| `--keep-shards` | `False` | Keep the shard files after merging. |
+| `--prefetch` | `0` | Size of the queue of rows prepared on the CPU ahead of encoding (`0`: none). |
+| `--prefetch-workers` | `1` | Threads that prepare rows. |
+| `--flush-every` | `0` | Flush the manifest every N rows (`0`: only at the end). |
+| `--progress` / `--no-progress` | `True` | Show a progress bar. |
+| `--progress-all` | `False` | Show a progress bar for every process. |
+| `--log-every` | `200` | Log the counters every N rows. |
+| `--seed` | `0` | Random seed. |
+
+## `convert_checkpoint_to_safetensors.py`
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `input_checkpoint` (positional) | (required) | A training checkpoint (`.pt`) or a LoRA adapter directory. |
+| `--base-checkpoint` | - | For an adapter: the base checkpoint to merge into. Defaults to the path recorded in the adapter. |
+| `--output` | - | Output path. Defaults to the input path with the `.safetensors` suffix. The tokenizer is written to `tokenizer/` in the same directory. |
+| `--force` | `False` | Overwrite an existing output file. The `tokenizer/` directory beside it is rewritten with or without this option. |
+
+## `quantize_checkpoint.py`
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `input_checkpoint` (positional) | (required) | An exported, full-precision `.safetensors` checkpoint. |
+| `--output` | - | Output path. Defaults to `<input stem>.<quantization>.safetensors`. |
+| `--quantization` | `int8-weight-only` | The scheme (see the table below). Choices: `int8-weight-only`, `int8-dynamic`, `int4-weight-only`, `float8-weight-only`, `float8-dynamic`. |
+| `--profile` | `core` | `core` quantizes the attention and MLP weights of the text and caption backbones (ModernBERT-style and T5Gemma 2 layer layouts), the two latent encoders and the diffusion blocks. `all-linear` quantizes every Linear layer. |
+| `--int4-group-size` | `128` | Group size of `int4-weight-only`. Choices: `32`, `64`, `128`, `256`. |
+| `--device` | `auto` | Device used for the conversion: `auto`, `cpu`, `cuda` or `xpu`. |
+| `--force` | `False` | Overwrite an existing output file. |
+
+| `--quantization` | Weights | Activations |
+| --- | --- | --- |
+| `int8-weight-only` | 8-bit integer | floating point |
+| `int8-dynamic` | 8-bit integer | 8-bit integer, quantized dynamically |
+| `int4-weight-only` | 4-bit integer, in groups of `--int4-group-size` | floating point |
+| `float8-weight-only` | 8-bit float | floating point |
+| `float8-dynamic` | 8-bit float | 8-bit float, quantized dynamically |
+
+Layers outside the selected profile are stored in bfloat16.
+
+## Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `IRODORI_ATTENTION_BACKEND=sdpa` | Do not use the FlashAttention-3 kernels in the two latent encoders even when the `flash_attn_interface` module is installed. |
+| `IRODORI_SDPA_CUDNN=0` | Remove cuDNN from the attention backends tried for masked attention in the latent encoders. |

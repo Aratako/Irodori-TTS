@@ -1,193 +1,118 @@
+"""The inference runtime: a loaded model, tokenizer and codec that turn requests into audio.
+
+    runtime = InferenceRuntime.from_key(RuntimeKey(checkpoint=path, model_device="cuda"))
+    result = runtime.synthesize(SamplingRequest(text="..."))
+    save_wav("out.wav", result.audio, result.sample_rate)
+
+A call goes through four steps (:meth:`InferenceRuntime.synthesize_batch`):
+
+1. plan: check each request and resolve its defaults (``request.RequestPlan``);
+2. prepare: tokenize, load the speaker reference and the continuation audio, and fix the
+   target length, from the request or from the Duration Predictor;
+3. generate: one sampler run for all rows of the batch (``generation.generate_latents``);
+4. finish: decode each candidate, trim its tail and watermark it.
+
+Lengths are counted in three units: seconds of audio, codec latent frames
+(``codec.FRAMES_PER_SECOND`` per second) and audio samples (``hop_length`` per frame).
+"""
+
 from __future__ import annotations
 
-import gc
 import hashlib
-import json
 import math
 import secrets
 import threading
-import time
-from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
 
 import torch
-import torchaudio
-from safetensors import safe_open
-from safetensors.torch import load_file as load_safetensors_file
 
-from .codec import DACVAECodec, patchify_latent, unpatchify_latent
-from .config import ModelConfig, merge_dataclass_overrides
-from .duration import build_duration_features
-from .lora import checkpoint_state_uses_lora, is_lora_adapter_dir, load_lora_adapter
-from .meanflow import sample_euler_meanflow
+from .audio_io import find_flattening_point, save_wav
+from .checkpoint import (
+    InferenceDefaults,
+    build_model,
+    download_hf_checkpoint,
+    load_checkpoint,
+    load_tokenizer,
+    meanflow_supports_voice_caption,
+)
+from .codec import FRAMES_PER_SECOND, DACVAECodec
+from .config import ModelConfig
+from .dataset import pad_latents
+from .devices import (
+    default_runtime_device,
+    elapsed_seconds,
+    list_available_runtime_devices,
+    list_available_runtime_precisions,
+    move_module,
+    release_device_memory,
+    resolve_runtime_device,
+    resolve_runtime_dtype,
+    start_timer,
+)
+from .generation import generate_latents
+from .guidance import DEFAULT_TAG_SCALE
+from .lora import is_lora_adapter_dir, load_lora_adapter
 from .model import TextToLatentRFDiT
-from .quantization import (
-    is_torchao_quantized_state_dict,
-    parse_quantization_metadata,
-    unflatten_quantized_state_dict,
+from .reference import (
+    ReferenceWavCache,
+    load_continuation_latent,
+    load_reference_latents,
+    max_reference_frames,
+    reference_paths,
 )
-from .rf import draw_initial_noise, sample_euler_rf_cfg
-from .speaker_inversion import (
-    load_speaker_inversion_payload,
-    speaker_inversion_batch_tensors,
+from .request import (
+    RequestPlan,
+    SamplingRequest,
+    SamplingResult,
+    batch_compatibility_key,
+    check_batch_compatible,
+    check_condition_inputs,
+    conditioning_text,
+    resolve_decode_options,
+    resolve_duration_bounds,
+    resolve_guidance,
+    resolve_noise_options,
+    resolve_num_steps,
+    resolve_speaker_kv_options,
+    resolve_text,
+    resolve_token_limits,
+    shared_tag_scale,
 )
-from .text_normalization import normalize_text
+from .speaker_inversion import load_speaker_inversion_payload, speaker_inversion_batch_tensors
 from .token_split import SPLIT_TOKENIZER_REPO
-from .tokenizer import PretrainedTextTokenizer
+from .tokenizer import PretrainedTextTokenizer, encode_strict, encode_text_conditions
 from .watermark import SilentCipherWatermarker
 
+__all__ = [
+    "InferenceRuntime",
+    "RuntimeKey",
+    "SamplingRequest",
+    "SamplingResult",
+    "batch_compatibility_key",
+    "clear_cached_runtime",
+    "default_runtime_device",
+    "download_hf_checkpoint",
+    "get_cached_runtime",
+    "list_available_runtime_devices",
+    "list_available_runtime_precisions",
+    "save_wav",
+]
 
-def _is_mps_available() -> bool:
-    backends = getattr(torch, "backends", None)
-    if backends is None or not hasattr(backends, "mps"):
-        return False
-    return bool(torch.backends.mps.is_available())
-
-
-def _is_xpu_available() -> bool:
-    try:
-        return bool(torch.xpu.is_available())
-    except AttributeError:
-        return False
-
-
-def resolve_runtime_device(device: str | torch.device) -> torch.device:
-    resolved = torch.device(device)
-    if resolved.type == "cpu":
-        return resolved
-    if resolved.type == "cuda":
-        if not torch.cuda.is_available():
-            raise ValueError("CUDA device requested but torch.cuda.is_available() is False.")
-        return resolved
-    if resolved.type == "mps":
-        if resolved.index is not None:
-            raise ValueError("MPS device index is not supported. Use 'mps'.")
-        if not _is_mps_available():
-            raise ValueError("MPS device requested but torch.backends.mps.is_available() is False.")
-        return torch.device("mps")
-    if resolved.type == "xpu":
-        if resolved.index is not None:
-            raise ValueError("XPU device index is not supported. Use 'xpu'.")
-        if not _is_xpu_available():
-            raise ValueError("XPU device requested but torch.xpu.is_available() is False.")
-        return torch.device("xpu")
-    raise ValueError(
-        f"Unsupported inference device={resolved!s}. Expected one of: cpu, cuda, mps, xpu."
-    )
-
-
-def list_available_runtime_devices() -> list[str]:
-    devices: list[str] = []
-    if torch.cuda.is_available():
-        devices.append("cuda")
-    if _is_mps_available():
-        devices.append("mps")
-    if _is_xpu_available():
-        devices.append("xpu")
-    devices.append("cpu")
-    return devices
-
-
-def default_runtime_device() -> str:
-    return list_available_runtime_devices()[0]
-
-
-def list_available_runtime_precisions(device: str | torch.device) -> list[str]:
-    resolved = resolve_runtime_device(device)
-    if resolved.type in ("cuda", "xpu"):
-        return ["fp32", "bf16"]
-    return ["fp32"]
-
-
-def _sync_device(device: torch.device) -> None:
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-    elif device.type == "mps":
-        mps = getattr(torch, "mps", None)
-        if mps is not None and hasattr(mps, "synchronize"):
-            mps.synchronize()
-    elif device.type == "xpu":
-        xpu = getattr(torch, "xpu", None)
-        if xpu is not None and hasattr(xpu, "synchronize"):
-            xpu.synchronize()
-
-
-def _sync_devices(*devices: torch.device) -> None:
-    seen: set[tuple[str, int | None]] = set()
-    for device in devices:
-        key = (device.type, device.index)
-        if key in seen:
-            continue
-        _sync_device(device)
-        seen.add(key)
-
-
-def _measure_start(device: torch.device, *extra_devices: torch.device) -> float:
-    _sync_devices(device, *extra_devices)
-    return time.perf_counter()
-
-
-def _measure_end(device: torch.device, t0: float, *extra_devices: torch.device) -> float:
-    _sync_devices(device, *extra_devices)
-    return time.perf_counter() - t0
-
-
-def _coerce_latent_shape(latent: torch.Tensor, latent_dim: int) -> torch.Tensor:
-    if latent.ndim == 3 and latent.shape[0] == 1:
-        latent = latent[0]
-    if latent.ndim != 2:
-        raise ValueError(f"Unsupported latent shape: {tuple(latent.shape)}")
-    if latent.shape[1] == latent_dim:
-        return latent
-    if latent.shape[0] == latent_dim:
-        return latent.transpose(0, 1).contiguous()
-    raise ValueError(
-        f"Could not infer latent layout for shape={tuple(latent.shape)} and latent_dim={latent_dim}"
-    )
-
-
-def find_flattening_point(
-    latent: torch.Tensor,
-    target_value: float = 0.0,
-    window_size: int = 20,
-    std_threshold: float = 0.05,
-    mean_threshold: float = 0.1,
-) -> int:
-    """
-    Echo-style heuristic: find first index where a trailing window becomes near-flat and near-zero.
-
-    Args:
-      latent: (T, D) latent sequence.
-    Returns:
-      Flattening index in [0, T].
-    """
-    if latent.ndim != 2:
-        raise ValueError(f"Expected latent shape (T, D), got {tuple(latent.shape)}")
-    total_steps = int(latent.shape[0])
-    if total_steps <= 0 or window_size <= 0:
-        return total_steps
-
-    pad = torch.zeros(
-        (window_size, latent.shape[1]),
-        device=latent.device,
-        dtype=latent.dtype,
-    )
-    padded = torch.cat([latent, pad], dim=0)
-    for i in range(padded.shape[0] - window_size):
-        window = padded[i : i + window_size]
-        window_std = window.std(unbiased=False)
-        window_mean = window.mean()
-        if window_std < std_threshold and torch.abs(window_mean - target_value) < mean_threshold:
-            return int(i)
-    return total_steps
+LogFn = Callable[[str], None]
 
 
 @dataclass(frozen=True)
 class RuntimeKey:
+    """Everything that decides what a runtime loads; equal keys can share one runtime.
+
+    ``checkpoint`` is a local ``.safetensors`` or ``.pt`` path (see
+    :func:`download_hf_checkpoint` for a Hugging Face source). Devices are names such as
+    ``cuda``, ``cuda:1``, ``mps``, ``xpu`` or ``cpu``; precisions are ``fp32`` or ``bf16``.
+    """
+
     checkpoint: str
     model_device: str
     codec_repo: str = "Aratako/Semantic-DACVAE-Japanese-32dim"
@@ -196,154 +121,17 @@ class RuntimeKey:
     codec_precision: str = "fp32"
     codec_deterministic_encode: bool = True
     codec_deterministic_decode: bool = True
-    compile_model: bool = False
-    compile_dynamic: bool = False
-    # Avoid rare long tokens of the v4 Small text tokenizer (see token_split.py).
-    split_rare_tokens: bool = True
-
-
-@dataclass
-class SamplingRequest:
-    text: str
-    caption: str | None = None
-    ref_wav: str | None = None
-    ref_wavs: list[str] | None = None
-    ref_latent: str | None = None
-    ref_latents: list[str] | None = None
-    ref_embed: str | None = None
-    no_ref: bool = False
-    ref_normalize_db: float | None = -16.0
-    ref_ensure_max: bool = True
-    num_candidates: int = 1
-    decode_mode: str = "sequential"
-    seconds: float | None = None
-    duration_scale: float = 1.0
-    min_seconds: float = 0.5
-    max_seconds: float = 30.0
-    # None selects the checkpoint recommendation; legacy checkpoints fall back
-    # to 30 seconds. A non-positive explicit value disables the cap.
-    max_ref_seconds: float | None = None
-    max_text_len: int | None = None
-    max_caption_len: int | None = None
-    num_steps: int | None = None
-    cfg_scale_text: float = 3.0
-    cfg_scale_caption: float = 3.0
-    cfg_scale_speaker: float = 5.0
-    cfg_guidance_mode: str = "independent"
-    cfg_scale: float | None = None
-    cfg_min_t: float = 0.5
-    cfg_max_t: float = 1.0
-    truncation_factor: float | None = None
-    rescale_k: float | None = None
-    rescale_sigma: float | None = None
-    context_kv_cache: bool = True
-    speaker_kv_scale: float | None = None
-    speaker_kv_min_t: float | None = None
-    speaker_kv_max_layers: int | None = None
-    speaker_uncond_mode: str = "mask"
-    seed: int | None = None
-    t_schedule_mode: str = "linear"
-    sway_coeff: float = -1.0
-    trim_tail: bool = True
-    tail_window_size: int = 20
-    tail_std_threshold: float = 0.05
-    tail_mean_threshold: float = 0.1
-    lora_adapter: str | None = None
-
-
-@dataclass
-class SamplingResult:
-    audio: torch.Tensor
-    audios: list[torch.Tensor]
-    sample_rate: int
-    stage_timings: list[tuple[str, float]]
-    total_to_decode: float
-    used_seed: int
-    messages: list[str]
-
-
-def batch_compatibility_key(req: SamplingRequest) -> tuple | None:
-    """Requests with equal keys can share one synthesize_batch call."""
-    if str(req.speaker_uncond_mode).strip().lower() == "noise":
-        return None
-    if req.ref_embed is not None:
-        speaker_kind = "embed"
-    elif req.no_ref:
-        speaker_kind = "none"
-    else:
-        speaker_kind = "reference"
-    return (
-        req.lora_adapter,
-        req.num_steps,
-        req.cfg_guidance_mode,
-        req.cfg_scale_text,
-        req.cfg_scale_caption,
-        req.cfg_scale_speaker,
-        req.cfg_scale,
-        req.cfg_min_t,
-        req.cfg_max_t,
-        req.truncation_factor,
-        req.rescale_k,
-        req.rescale_sigma,
-        req.context_kv_cache,
-        req.speaker_kv_scale,
-        req.speaker_kv_min_t,
-        req.speaker_kv_max_layers,
-        req.speaker_uncond_mode,
-        req.t_schedule_mode,
-        req.sway_coeff,
-        req.max_text_len,
-        req.max_caption_len,
-        speaker_kind,
-        req.caption is not None and req.caption.strip() != "",
-    )
-
-
-_TRAILING_PUNCT = "。．.！!？?…‥、,〜~」』）)"
-
-
-def _is_trailing_punct(token: str) -> bool:
-    """A token made only of sentence-final punctuation (SentencePiece's ▁ ignored)."""
-    text = token.replace("▁", "")
-    return bool(text) and all(ch in _TRAILING_PUNCT for ch in text)
-
-
-@dataclass
-class _RequestPlan:
-    req: SamplingRequest
-    messages: list[str]
-    stage_timings: list[tuple[str, float]]
-    num_steps: int
-    manual_seconds: float | None
-    duration_scale: float
-    min_seconds: float
-    max_seconds: float
-    num_candidates: int
-    decode_mode: str
-    normalized_text: str
-    text_max_len: int
-    caption_max_len: int
-    has_caption_text: bool
-    truncation_factor: float | None
-    rescale_k: float | None
-    rescale_sigma: float | None
-    speaker_kv_scale: float | None
-    speaker_kv_min_t: float | None
-    speaker_kv_max_layers: int | None
-    cfg_mode: str
-    cfg_scale_text: float
-    cfg_scale_caption: float
-    cfg_scale_speaker: float
-    used_seed: int
-    latent_steps: int = 0
-    target_samples: int = 0
-    patched_steps: int = 0
+    # Encode reading text without rare long tokens (see token_split.py). The rule was tuned
+    # on v4.1 Small and is not evaluated on v5 yet.
+    split_rare_tokens: bool = False
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
     """Right-pad along dim 1 with zeros (False for masks) and concatenate along dim 0."""
     if tensors[0] is None:
         return None
+    if tensors[0].ndim < 2:
+        return torch.cat(tensors, dim=0)
     width = max(t.shape[1] for t in tensors)
     return torch.cat(
         [
@@ -353,339 +141,23 @@ def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
     )
 
 
-def _maybe_compile_inference_model(
-    model: TextToLatentRFDiT,
-    *,
-    enabled: bool,
-    dynamic: bool,
-) -> TextToLatentRFDiT:
-    if not enabled:
-        return model
-    if not hasattr(torch, "compile"):
-        raise RuntimeError("compile_model=True requires torch.compile (PyTorch 2+).")
-    compile_kwargs = {"dynamic": bool(dynamic)}
-    model.encode_conditions = torch.compile(model.encode_conditions, **compile_kwargs)
-    model.build_context_kv_cache = torch.compile(model.build_context_kv_cache, **compile_kwargs)
-    model.forward_with_encoded_conditions = torch.compile(
-        model.forward_with_encoded_conditions,
-        **compile_kwargs,
-    )
-    return model
-
-
-def _move_inference_module(
-    module: torch.nn.Module,
-    *,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.nn.Module:
-    module.to(device=device)
-    with torch.no_grad():
-        for param in module.parameters():
-            if param.is_floating_point() and param.dtype != dtype:
-                param.data = param.data.to(device=device, dtype=dtype)
-                if param.grad is not None:
-                    param.grad.data = param.grad.data.to(device=device, dtype=dtype)
-        for child in module.modules():
-            for name, buffer in child._buffers.items():
-                if buffer is None:
-                    continue
-                if buffer.is_floating_point() and buffer.dtype != dtype:
-                    child._buffers[name] = buffer.to(device=device, dtype=dtype)
-                elif buffer.device != device:
-                    child._buffers[name] = buffer.to(device=device)
-    return module
-
-
-def resolve_runtime_dtype(*, precision: str, device: torch.device) -> torch.dtype:
-    mode = str(precision).strip().lower()
-    if mode == "fp32":
-        return torch.float32
-    if mode == "bf16":
-        if device.type not in ("cuda", "xpu"):
-            raise ValueError("precision='bf16' currently requires CUDA or XPU device.")
-        return torch.bfloat16
-    raise ValueError(f"Unsupported precision={precision!r}. Expected one of: fp32, bf16.")
-
-
-def resolve_cfg_scales(
-    *,
-    cfg_guidance_mode: str,
-    cfg_scale_text: float,
-    cfg_scale_caption: float,
-    cfg_scale_speaker: float,
-    cfg_scale: float | None,
-    use_caption_condition: bool = True,
-    use_speaker_condition: bool = True,
-) -> tuple[float, float, float, list[str]]:
-    """Normalize/validate CFG scales for guidance mode."""
-    messages: list[str] = []
-    text_val = float(cfg_scale_text)
-    caption_val = float(cfg_scale_caption)
-    speaker_val = float(cfg_scale_speaker)
-
-    if cfg_scale is not None:
-        text_val = float(cfg_scale)
-        caption_val = float(cfg_scale)
-        speaker_val = float(cfg_scale)
-    if not use_speaker_condition:
-        if speaker_val > 0.0:
-            messages.append(
-                "info: speaker conditioning is disabled for this checkpoint or request; "
-                "ignoring cfg_scale_speaker."
-            )
-        speaker_val = 0.0
-
-    mode = str(cfg_guidance_mode).strip().lower()
-    enabled_vals = [value for value in (text_val, speaker_val) if value > 0.0]
-    if use_caption_condition and caption_val > 0.0:
-        enabled_vals.append(caption_val)
-    if mode == "joint" and enabled_vals and (max(enabled_vals) - min(enabled_vals) > 1e-6):
-        raise ValueError(
-            "cfg_guidance_mode='joint' requires equal enabled cfg_scale_text/cfg_scale_caption/cfg_scale_speaker, "
-            "or set cfg_scale."
-        )
-
-    return text_val, caption_val, speaker_val, messages
-
-
-def _load_torch_checkpoint_payload(path: Path) -> dict:
-    payload = torch.load(path, map_location="cpu", weights_only=True)
-    if not isinstance(payload, dict):
-        raise ValueError(f"Unsupported checkpoint payload type: {type(payload)!r}")
-    return payload
-
-
-_CONFIG_META_KEY = "config_json"
-_TEXT_ENCODER_CONFIG_META_KEY = "text_encoder_config_json"
-_INFERENCE_INT_CONFIG_KEYS = {
-    "max_text_len",
-    "max_caption_len",
-    "fixed_target_latent_steps",
-}
-_INFERENCE_FLOAT_CONFIG_KEYS = {"ref_max_seconds"}
-_INFERENCE_CONFIG_KEYS = _INFERENCE_INT_CONFIG_KEYS | _INFERENCE_FLOAT_CONFIG_KEYS
-_LEGACY_MAX_REF_SECONDS = 30.0
-_REFERENCE_LATENT_CACHE_SIZE = 32
-
-
-def _load_checkpoint_from_pt(
-    path: Path,
-) -> tuple[dict[str, torch.Tensor], dict, dict | None, dict | None]:
-    ckpt = _load_torch_checkpoint_payload(path)
-    model_state = ckpt.get("model")
-    model_cfg = ckpt.get("model_config")
-    train_cfg = ckpt.get("train_config")
-    text_encoder_config = ckpt.get("text_encoder_config")
-
-    if not isinstance(model_state, dict):
-        raise ValueError(f"Checkpoint missing model weights dictionary: {path}")
-    if not isinstance(model_cfg, dict):
-        raise ValueError(f"Checkpoint missing model_config dictionary: {path}")
-    if train_cfg is not None and not isinstance(train_cfg, dict):
-        raise ValueError(f"Checkpoint train_config must be a dictionary when present: {path}")
-    if text_encoder_config is not None and not isinstance(text_encoder_config, dict):
-        raise ValueError(
-            f"Checkpoint text_encoder_config must be a dictionary when present: {path}"
-        )
-
-    if checkpoint_state_uses_lora(model_state):
-        raise ValueError(
-            f"LoRA checkpoints must be loaded from adapter directories or merged safetensors: {path}"
-        )
-    return (
-        model_state,
-        model_cfg,
-        _extract_inference_train_config(train_cfg),
-        text_encoder_config,
-    )
-
-
-def _parse_json_mapping(
-    raw: str | None,
-    *,
-    field: str,
-    path: Path,
-    required: bool = False,
-) -> dict | None:
-    if raw is None:
-        if required:
-            raise ValueError(f"Missing required metadata field '{field}' in checkpoint: {path}")
-        return None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON in '{field}' metadata for checkpoint: {path}") from exc
-    if not isinstance(payload, dict):
-        raise ValueError(f"Metadata field '{field}' must decode to an object: {path}")
-    return payload
-
-
-def _extract_inference_train_config(raw: dict | None) -> dict | None:
-    if raw is None:
-        return None
-
-    inference_cfg: dict[str, int | float] = {}
-    for key in _INFERENCE_INT_CONFIG_KEYS:
-        value = raw.get(key)
-        if value is None:
-            continue
-        if not isinstance(value, int):
-            raise ValueError(f"Inference config key '{key}' must be int, got {type(value)!r}.")
-        inference_cfg[key] = int(value)
-
-    for key in _INFERENCE_FLOAT_CONFIG_KEYS:
-        value = raw.get(key)
-        if value is None:
-            continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"Inference config key '{key}' must be numeric, got {type(value)!r}.")
-        value_float = float(value)
-        if not math.isfinite(value_float):
-            raise ValueError(f"Inference config key '{key}' must be finite, got {value!r}.")
-        if value_float > 0.0:
-            inference_cfg[key] = value_float
-
-    return inference_cfg or None
-
-
-def _split_flat_checkpoint_config(path: Path, flat_config: dict) -> tuple[dict, dict | None]:
-    model_cfg: dict[str, object] = {}
-    inference_cfg: dict[str, int | float] = {}
-    for key, value in flat_config.items():
-        if key in _INFERENCE_INT_CONFIG_KEYS:
-            if not isinstance(value, int):
-                raise ValueError(
-                    f"Inference config key '{key}' must be int in checkpoint metadata: {path}"
-                )
-            inference_cfg[key] = int(value)
-            continue
-        if key in _INFERENCE_FLOAT_CONFIG_KEYS:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError(
-                    f"Inference config key '{key}' must be numeric in checkpoint metadata: {path}"
-                )
-            value_float = float(value)
-            if not math.isfinite(value_float):
-                raise ValueError(
-                    f"Inference config key '{key}' must be finite in checkpoint metadata: {path}"
-                )
-            if value_float > 0.0:
-                inference_cfg[key] = value_float
-            continue
-        model_cfg[key] = value
-    return model_cfg, (inference_cfg or None)
-
-
-def _default_max_ref_seconds(train_cfg: dict | None) -> float:
-    if isinstance(train_cfg, dict):
-        value = train_cfg.get("ref_max_seconds")
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            value_float = float(value)
-            if math.isfinite(value_float) and value_float > 0.0:
-                return value_float
-    return _LEGACY_MAX_REF_SECONDS
-
-
-def _load_checkpoint_from_safetensors(
-    path: Path,
-) -> tuple[dict[str, torch.Tensor], dict, dict | None, dict | None]:
-    model_state = load_safetensors_file(str(path), device="cpu")
-    if not isinstance(model_state, dict) or not model_state:
-        raise ValueError(f"Safetensors checkpoint has no model weights: {path}")
-
-    with safe_open(str(path), framework="pt", device="cpu") as handle:
-        metadata = handle.metadata() or {}
-
-    if parse_quantization_metadata(metadata) is not None:
-        model_state, _ = unflatten_quantized_state_dict(
-            model_state,
-            metadata=metadata,
-        )
-
-    flat_config = _parse_json_mapping(
-        metadata.get(_CONFIG_META_KEY),
-        field=_CONFIG_META_KEY,
-        path=path,
-        required=True,
-    )
-    text_encoder_config = _parse_json_mapping(
-        metadata.get(_TEXT_ENCODER_CONFIG_META_KEY),
-        field=_TEXT_ENCODER_CONFIG_META_KEY,
-        path=path,
-    )
-    model_cfg, inference_cfg = _split_flat_checkpoint_config(path=path, flat_config=flat_config)
-    return model_state, model_cfg, inference_cfg, text_encoder_config
-
-
-def _load_checkpoint_for_inference(
-    path: Path,
-) -> tuple[dict[str, torch.Tensor], dict, dict | None, dict | None]:
-    if path.suffix.lower() == ".safetensors":
-        return _load_checkpoint_from_safetensors(path)
-    return _load_checkpoint_from_pt(path)
-
-
-def _split_hf_checkpoint_source(source: str) -> tuple[str, str | None]:
-    raw = str(source).strip().strip("/")
-    if not raw:
-        raise ValueError("Hugging Face checkpoint source must be non-empty.")
-    parts = raw.split("/")
-    if any(part in {"", ".", ".."} for part in parts):
-        raise ValueError(f"Invalid Hugging Face checkpoint source: {source!r}")
-    if len(parts) <= 2:
-        return raw, None
-    if len(parts) != 3:
-        raise ValueError(
-            f"Hugging Face checkpoint subfolders must use owner/repo/subfolder format: {source!r}"
-        )
-    return "/".join(parts[:2]), "/".join(parts[2:])
-
-
-def download_hf_checkpoint(source: str) -> str:
-    """Download an Irodori checkpoint and any bundled tokenizer assets.
-
-    ``source`` accepts either a Hugging Face repo id or ``repo_id/subfolder``.
-    """
-    from huggingface_hub import snapshot_download
-
-    repo_id, subfolder = _split_hf_checkpoint_source(source)
-    if subfolder is None:
-        checkpoint_relative = Path("model.safetensors")
-        allow_patterns = ["model.safetensors", "tokenizer/*"]
-    else:
-        checkpoint_relative = Path(subfolder) / "model.safetensors"
-        allow_patterns = [
-            checkpoint_relative.as_posix(),
-            f"{subfolder}/tokenizer/*",
-            "tokenizer/*",
-        ]
-    snapshot_dir = Path(
-        snapshot_download(
-            repo_id=repo_id,
-            allow_patterns=allow_patterns,
-        )
-    )
-    checkpoint_path = snapshot_dir / checkpoint_relative
-    if not checkpoint_path.is_file():
-        raise FileNotFoundError(
-            f"Hugging Face checkpoint source has no model.safetensors: {source}"
-        )
-    return str(checkpoint_path)
-
-
-def _resolve_tokenizer_source(checkpoint_path: Path, fallback_repo: str) -> tuple[str, bool]:
-    bundled_candidates = (
-        checkpoint_path.parent / "tokenizer",
-        checkpoint_path.parent.parent / "tokenizer",
-    )
-    for bundled in bundled_candidates:
-        if (bundled / "tokenizer_config.json").is_file():
-            return str(bundled), True
-    return fallback_repo, False
+def _record_stage(
+    plans: Sequence[RequestPlan], name: str, seconds: float, log_fn: LogFn, *, detail: str = ""
+) -> None:
+    """Add a finished stage to the timings of every plan it served, and log it once."""
+    for plan in plans:
+        plan.stage_timings.append((name, seconds))
+    log_fn(f"[runtime] {name}{detail}: {seconds * 1000.0:.1f} ms")
 
 
 class InferenceRuntime:
+    """A model, its tokenizer and a codec on their devices, ready to synthesize.
+
+    Build one with :meth:`from_key` (or share one through :func:`get_cached_runtime`) and
+    call :meth:`synthesize` or :meth:`synthesize_batch`. Calls are serialized by a lock, so
+    a runtime can be used from several threads.
+    """
+
     def __init__(
         self,
         *,
@@ -694,127 +166,51 @@ class InferenceRuntime:
         train_cfg: dict | None,
         model: TextToLatentRFDiT,
         tokenizer: PretrainedTextTokenizer,
-        caption_tokenizer: PretrainedTextTokenizer | None,
         codec: DACVAECodec,
-        default_text_max_len: int,
-        default_caption_max_len: int,
-        default_max_ref_seconds: float = _LEGACY_MAX_REF_SECONDS,
     ) -> None:
+        """``train_cfg`` is the ``train_config`` of ``checkpoint.load_checkpoint``; the
+        limits of requests default to its values (``checkpoint.InferenceDefaults``)."""
         self.key = key
         self.model_device = resolve_runtime_device(key.model_device)
         self.codec_device = resolve_runtime_device(key.codec_device)
         self.model_cfg = model_cfg
         self.train_cfg = train_cfg
         self.model = model
+        # Captions always use the tokenizer as trained; reading text can avoid rare tokens.
+        self.caption_tokenizer = tokenizer
         self.tokenizer = tokenizer
-        self.caption_tokenizer = caption_tokenizer
+        if key.split_rare_tokens:
+            if model_cfg.text_tokenizer_repo != SPLIT_TOKENIZER_REPO:
+                raise ValueError(
+                    "split_rare_tokens is only available for checkpoints that use the "
+                    f"{SPLIT_TOKENIZER_REPO} tokenizer (its thresholds are on that tokenizer's "
+                    f"score scale); this checkpoint uses {model_cfg.text_tokenizer_repo}."
+                )
+            self.tokenizer = tokenizer.with_rare_token_split()
         self.codec = codec
-        self.default_text_max_len = default_text_max_len
-        self.default_caption_max_len = default_caption_max_len
-        self.default_max_ref_seconds = float(default_max_ref_seconds)
+        self.defaults = InferenceDefaults.from_train_config(train_cfg)
         self.watermarker = SilentCipherWatermarker(device=str(self.codec_device))
         self._infer_lock = threading.Lock()
         self._model_dtype = next(self.model.parameters()).dtype
+        # Adapter directory -> name of the adapter once it is loaded into the model.
         self._lora_adapter_names: dict[str, str] = {}
-        self._reference_latents: OrderedDict[tuple, tuple[torch.Tensor, list[str]]] = OrderedDict()
+        self._reference_wavs = ReferenceWavCache()
+
+    # ------------------------------------------------------------------------ loading
 
     @classmethod
     def from_key(cls, key: RuntimeKey) -> InferenceRuntime:
+        """Load the checkpoint, its tokenizer and the codec that ``key`` names."""
         model_device = resolve_runtime_device(key.model_device)
         codec_device = resolve_runtime_device(key.codec_device)
-        model_dtype = resolve_runtime_dtype(
-            precision=key.model_precision,
-            device=model_device,
-        )
-        codec_dtype = resolve_runtime_dtype(
-            precision=key.codec_precision,
-            device=codec_device,
-        )
+        model_dtype = resolve_runtime_dtype(precision=key.model_precision, device=model_device)
+        codec_dtype = resolve_runtime_dtype(precision=key.codec_precision, device=codec_device)
 
-        checkpoint_path = Path(key.checkpoint)
-        model_state, model_cfg_dict, train_cfg, text_encoder_config = (
-            _load_checkpoint_for_inference(checkpoint_path)
-        )
-        model_cfg = merge_dataclass_overrides(
-            ModelConfig(),
-            model_cfg_dict,
-            section="checkpoint model_config",
-        )
-
-        model = TextToLatentRFDiT(
-            model_cfg,
-            pretrained_backbone_config=text_encoder_config,
-            load_pretrained_backbone_weights=not model_cfg.use_pretrained_text_encoder,
-        )
-        quantized_model = is_torchao_quantized_state_dict(model_state)
-        model.load_state_dict(
-            model_state,
-            assign=model_cfg.use_pretrained_text_encoder or quantized_model,
-        )
-        model = model.to(model_device)
-        model = _move_inference_module(model, device=model_device, dtype=model_dtype)
+        checkpoint = load_checkpoint(key.checkpoint)
+        model = move_module(build_model(checkpoint), device=model_device, dtype=model_dtype)
         model.eval()
-        model = _maybe_compile_inference_model(
-            model,
-            enabled=bool(key.compile_model),
-            dynamic=bool(key.compile_dynamic),
-        )
-
-        text_tokenizer_source, text_tokenizer_is_local = _resolve_tokenizer_source(
-            checkpoint_path,
-            model_cfg.text_tokenizer_repo,
-        )
-        tokenizer = PretrainedTextTokenizer.from_pretrained(
-            repo_id=text_tokenizer_source,
-            add_bos=bool(model_cfg.text_add_bos),
-            local_files_only=text_tokenizer_is_local,
-            revision=None if text_tokenizer_is_local else model_cfg.text_encoder_revision,
-        )
-        if (
-            not model_cfg.use_pretrained_text_encoder
-            and tokenizer.vocab_size != model_cfg.text_vocab_size
-        ):
-            raise ValueError(
-                f"text_vocab_size mismatch: checkpoint text_vocab_size={model_cfg.text_vocab_size} but tokenizer "
-                f"({model_cfg.text_tokenizer_repo}) vocab_size={tokenizer.vocab_size}."
-            )
-        # The split threshold is on this tokenizer's score scale; leave other models unchanged.
-        if key.split_rare_tokens and model_cfg.text_tokenizer_repo == SPLIT_TOKENIZER_REPO:
-            tokenizer.enable_rare_token_split()
-        caption_tokenizer = None
-        if model_cfg.use_caption_condition:
-            caption_tokenizer_source, caption_tokenizer_is_local = _resolve_tokenizer_source(
-                checkpoint_path,
-                model_cfg.caption_tokenizer_repo_resolved,
-            )
-            caption_tokenizer = PretrainedTextTokenizer.from_pretrained(
-                repo_id=caption_tokenizer_source,
-                add_bos=model_cfg.caption_add_bos_resolved,
-                local_files_only=caption_tokenizer_is_local,
-                revision=(None if caption_tokenizer_is_local else model_cfg.text_encoder_revision),
-            )
-            if (
-                not model_cfg.use_pretrained_text_encoder
-                and caption_tokenizer.vocab_size != model_cfg.caption_vocab_size_resolved
-            ):
-                raise ValueError(
-                    f"caption_vocab_size mismatch: checkpoint caption_vocab_size={model_cfg.caption_vocab_size_resolved} but tokenizer ({model_cfg.caption_tokenizer_repo_resolved}) "
-                    f"vocab_size={caption_tokenizer.vocab_size}."
-                )
-
-        default_text_max_len = 256
-        default_caption_max_len = default_text_max_len
-        default_max_ref_seconds = _default_max_ref_seconds(train_cfg)
-        if isinstance(train_cfg, dict):
-            ckpt_text_max_len = train_cfg.get("max_text_len")
-            if isinstance(ckpt_text_max_len, int) and ckpt_text_max_len > 0:
-                default_text_max_len = int(ckpt_text_max_len)
-            ckpt_caption_max_len = train_cfg.get("max_caption_len")
-            if isinstance(ckpt_caption_max_len, int) and ckpt_caption_max_len > 0:
-                default_caption_max_len = int(ckpt_caption_max_len)
-            else:
-                default_caption_max_len = default_text_max_len
-
+        model_cfg = model.cfg
+        tokenizer = load_tokenizer(key.checkpoint, model_cfg)
         codec = DACVAECodec.load(
             repo_id=key.codec_repo,
             device=str(codec_device),
@@ -827,28 +223,48 @@ class InferenceRuntime:
                 f"Latent dimension mismatch: checkpoint latent_dim={model_cfg.latent_dim} but codec latent_dim={codec.latent_dim}. "
                 "Use a compatible codec/checkpoint pair."
             )
-
         return cls(
             key=key,
             model_cfg=model_cfg,
-            train_cfg=train_cfg if isinstance(train_cfg, dict) else None,
+            train_cfg=checkpoint.train_config,
             model=model,
             tokenizer=tokenizer,
-            caption_tokenizer=caption_tokenizer,
             codec=codec,
-            default_text_max_len=default_text_max_len,
-            default_caption_max_len=default_caption_max_len,
-            default_max_ref_seconds=default_max_ref_seconds,
         )
 
-    def _resolve_lora_adapter_path(self, adapter_path: str | None) -> str | None:
-        if adapter_path is None:
-            return None
-        raw = str(adapter_path).strip()
-        if raw.lower() in {"", "none", "null", "off", "disable", "disabled", "base"}:
-            return None
+    def unload(self) -> None:
+        """Drop the model, tokenizer and codec and release their device memory. The runtime
+        cannot be used afterwards."""
+        del self.model
+        del self.tokenizer
+        del self.caption_tokenizer
+        del self.codec
+        release_device_memory(self.model_device, self.codec_device)
 
-        path = Path(raw).expanduser()
+    # ------------------------------------------------------------------ small helpers
+
+    @property
+    def is_meanflow(self) -> bool:
+        """Whether the model is a MeanFlow model (few steps, no guidance at inference)."""
+        return self.model_cfg.flow_parameterization == "meanflow"
+
+    @property
+    def _hop_length(self) -> int:
+        """Audio samples per latent frame."""
+        return int(self.codec.model.hop_length)
+
+    def _frames_to_seconds(self, frames: int) -> float:
+        return frames * self._hop_length / float(self.codec.sample_rate)
+
+    # ---------------------------------------------------------------------------- LoRA
+
+    @staticmethod
+    def _resolve_lora_adapter_path(adapter_dir: str | None) -> str | None:
+        """The checked, absolute path of the adapter directory a request names
+        (``SamplingRequest.lora_adapter_dir``); None stays None, the base model."""
+        if adapter_dir is None:
+            return None
+        path = Path(adapter_dir).expanduser()
         if not path.is_dir():
             raise FileNotFoundError(f"LoRA adapter directory not found: {path}")
         if not is_lora_adapter_dir(path):
@@ -857,64 +273,58 @@ class InferenceRuntime:
             )
         return str(path.resolve())
 
-    @staticmethod
-    def _adapter_name_for_path(path: str) -> str:
-        digest = hashlib.sha1(path.encode("utf-8")).hexdigest()[:16]
-        return f"runtime_{digest}"
-
-    def _prepare_lora_for_request(
+    def _select_lora_adapter(
         self,
-        adapter_path: str | None,
+        req: SamplingRequest,
         *,
         messages: list[str],
         stage_timings: list[tuple[str, float]],
-        log_fn: Callable[[str], None],
-    ) -> Any:
-        should_time = adapter_path is not None and str(adapter_path).strip() != ""
-        t0 = _measure_start(self.model_device) if should_time else None
+        log_fn: LogFn,
+    ) -> AbstractContextManager:
+        """Make the model run with the adapter that ``req`` names, or without one.
+
+        Adapters stay loaded once used, and a later request switches between them. The
+        result is a context manager to hold while sampling: it suspends the loaded adapters
+        for a request that wants the base model.
+        """
+        timed = req.lora_adapter is not None and str(req.lora_adapter).strip() != ""
+        start = start_timer(self.model_device) if timed else None
         try:
-            return self._prepare_lora_for_request_inner(
-                adapter_path,
-                messages=messages,
-                log_fn=log_fn,
-            )
-        finally:
-            if t0 is not None:
-                stage_sec = _measure_end(self.model_device, t0)
-                stage_timings.append(("prepare_lora", stage_sec))
-                log_fn(f"[runtime] prepare_lora: {stage_sec * 1000.0:.1f} ms")
-
-    def _prepare_lora_for_request_inner(
-        self,
-        adapter_path: str | None,
-        *,
-        messages: list[str],
-        log_fn: Callable[[str], None],
-    ) -> Any:
-        resolved_path = self._resolve_lora_adapter_path(adapter_path)
-        if resolved_path is None:
-            disable_adapter = getattr(self.model, "disable_adapter", None)
-            if callable(disable_adapter):
-                msg = "info: dynamic LoRA disabled for this request; using base model."
-                messages.append(msg)
-                log_fn(msg)
-                return disable_adapter()
+            resolved_path = self._resolve_lora_adapter_path(req.lora_adapter_dir)
+            if resolved_path is None:
+                return self._without_lora_adapter(messages=messages, log_fn=log_fn)
+            self._activate_lora_adapter(resolved_path, messages=messages, log_fn=log_fn)
             return nullcontext()
+        finally:
+            if start is not None:
+                seconds = elapsed_seconds(start, self.model_device)
+                stage_timings.append(("prepare_lora", seconds))
+                log_fn(f"[runtime] prepare_lora: {seconds * 1000.0:.1f} ms")
 
-        if self.key.compile_model:
-            raise RuntimeError("Dynamic LoRA loading is not compatible with compile_model=True.")
+    def _without_lora_adapter(
+        self, *, messages: list[str], log_fn: LogFn
+    ) -> AbstractContextManager:
+        # Only a model that an adapter was loaded into has something to switch off.
+        disable_adapter = getattr(self.model, "disable_adapter", None)
+        if not callable(disable_adapter):
+            return nullcontext()
+        msg = "info: dynamic LoRA disabled for this request; using base model."
+        messages.append(msg)
+        log_fn(msg)
+        return disable_adapter()
 
+    def _activate_lora_adapter(
+        self, resolved_path: str, *, messages: list[str], log_fn: LogFn
+    ) -> None:
         adapter_name = self._lora_adapter_names.get(resolved_path)
         if adapter_name is None:
-            adapter_name = self._adapter_name_for_path(resolved_path)
+            digest = hashlib.sha1(resolved_path.encode("utf-8")).hexdigest()[:16]
+            adapter_name = f"runtime_{digest}"
             msg = f"info: loading LoRA adapter: {resolved_path}"
-            messages.append(msg)
-            log_fn(msg)
         else:
             msg = f"info: using cached LoRA adapter: {resolved_path}"
-            messages.append(msg)
-            log_fn(msg)
-
+        messages.append(msg)
+        log_fn(msg)
         self.model = load_lora_adapter(
             self.model,
             resolved_path,
@@ -923,583 +333,116 @@ class InferenceRuntime:
             torch_device=str(self.model_device),
         )
         self._lora_adapter_names[resolved_path] = adapter_name
-        self.model = _move_inference_module(
-            self.model,
-            device=self.model_device,
-            dtype=self._model_dtype,
-        )
+        # Bring the weights of a newly loaded adapter to the model's device and dtype.
+        self.model = move_module(self.model, device=self.model_device, dtype=self._model_dtype)
         self.model.eval()
-        return nullcontext()
 
-    def _load_reference_latent(
-        self,
-        *,
-        req: SamplingRequest,
-        batch_size: int,
-        messages: list[str],
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        runtime_dtype = next(self.model.parameters()).dtype
-        max_ref_seconds = (
-            self.default_max_ref_seconds
-            if req.max_ref_seconds is None
-            else float(req.max_ref_seconds)
-        )
-        wav_paths = ([req.ref_wav] if req.ref_wav is not None else []) + list(req.ref_wavs or [])
-        latent_paths = ([req.ref_latent] if req.ref_latent is not None else []) + list(
-            req.ref_latents or []
-        )
-        if req.ref_wav is not None and req.ref_wavs:
-            raise ValueError("ref_wav and ref_wavs cannot be used together.")
-        if req.ref_latent is not None and req.ref_latents:
-            raise ValueError("ref_latent and ref_latents cannot be used together.")
-        if wav_paths and latent_paths:
-            raise ValueError("Waveform and latent reference inputs cannot be mixed.")
-        if any(not isinstance(path, str) or not path.strip() for path in wav_paths):
-            raise ValueError("Reference waveform paths must be non-empty strings.")
-        if any(not isinstance(path, str) or not path.strip() for path in latent_paths):
-            raise ValueError("Reference latent paths must be non-empty strings.")
-        if not self.model_cfg.use_speaker_condition_resolved:
-            if wav_paths or latent_paths:
-                messages.append(
-                    "info: speaker conditioning is disabled for this checkpoint; ignoring reference input."
-                )
-            return None, None
-        if req.no_ref:
-            ref_len = max(1, int(self.model_cfg.speaker_patch_size))
-            ref_latent_patched = torch.zeros(
-                (
-                    batch_size,
-                    ref_len,
-                    self.model_cfg.latent_dim * self.model_cfg.latent_patch_size,
-                ),
-                device=self.model_device,
-                dtype=runtime_dtype,
-            )
-            ref_mask = torch.zeros(
-                (batch_size, ref_len), dtype=torch.bool, device=self.model_device
-            )
-            return ref_latent_patched, ref_mask
-
-        if not wav_paths and not latent_paths:
-            raise ValueError("Specify ref_wav/ref_wavs/ref_latent/ref_latents, or set no_ref=True.")
-
-        max_ref_latent_steps = None
-        if max_ref_seconds > 0:
-            max_ref_latent_steps = max(
-                1,
-                math.ceil(
-                    max_ref_seconds
-                    * float(self.codec.sample_rate)
-                    / float(int(self.codec.model.hop_length))
-                ),
-            )
-
-        if latent_paths:
-            latent_pieces: list[torch.Tensor] = []
-            for path in latent_paths:
-                latent_raw = torch.load(path, map_location="cpu", weights_only=True)
-                piece = _coerce_latent_shape(
-                    latent_raw, latent_dim=self.model_cfg.latent_dim
-                ).unsqueeze(0)
-                if piece.shape[1] == 0:
-                    raise ValueError(f"Reference latent is empty: {path}")
-                latent_pieces.append(piece.to(dtype=runtime_dtype))
-                if (
-                    max_ref_latent_steps is not None
-                    and sum(int(item.shape[1]) for item in latent_pieces) >= max_ref_latent_steps
-                ):
-                    break
-            ref_latent = torch.cat(latent_pieces, dim=1)
-            if len(latent_paths) > 1:
-                messages.append(
-                    f"info: concatenated {len(latent_pieces)}/{len(latent_paths)} reference latents "
-                    f"in input order ({ref_latent.shape[1]} steps before max-length trimming)."
-                )
-        else:
-            key = _reference_latent_key(req, wav_paths, max_ref_seconds)
-            if key in self._reference_latents:
-                self._reference_latents.move_to_end(key)
-            else:
-                self._reference_latents[key] = self._encode_reference_wavs(
-                    req=req,
-                    wav_paths=wav_paths,
-                    max_ref_seconds=max_ref_seconds,
-                    max_ref_latent_steps=max_ref_latent_steps,
-                )
-                if len(self._reference_latents) > _REFERENCE_LATENT_CACHE_SIZE:
-                    self._reference_latents.popitem(last=False)
-            ref_latent, branch_messages = self._reference_latents[key]
-            messages.extend(branch_messages)
-
-        if max_ref_latent_steps is not None and ref_latent.shape[1] > max_ref_latent_steps:
-            messages.append(
-                f"warning: combined reference latent steps ({ref_latent.shape[1]}) exceed "
-                f"max_ref_seconds bound ({max_ref_latent_steps} steps). "
-                "Trimming the concatenated reference latent."
-            )
-            ref_latent = ref_latent[:, :max_ref_latent_steps]
-
-        ref_latent_patched = patchify_latent(ref_latent, self.model_cfg.latent_patch_size).to(
-            device=self.model_device,
-            dtype=runtime_dtype,
-        )
-        if ref_latent_patched.shape[1] == 0:
-            raise ValueError(
-                "Reference latent length became zero after patchify. Use longer reference audio."
-            )
-        if batch_size > 1:
-            ref_latent_patched = ref_latent_patched.repeat(batch_size, 1, 1)
-        ref_mask = torch.ones(
-            (batch_size, ref_latent_patched.shape[1]),
-            dtype=torch.bool,
-            device=self.model_device,
-        )
-        return ref_latent_patched, ref_mask
-
-    def _encode_reference_wavs(
-        self,
-        *,
-        req: SamplingRequest,
-        wav_paths: list[str],
-        max_ref_seconds: float,
-        max_ref_latent_steps: int | None,
-    ) -> tuple[torch.Tensor, list[str]]:
-        messages: list[str] = []
-        if req.ref_normalize_db is not None:
-            messages.append(
-                f"info: reference loudness normalize enabled per clip (target_db={float(req.ref_normalize_db):.2f}, includes peak safety scaling)."
-            )
-        elif req.ref_ensure_max:
-            messages.append(
-                "info: reference peak safety scaling enabled per clip (ensure_max=True)."
-            )
-        latent_pieces = []
-        for path in wav_paths:
-            wav, sr = _load_audio(path)
-            if len(wav_paths) == 1 and max_ref_seconds > 0:
-                max_ref_samples = max(1, int(max_ref_seconds * float(sr)))
-                if wav.shape[1] > max_ref_samples:
-                    messages.append(
-                        f"warning: reference audio exceeds max_ref_seconds ({max_ref_seconds}s). "
-                        f"Trimming from {float(wav.shape[1]) / float(sr):.2f}s to {float(max_ref_samples) / float(sr):.2f}s."
-                    )
-                    wav = wav[:, :max_ref_samples]
-            piece = self.codec.encode_waveform(
-                wav.unsqueeze(0),
-                sample_rate=int(sr),
-                normalize_db=req.ref_normalize_db,
-                ensure_max=bool(req.ref_ensure_max),
-            ).cpu()
-            if piece.shape[1] == 0:
-                raise ValueError(f"Reference waveform produced an empty latent: {path}")
-            latent_pieces.append(piece)
-            if (
-                max_ref_latent_steps is not None
-                and sum(int(item.shape[1]) for item in latent_pieces) >= max_ref_latent_steps
-            ):
-                break
-        ref_latent = torch.cat(latent_pieces, dim=1)
-        if len(wav_paths) > 1:
-            messages.append(
-                f"info: encoded and concatenated {len(latent_pieces)}/{len(wav_paths)} "
-                "reference waveforms in input order "
-                f"({ref_latent.shape[1]} latent steps before max-length trimming)."
-            )
-        return ref_latent, messages
-
-    def _load_speaker_embedding_condition(
-        self,
-        *,
-        req: SamplingRequest,
-        batch_size: int,
-        messages: list[str],
-    ) -> tuple[
-        torch.Tensor | None,
-        torch.Tensor | None,
-    ]:
-        if req.ref_embed is None:
-            return None, None
-        if not self.model_cfg.use_speaker_condition_resolved:
-            messages.append(
-                "info: speaker conditioning is disabled for this checkpoint; ignoring speaker embedding."
-            )
-            return None, None
-        if (
-            req.ref_wav is not None
-            or req.ref_wavs
-            or req.ref_latent is not None
-            or req.ref_latents
-            or req.no_ref
-        ):
-            raise ValueError(
-                "ref_embed/--ref-embed cannot be combined with reference inputs or no_ref. "
-                "Use exactly one speaker conditioning source."
-            )
-
-        runtime_dtype = next(self.model.parameters()).dtype
-        speaker_embedding = load_speaker_inversion_payload(req.ref_embed)["speaker_embedding"]
-        state, mask = speaker_inversion_batch_tensors(
-            speaker_embedding,
-            batch_size=batch_size,
-            device=self.model_device,
-            dtype=runtime_dtype,
-        )
-        messages.append(
-            "info: using speaker inversion embedding "
-            f"tokens={state.shape[1]} uncond_mode={req.speaker_uncond_mode}."
-        )
-        return state, mask
+    # ----------------------------------------------------------------------- synthesis
 
     def synthesize(
         self,
         req: SamplingRequest,
         *,
-        log_fn: Callable[[str], None] | None = None,
+        log_fn: LogFn | None = None,
         step_callback: Callable[[int, int], None] | None = None,
     ) -> SamplingResult:
+        """Synthesize one request; see :meth:`synthesize_batch`."""
         return self.synthesize_batch([req], log_fn=log_fn, step_callback=step_callback)[0]
-
-    def _duration_tokens(
-        self, ids: torch.Tensor, mask: torch.Tensor, token_frames: torch.Tensor
-    ) -> dict:
-        """Predicted frames of each text token of the first candidate, for length_check.py.
-
-        ``frames``: one value per non-padding token (BOS included).
-        ``content_frames``: their sum without the BOS and the punctuation-only tokens that end the
-        text. Those edge tokens carry the silence before and after the speech in the training data
-        (the BOS alone adds about 0.85 s), so the content sum is how long the words themselves take.
-        ``last_token``: the last token of the normalized text, which tells whether it ends with
-        punctuation.
-        """
-        n = int(mask[0].sum())
-        frames = [float(x) for x in token_frames[0, :n].detach().float().cpu()]
-        tokens = self.tokenizer.tokenizer.convert_ids_to_tokens([int(x) for x in ids[0, :n]])
-        start = 1 if self.tokenizer.add_bos else 0
-        end = n
-        while end > start and _is_trailing_punct(tokens[end - 1]):
-            end -= 1
-        return {
-            "frames": frames,
-            "content_frames": float(sum(frames[start:end])),
-            "last_token": tokens[-1] if tokens else None,
-        }
 
     def synthesize_batch(
         self,
         requests: Sequence[SamplingRequest],
         *,
-        log_fn: Callable[[str], None] | None = None,
+        log_fn: LogFn | None = None,
         step_callback: Callable[[int, int], None] | None = None,
     ) -> list[SamplingResult]:
-        def _log(msg: str) -> None:
+        """Synthesize several requests in one sampler run; one result per request, in order.
+
+        The requests must agree on everything the sampler shares between rows (equal
+        :func:`batch_compatibility_key`); text, captions, reference, length, seed and
+        candidate count may differ. Each candidate of each request is one row of the batch.
+
+        ``log_fn`` receives progress lines, ``step_callback(done, total)`` is called before
+        the first sampling step and after each step.
+        """
+
+        def log(msg: str) -> None:
             if log_fn is not None:
                 log_fn(msg)
 
         if not requests:
             raise ValueError("synthesize_batch requires at least one request.")
-        # Per-token duration prediction of the (last) request; see _duration_tokens.
-        self.last_duration_tokens = None
-        if len(requests) > 1:
-            first_key = batch_compatibility_key(requests[0])
-            if first_key is None:
-                raise ValueError("Request 0 cannot run in a batch; see batch_compatibility_key.")
-            for index, req in enumerate(requests[1:], start=1):
-                if batch_compatibility_key(req) != first_key:
-                    raise ValueError(
-                        f"Request {index} cannot share a batch with request 0; "
-                        "see batch_compatibility_key."
-                    )
+        tag_scale = shared_tag_scale(requests)
+        check_batch_compatible(requests, tag_scale=tag_scale)
 
-        plans = [self._plan_request(req, log_fn=_log) for req in requests]
-        post_load_t0 = _measure_start(self.model_device, self.codec_device)
+        plans = [self._plan_request(req, log_fn=log) for req in requests]
+        started = start_timer(self.model_device, self.codec_device)
         lora_messages: list[str] = []
         lora_timings: list[tuple[str, float]] = []
-
         with (
             self._infer_lock,
-            self._prepare_lora_for_request(
-                requests[0].lora_adapter,
+            self._select_lora_adapter(
+                requests[0],
                 messages=lora_messages,
                 stage_timings=lora_timings,
-                log_fn=_log,
+                log_fn=log,
             ),
             torch.inference_mode(),
         ):
             for plan in plans:
                 plan.messages.extend(lora_messages)
                 plan.stage_timings.extend(lora_timings)
-            (
-                text_ids,
-                text_mask,
-                caption_ids,
-                caption_mask,
-                speaker_state_override,
-                speaker_mask_override,
-                ref_latent,
-                ref_mask,
-            ) = (
-                _right_pad_cat(list(rows))
-                for rows in zip(
-                    *(self._prepare_request_conditions(plan, log_fn=_log) for plan in plans),
-                    strict=True,
-                )
-            )
-
-            first = plans[0]
-            if len(plans) == 1:
-                batch_kwargs = {"sequence_length": first.patched_steps, "seed": first.used_seed}
-            else:
-                batch_kwargs = {
-                    "sequence_length": max(plan.patched_steps for plan in plans),
-                    "latent_mask": _right_pad_cat(
-                        [
-                            torch.ones(
-                                (plan.num_candidates, plan.patched_steps),
-                                dtype=torch.bool,
-                                device=self.model_device,
-                            )
-                            for plan in plans
-                        ]
-                    ),
-                    "initial_noise": _right_pad_cat(
-                        [
-                            draw_initial_noise(
-                                plan.used_seed,
-                                (
-                                    plan.num_candidates,
-                                    plan.patched_steps,
-                                    self.model_cfg.patched_latent_dim,
-                                ),
-                                device=self.model.device,
-                                dtype=self.model.dtype,
-                            )[0]
-                            for plan in plans
-                        ]
-                    ),
-                }
-
-            t0 = _measure_start(self.model_device)
-            if self.model_cfg.flow_parameterization == "meanflow":
-                z_patched = sample_euler_meanflow(
-                    model=self.model,
-                    text_input_ids=text_ids,
-                    text_mask=text_mask,
-                    ref_latent=ref_latent,
-                    ref_mask=ref_mask,
-                    caption_input_ids=caption_ids,
-                    caption_mask=caption_mask,
-                    speaker_state_override=speaker_state_override,
-                    speaker_mask_override=speaker_mask_override,
-                    speaker_uncond_mode=first.req.speaker_uncond_mode,
-                    num_steps=first.num_steps,
-                    step_callback=step_callback,
-                    **batch_kwargs,
-                )
-            else:
-                z_patched = sample_euler_rf_cfg(
-                    model=self.model,
-                    text_input_ids=text_ids,
-                    text_mask=text_mask,
-                    ref_latent=ref_latent,
-                    ref_mask=ref_mask,
-                    caption_input_ids=caption_ids,
-                    caption_mask=caption_mask,
-                    speaker_state_override=speaker_state_override,
-                    speaker_mask_override=speaker_mask_override,
-                    speaker_uncond_mode=first.req.speaker_uncond_mode,
-                    num_steps=first.num_steps,
-                    cfg_scale_text=first.cfg_scale_text,
-                    cfg_scale_caption=first.cfg_scale_caption,
-                    cfg_scale_speaker=first.cfg_scale_speaker,
-                    cfg_guidance_mode=first.cfg_mode,
-                    cfg_min_t=float(first.req.cfg_min_t),
-                    cfg_max_t=float(first.req.cfg_max_t),
-                    truncation_factor=first.truncation_factor,
-                    rescale_k=first.rescale_k,
-                    rescale_sigma=first.rescale_sigma,
-                    use_context_kv_cache=bool(first.req.context_kv_cache),
-                    speaker_kv_scale=first.speaker_kv_scale,
-                    speaker_kv_max_layers=first.speaker_kv_max_layers,
-                    speaker_kv_min_t=first.speaker_kv_min_t,
-                    t_schedule_mode=str(first.req.t_schedule_mode),
-                    sway_coeff=float(first.req.sway_coeff),
-                    step_callback=step_callback,
-                    **batch_kwargs,
-                )
-            stage_sec = _measure_end(self.model_device, t0)
-            sample_stage = (
-                "sample_meanflow"
-                if self.model_cfg.flow_parameterization == "meanflow"
-                else "sample_rf"
-            )
             for plan in plans:
-                plan.stage_timings.append((sample_stage, stage_sec))
-            _log(f"[runtime] {sample_stage}: {stage_sec * 1000.0:.1f} ms")
-
+                self._prepare_request(plan, include_untagged_text=tag_scale is not None, log_fn=log)
+            latents = self._generate(
+                plans, tag_scale=tag_scale, step_callback=step_callback, log_fn=log
+            )
             results = [
-                self._finish_request(plan, z_rows, post_load_t0=post_load_t0, log_fn=_log)
-                for plan, z_rows in zip(
-                    plans,
-                    z_patched.split([plan.num_candidates for plan in plans]),
-                    strict=True,
+                self._finish_request(plan, rows, started=started, log_fn=log)
+                for plan, rows in zip(
+                    plans, latents.split([plan.num_candidates for plan in plans]), strict=True
                 )
             ]
 
-        _log("[runtime] done synthesize")
+        log("[runtime] done synthesize")
         return results
 
-    def _plan_request(
-        self,
-        req: SamplingRequest,
-        *,
-        log_fn: Callable[[str], None],
-    ) -> _RequestPlan:
-        messages: list[str] = []
-        is_meanflow = self.model_cfg.flow_parameterization == "meanflow"
-        num_steps = (4 if is_meanflow else 40) if req.num_steps is None else int(req.num_steps)
-        if num_steps <= 0:
-            raise ValueError(f"num_steps must be > 0, got {req.num_steps}")
-        log_fn(
-            (
-                "[runtime] start synthesize "
-                "model_device={} model_precision={} codec_device={} codec_precision={} "
-                "silentcipher_watermark={} mode={} seconds={} steps={} seed={} candidates={} decode_mode={}"
-            ).format(
-                self.key.model_device,
-                self.key.model_precision,
-                self.key.codec_device,
-                self.key.codec_precision,
-                self.watermarker.ready,
-                req.cfg_guidance_mode,
-                req.seconds,
-                num_steps,
-                "random" if req.seed is None else int(req.seed),
-                req.num_candidates,
-                req.decode_mode,
-            )
-        )
+    # ---------------------------------------------------------------------- 1. planning
 
-        manual_seconds = None if req.seconds is None else float(req.seconds)
-        if manual_seconds is not None and manual_seconds <= 0:
-            raise ValueError(f"seconds must be > 0 when provided, got {req.seconds}")
-        duration_scale = float(req.duration_scale)
-        if duration_scale <= 0:
-            raise ValueError(f"duration_scale must be > 0, got {duration_scale}")
-        min_seconds = float(req.min_seconds)
-        max_seconds = float(req.max_seconds)
-        if min_seconds <= 0:
-            raise ValueError(f"min_seconds must be > 0, got {min_seconds}")
-        if max_seconds < min_seconds:
+    def _plan_request(self, req: SamplingRequest, *, log_fn: LogFn) -> RequestPlan:
+        """Check ``req`` against this model and resolve everything it leaves open."""
+        check_condition_inputs(req)
+        if (req.voice_caption or "").strip() and not meanflow_supports_voice_caption(
+            self.model_cfg, self.train_cfg
+        ):
             raise ValueError(
-                f"max_seconds must be >= min_seconds, got min={min_seconds} max={max_seconds}"
+                "This MeanFlow model was distilled without voice captions; "
+                "use a speaker reference or no speaker condition"
             )
-        num_candidates = int(req.num_candidates)
-        if num_candidates <= 0:
-            raise ValueError(f"num_candidates must be > 0, got {num_candidates}")
-        decode_mode = str(req.decode_mode).strip().lower()
-        if decode_mode not in {"sequential", "batch"}:
-            raise ValueError(
-                f"Unsupported decode_mode={req.decode_mode!r}. Expected one of: sequential, batch."
-            )
+        uses_speaker = req.uses_speaker
+        num_steps = resolve_num_steps(req, is_meanflow=self.is_meanflow)
+        log_fn(self._start_line(req, num_steps))
 
-        raw_text = str(req.text)
-        normalized_text = normalize_text(raw_text).strip()
-        if normalized_text == "":
-            raise ValueError("text became empty after normalization.")
-
-        text_max_len = (
-            self.default_text_max_len if req.max_text_len is None else int(req.max_text_len)
+        manual_seconds, duration_scale, min_seconds, max_seconds = resolve_duration_bounds(
+            req, clip_seconds=self._frames_to_seconds(self.defaults.max_clip_frames)
         )
-        if text_max_len <= 0:
-            raise ValueError(f"max_text_len must be > 0, got {text_max_len}")
-        caption_max_len = (
-            self.default_caption_max_len
-            if req.max_caption_len is None
-            else int(req.max_caption_len)
+        num_candidates, decode_mode = resolve_decode_options(req)
+        normalized_text = resolve_text(req)
+        max_text_len, max_voice_len, max_style_len = resolve_token_limits(
+            req,
+            default_text=self.defaults.max_text_len,
+            default_voice=self.defaults.max_voice_len,
+            default_style=self.defaults.max_style_len,
         )
-        if self.model_cfg.use_caption_condition and caption_max_len <= 0:
-            raise ValueError(f"max_caption_len must be > 0, got {caption_max_len}")
-        has_caption_text = bool(
-            self.model_cfg.use_caption_condition
-            and req.caption is not None
-            and str(req.caption).strip() != ""
+        noise_options = resolve_noise_options(req)
+        speaker_kv_options, messages = resolve_speaker_kv_options(req, uses_speaker=uses_speaker)
+        guidance, guidance_mode, guidance_messages = resolve_guidance(
+            req, is_meanflow=self.is_meanflow, uses_speaker=uses_speaker, num_steps=num_steps
         )
-
-        truncation_factor = None if req.truncation_factor is None else float(req.truncation_factor)
-        rescale_k = None if req.rescale_k is None else float(req.rescale_k)
-        rescale_sigma = None if req.rescale_sigma is None else float(req.rescale_sigma)
-        if truncation_factor is not None and truncation_factor <= 0:
-            raise ValueError(f"truncation_factor must be > 0, got {truncation_factor}")
-        if (rescale_k is None) != (rescale_sigma is None):
-            raise ValueError("rescale_k and rescale_sigma must be set together.")
-        if rescale_k is not None and rescale_k <= 0:
-            raise ValueError(f"rescale_k must be > 0, got {rescale_k}")
-        if rescale_sigma is not None and rescale_sigma <= 0:
-            raise ValueError(f"rescale_sigma must be > 0, got {rescale_sigma}")
-
-        speaker_kv_scale = None if req.speaker_kv_scale is None else float(req.speaker_kv_scale)
-        speaker_kv_min_t = None
-        speaker_kv_max_layers = (
-            None if req.speaker_kv_max_layers is None else int(req.speaker_kv_max_layers)
-        )
-        use_speaker_for_request = bool(
-            self.model_cfg.use_speaker_condition_resolved and not req.no_ref
-        )
-        if speaker_kv_scale is not None:
-            if not use_speaker_for_request:
-                messages.append(
-                    "info: speaker conditioning is disabled for this request; ignoring speaker_kv_scale."
-                )
-                speaker_kv_scale = None
-            else:
-                if speaker_kv_scale <= 0:
-                    raise ValueError(f"speaker_kv_scale must be > 0, got {speaker_kv_scale}")
-                speaker_kv_min_t = (
-                    0.9 if req.speaker_kv_min_t is None else float(req.speaker_kv_min_t)
-                )
-                if not (0.0 <= speaker_kv_min_t <= 1.0):
-                    raise ValueError(f"speaker_kv_min_t must be in [0, 1], got {speaker_kv_min_t}")
-                if speaker_kv_max_layers is not None and speaker_kv_max_layers < 0:
-                    raise ValueError(
-                        f"speaker_kv_max_layers must be >= 0 when specified, got {speaker_kv_max_layers}"
-                    )
-
-        if is_meanflow:
-            cfg_mode = "independent"
-            cfg_scale_text = 0.0
-            cfg_scale_caption = 0.0
-            cfg_scale_speaker = 0.0
-            scale_messages = [
-                f"info: MeanFlow checkpoint uses fused training-time CFG with "
-                f"{num_steps} NFE; runtime CFG and RF sampler controls are ignored."
-            ]
-            speaker_kv_scale = None
-            speaker_kv_min_t = None
-            speaker_kv_max_layers = None
-        else:
-            cfg_mode = str(req.cfg_guidance_mode).strip().lower()
-            if cfg_mode not in {"independent", "joint", "alternating"}:
-                raise ValueError(
-                    f"Unsupported cfg_guidance_mode={req.cfg_guidance_mode!r}. "
-                    "Expected one of: independent, joint, alternating."
-                )
-
-            cfg_scale_text, cfg_scale_caption, cfg_scale_speaker, scale_messages = (
-                resolve_cfg_scales(
-                    cfg_guidance_mode=cfg_mode,
-                    cfg_scale_text=req.cfg_scale_text,
-                    cfg_scale_caption=req.cfg_scale_caption,
-                    cfg_scale_speaker=req.cfg_scale_speaker,
-                    cfg_scale=req.cfg_scale,
-                    use_caption_condition=has_caption_text,
-                    use_speaker_condition=use_speaker_for_request,
-                )
-            )
-        messages.extend(scale_messages)
-        for msg in scale_messages:
+        messages.extend(guidance_messages)
+        for msg in guidance_messages:
             log_fn(msg)
 
-        stage_timings: list[tuple[str, float]] = []
         if req.seed is None:
             used_seed = int(secrets.randbits(63))
             msg = f"info: seed not specified; using random seed {used_seed}."
@@ -1508,10 +451,11 @@ class InferenceRuntime:
         else:
             used_seed = int(req.seed)
             log_fn(f"[runtime] using seed: {used_seed}")
-        return _RequestPlan(
+        return RequestPlan(
             req=req,
             messages=messages,
-            stage_timings=stage_timings,
+            stage_timings=[],
+            uses_speaker=uses_speaker,
             num_steps=num_steps,
             manual_seconds=manual_seconds,
             duration_scale=duration_scale,
@@ -1520,338 +464,474 @@ class InferenceRuntime:
             num_candidates=num_candidates,
             decode_mode=decode_mode,
             normalized_text=normalized_text,
-            text_max_len=text_max_len,
-            caption_max_len=caption_max_len,
-            has_caption_text=has_caption_text,
-            truncation_factor=truncation_factor,
-            rescale_k=rescale_k,
-            rescale_sigma=rescale_sigma,
-            speaker_kv_scale=speaker_kv_scale,
-            speaker_kv_min_t=speaker_kv_min_t,
-            speaker_kv_max_layers=speaker_kv_max_layers,
-            cfg_mode=cfg_mode,
-            cfg_scale_text=cfg_scale_text,
-            cfg_scale_caption=cfg_scale_caption,
-            cfg_scale_speaker=cfg_scale_speaker,
+            max_text_len=max_text_len,
+            max_voice_len=max_voice_len,
+            max_style_len=max_style_len,
+            guidance=guidance,
+            rf_options={
+                "cfg_guidance_mode": guidance_mode,
+                **noise_options,
+                **speaker_kv_options,
+                "t_schedule_mode": str(req.t_schedule_mode),
+                "sway_coeff": float(req.sway_coeff),
+            },
             used_seed=used_seed,
         )
 
-    def _prepare_request_conditions(
-        self,
-        plan: _RequestPlan,
-        *,
-        log_fn: Callable[[str], None],
-    ) -> tuple[torch.Tensor | None, ...]:
-        req = plan.req
-        messages = plan.messages
-        stage_timings = plan.stage_timings
-        num_candidates = plan.num_candidates
-        normalized_text = plan.normalized_text
-        text_max_len = plan.text_max_len
-        caption_max_len = plan.caption_max_len
-        manual_seconds = plan.manual_seconds
-        min_seconds = plan.min_seconds
-        max_seconds = plan.max_seconds
-        duration_scale = plan.duration_scale
-        has_caption_text = plan.has_caption_text
-        t0 = _measure_start(self.model_device)
-        text_ids, text_mask = self.tokenizer.batch_encode(
-            [normalized_text] * num_candidates,
-            max_length=text_max_len,
-        )
-        stage_sec = _measure_end(self.model_device, t0)
-        stage_timings.append(("tokenize_text", stage_sec))
-        log_fn(f"[runtime] tokenize_text: {stage_sec * 1000.0:.1f} ms")
-        text_ids = text_ids.to(self.model_device)
-        text_mask = text_mask.to(self.model_device)
-        caption_ids = None
-        caption_mask = None
-        if self.model_cfg.use_caption_condition:
-            if self.caption_tokenizer is None:
-                raise RuntimeError(
-                    "Caption conditioning is enabled but caption tokenizer is not loaded."
-                )
-            caption_text = "" if req.caption is None else str(req.caption).strip()
-            caption_ids, caption_mask = self.caption_tokenizer.batch_encode(
-                [caption_text] * num_candidates,
-                max_length=caption_max_len,
-            )
-            if caption_text == "":
-                caption_mask.zero_()
-            caption_ids = caption_ids.to(self.model_device)
-            caption_mask = caption_mask.to(self.model_device)
-
-        t0 = _measure_start(self.model_device, self.codec_device)
-        msg_count_before_ref = len(messages)
-        (
-            speaker_state_override,
-            speaker_mask_override,
-        ) = self._load_speaker_embedding_condition(
-            req=req,
-            batch_size=num_candidates,
-            messages=messages,
-        )
-        if speaker_state_override is None:
-            ref_latent, ref_mask = self._load_reference_latent(
-                req=req,
-                batch_size=num_candidates,
-                messages=messages,
-            )
-            # Batch right-padding hides the model's own short-reference check.
-            ref_len = 0 if ref_mask is None else int(ref_mask[0].sum())
-            speaker_patch_size = self.model_cfg.speaker_patch_size
-            if 0 < ref_len < speaker_patch_size:
-                raise ValueError(
-                    f"Reference sequence too short for speaker_patch_size={speaker_patch_size}: "
-                    f"seq_len={ref_len}"
-                )
-        else:
-            ref_latent, ref_mask = None, None
-        stage_sec = _measure_end(self.model_device, t0, self.codec_device)
-        stage_timings.append(("prepare_reference", stage_sec))
-        for msg in messages[msg_count_before_ref:]:
-            log_fn(msg)
-        log_fn(f"[runtime] prepare_reference: {stage_sec * 1000.0:.1f} ms")
-
-        hop_length = int(self.codec.model.hop_length)
-        if manual_seconds is not None:
-            clamped_seconds = min(max_seconds, max(min_seconds, manual_seconds))
-            if clamped_seconds != manual_seconds:
-                duration_msg = (
-                    f"warning: manual duration {manual_seconds:.3f}s was clamped to "
-                    f"{clamped_seconds:.3f}s."
-                )
-                messages.append(duration_msg)
-                log_fn(duration_msg)
-            target_samples = max(1, int(clamped_seconds * self.codec.sample_rate))
-            latent_steps = math.ceil(target_samples / hop_length)
-            duration_msg = f"info: using manual duration {clamped_seconds:.3f}s."
-            messages.append(duration_msg)
-            log_fn(duration_msg)
-        elif self.model_cfg.use_duration_predictor:
-            t0 = _measure_start(self.model_device)
-            has_speaker_duration = torch.zeros(
-                (num_candidates,), dtype=torch.bool, device=self.model_device
-            )
-            if speaker_mask_override is not None:
-                has_speaker_duration = speaker_mask_override.any(dim=1)
-            elif self.model_cfg.use_speaker_condition_resolved and ref_mask is not None:
-                has_speaker_duration = ref_mask.any(dim=1)
-            duration_features = build_duration_features(
-                [normalized_text] * num_candidates,
-                token_counts=text_mask.sum(dim=1),
-                max_text_len=text_max_len,
-                has_speaker=has_speaker_duration,
-            ).to(self.model_device)
-            (
-                duration_text_state,
-                duration_text_mask,
-                duration_speaker_state,
-                _duration_speaker_mask,
-                _duration_caption_state,
-                _duration_caption_mask,
-            ) = self.model.encode_conditions(
-                text_input_ids=text_ids,
-                text_mask=text_mask,
-                ref_latent=ref_latent,
-                ref_mask=ref_mask,
-                caption_input_ids=caption_ids,
-                caption_mask=caption_mask,
-                speaker_state_override=speaker_state_override,
-                speaker_mask_override=speaker_mask_override,
-                speaker_uncond_mode=req.speaker_uncond_mode,
-            )
-            token_sum = (
-                getattr(self.model.duration_predictor, "token_out_proj", None) is not None
-                and duration_text_state.shape[1] == text_ids.shape[1]
-            )
-            pred_log_frames = self.model.predict_duration_log_frames(
-                text_state=duration_text_state,
-                text_mask=duration_text_mask,
-                speaker_state=duration_speaker_state,
-                speaker_mask=_duration_speaker_mask,
-                caption_state=_duration_caption_state,
-                caption_mask=_duration_caption_mask,
-                duration_features=duration_features,
-                has_speaker=has_speaker_duration,
-                has_caption=torch.full(
-                    (num_candidates,),
-                    has_caption_text,
-                    dtype=torch.bool,
-                    device=self.model_device,
-                )
-                if self.model_cfg.use_caption_condition
-                else None,
-                return_token_frames=token_sum,
-            )
-            if token_sum:
-                pred_log_frames, token_frames = pred_log_frames
-                self.last_duration_tokens = self._duration_tokens(text_ids, text_mask, token_frames)
-            pred_frames = torch.expm1(pred_log_frames).float().mean().item()
-            scaled_frames = pred_frames * duration_scale
-            min_frames = max(1, math.ceil(min_seconds * self.codec.sample_rate / hop_length))
-            max_frames = max(1, math.floor(max_seconds * self.codec.sample_rate / hop_length))
-            latent_steps = int(round(scaled_frames))
-            latent_steps = max(min_frames, min(max_frames, latent_steps))
-            target_samples = int(latent_steps * hop_length)
-            stage_sec = _measure_end(self.model_device, t0)
-            stage_timings.append(("predict_duration", stage_sec))
-            msg = (
-                f"info: predicted duration frames={pred_frames:.1f}, "
-                f"scale={duration_scale:.3f}, using_frames={latent_steps} "
-                f"({target_samples / float(self.codec.sample_rate):.3f}s)."
-            )
-            messages.append(msg)
-            log_fn(msg)
-            log_fn(f"[runtime] predict_duration: {stage_sec * 1000.0:.1f} ms")
-        else:
-            fallback_seconds = 30.0
-            target_samples = int(fallback_seconds * self.codec.sample_rate)
-            latent_steps = math.ceil(target_samples / hop_length)
-            msg = "info: checkpoint has no duration predictor; falling back to 30.000s."
-            messages.append(msg)
-            log_fn(msg)
-        plan.latent_steps = latent_steps
-        plan.target_samples = target_samples
-        plan.patched_steps = math.ceil(latent_steps / self.model_cfg.latent_patch_size)
-
-        if isinstance(self.train_cfg, dict):
-            fixed_steps = self.train_cfg.get("fixed_target_latent_steps")
-            if isinstance(fixed_steps, int) and fixed_steps > 0 and latent_steps > fixed_steps:
-                msg = (
-                    f"warning: requested latent length ({latent_steps}) exceeds fixed_target_latent_steps ({fixed_steps}) "
-                    "used in training. Long-tail stability may degrade."
-                )
-                messages.append(msg)
-                log_fn(msg)
+    def _start_line(self, req: SamplingRequest, num_steps: int) -> str:
         return (
-            text_ids,
-            text_mask,
-            caption_ids,
-            caption_mask,
-            speaker_state_override,
-            speaker_mask_override,
-            ref_latent,
-            ref_mask,
+            "[runtime] start synthesize "
+            "model_device={} model_precision={} codec_device={} codec_precision={} "
+            "silentcipher_watermark={} mode={} seconds={} steps={} seed={} candidates={} decode_mode={}"
+        ).format(
+            self.key.model_device,
+            self.key.model_precision,
+            self.key.codec_device,
+            self.key.codec_precision,
+            self.watermarker.ready,
+            req.cfg_guidance_mode,
+            req.seconds,
+            num_steps,
+            "random" if req.seed is None else int(req.seed),
+            req.num_candidates,
+            req.decode_mode,
         )
+
+    # --------------------------------------------------------------------- 2. preparing
+
+    def _prepare_request(
+        self, plan: RequestPlan, *, include_untagged_text: bool, log_fn: LogFn
+    ) -> None:
+        """Load what the request refers to and fill in the plan's condition batch,
+        continuation history and target length.
+
+        ``include_untagged_text`` also encodes the transcript without its annotation tags,
+        for the tag-drop branch of the batch's guidance.
+        """
+        new_text_ids, new_text_mask = self._tokenize_new_text(plan, log_fn=log_fn)
+        speaker = self._load_speaker(plan, log_fn=log_fn)
+        plan.history_latent, elapsed_frames = self._load_history(plan)
+        plan.condition_batch = self._build_condition_batch(
+            plan,
+            speaker,
+            elapsed_frames=elapsed_frames,
+            include_untagged_text=include_untagged_text,
+        )
+        plan.target_frames, plan.target_samples = self._resolve_target_length(
+            plan, new_text_ids, new_text_mask, log_fn=log_fn
+        )
+
+    def _tokenize_new_text(
+        self, plan: RequestPlan, *, log_fn: LogFn
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Token ids and mask, (candidates, tokens), of the new text alone. The Duration
+        Predictor reads them: the model is conditioned on ``original_text + text``, but
+        only the new part is generated."""
+        start = start_timer(self.model_device)
+        text_ids, text_mask = encode_strict(
+            self.tokenizer,
+            [plan.normalized_text.strip()] * plan.num_candidates,
+            plan.max_text_len,
+            "text",
+        )
+        _record_stage([plan], "tokenize_text", elapsed_seconds(start, self.model_device), log_fn)
+        return text_ids.to(self.model_device), text_mask.to(self.model_device)
+
+    def _load_speaker(self, plan: RequestPlan, *, log_fn: LogFn) -> dict[str, torch.Tensor | None]:
+        """The speaker condition of every candidate: a Speaker Inversion embedding
+        (``speaker_state`` / ``speaker_mask``) or a reference latent (``ref_latent`` /
+        ``ref_mask``, fully masked without a speaker)."""
+        start = start_timer(self.model_device, self.codec_device)
+        first_new_message = len(plan.messages)
+        speaker_state, speaker_mask = self._load_speaker_embedding_condition(
+            req=plan.req, batch_size=plan.num_candidates, messages=plan.messages
+        )
+        ref_latent, ref_mask = None, None
+        if speaker_state is None:
+            ref_latent, ref_mask = self._load_reference_latent(
+                req=plan.req,
+                batch_size=plan.num_candidates,
+                messages=plan.messages,
+                uses_speaker=plan.uses_speaker,
+            )
+        seconds = elapsed_seconds(start, self.model_device, self.codec_device)
+        plan.stage_timings.append(("prepare_reference", seconds))
+        for msg in plan.messages[first_new_message:]:
+            log_fn(msg)
+        log_fn(f"[runtime] prepare_reference: {seconds * 1000.0:.1f} ms")
+        return {
+            "speaker_state": speaker_state,
+            "speaker_mask": speaker_mask,
+            "ref_latent": ref_latent,
+            "ref_mask": ref_mask,
+        }
+
+    def _load_speaker_embedding_condition(
+        self, *, req: SamplingRequest, batch_size: int, messages: list[str]
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """The request's Speaker Inversion embedding as ``(states (batch_size, tokens,
+        speaker_dim), mask (batch_size, tokens))``, or ``(None, None)`` if it has none."""
+        if req.ref_embed is None:
+            return None, None
+        if req.ref_wav is not None or req.ref_wavs or req.ref_latent is not None or req.ref_latents:
+            raise ValueError(
+                "ref_embed/--ref-embed cannot be combined with reference inputs. "
+                "Use exactly one speaker conditioning source."
+            )
+        speaker_embedding = load_speaker_inversion_payload(req.ref_embed)["speaker_embedding"]
+        state, mask = speaker_inversion_batch_tensors(
+            speaker_embedding,
+            batch_size=batch_size,
+            device=self.model_device,
+            dtype=self._model_dtype,
+        )
+        messages.append(
+            "info: using speaker inversion embedding "
+            f"tokens={state.shape[1]} uncond_mode={req.speaker_uncond_mode}."
+        )
+        return state, mask
+
+    def _load_reference_latent(
+        self, *, req: SamplingRequest, batch_size: int, messages: list[str], uses_speaker: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The request's reference audio as ``(latent (batch_size, frames, latent_dim),
+        mask (batch_size, frames))`` on the model device, cut to the reference cap. Without
+        a speaker it is one masked placeholder patch."""
+        wav_paths, latent_paths = reference_paths(req)
+        if not uses_speaker:
+            frames = max(1, int(self.model_cfg.speaker_patch_size))
+            return (
+                torch.zeros(
+                    (batch_size, frames, self.model_cfg.latent_dim),
+                    device=self.model_device,
+                    dtype=self._model_dtype,
+                ),
+                torch.zeros((batch_size, frames), dtype=torch.bool, device=self.model_device),
+            )
+
+        max_ref_seconds = (
+            self.defaults.max_ref_seconds
+            if req.max_ref_seconds is None
+            else float(req.max_ref_seconds)
+        )
+        max_frames = max_reference_frames(max_ref_seconds, self.codec)
+        if latent_paths:
+            ref_latent, notes = load_reference_latents(
+                latent_paths,
+                latent_dim=self.model_cfg.latent_dim,
+                max_frames=max_frames,
+                dtype=self._model_dtype,
+            )
+        else:
+            ref_latent, notes = self._reference_wavs.encode(
+                self.codec,
+                wav_paths,
+                normalize_db=req.ref_normalize_db,
+                ensure_max=req.ref_ensure_max,
+                max_ref_seconds=max_ref_seconds,
+                max_frames=max_frames,
+            )
+        messages.extend(notes)
+        if max_frames is not None and ref_latent.shape[1] > max_frames:
+            messages.append(
+                f"warning: combined reference latent steps ({ref_latent.shape[1]}) exceed "
+                f"max_ref_seconds bound ({max_frames} steps). "
+                "Trimming the concatenated reference latent."
+            )
+            ref_latent = ref_latent[:, :max_frames]
+
+        ref_latent = ref_latent.to(device=self.model_device, dtype=self._model_dtype)
+        if batch_size > 1:
+            ref_latent = ref_latent.repeat(batch_size, 1, 1)
+        ref_mask = torch.ones(
+            (batch_size, ref_latent.shape[1]), dtype=torch.bool, device=self.model_device
+        )
+        return ref_latent, ref_mask
+
+    def _load_history(self, plan: RequestPlan) -> tuple[torch.Tensor, int]:
+        """``(history, elapsed frames)`` of a continuation: the most recent
+        ``max_prefix_frames`` frames of the preceding audio, (frames, latent_dim) on the
+        CPU, and the length of all of it. Both are empty for a request that starts fresh.
+
+        History and target share the clip length, so a continuation also lowers the plan's
+        ``max_seconds`` to keep room for some history.
+        """
+        preceding = load_continuation_latent(
+            plan.req, self.codec, latent_dim=self.model_cfg.latent_dim
+        )
+        history = preceding[-self.defaults.max_prefix_frames :]
+        if len(history):
+            room = self.defaults.max_clip_frames - self.defaults.min_frames
+            plan.max_seconds = min(plan.max_seconds, self._frames_to_seconds(room))
+        return history, len(preceding)
+
+    def _build_condition_batch(
+        self,
+        plan: RequestPlan,
+        speaker: dict[str, torch.Tensor | None],
+        *,
+        elapsed_frames: int,
+        include_untagged_text: bool,
+    ) -> dict[str, torch.Tensor]:
+        """The condition batch of the request as ``model.encode_conditions`` reads it, one
+        row per candidate, on the model device: the tokenized text and captions, the
+        speaker condition, the continuation history and the frame at which the target
+        starts."""
+        req = plan.req
+        rows = plan.num_candidates
+        batch = encode_text_conditions(
+            self.tokenizer,
+            [conditioning_text(req, plan.normalized_text)] * rows,
+            [req.voice_caption or ""] * rows,
+            [req.style_caption or ""] * rows,
+            max_text_len=plan.max_text_len,
+            max_voice_len=plan.max_voice_len,
+            max_style_len=plan.max_style_len,
+            caption_tokenizer=self.caption_tokenizer,
+            include_untagged_text=include_untagged_text and not self.is_meanflow,
+        )
+        if speaker["speaker_state"] is not None:
+            # The embedding replaces the encoded reference, which stays a masked placeholder.
+            batch.update(
+                speaker_state_override=speaker["speaker_state"],
+                speaker_mask_override=speaker["speaker_mask"],
+                ref_latent=torch.zeros(rows, 1, self.model_cfg.latent_dim),
+                ref_mask=torch.zeros(rows, 1, dtype=torch.bool),
+            )
+        else:
+            batch.update(ref_latent=speaker["ref_latent"], ref_mask=speaker["ref_mask"])
+        batch["prefix_latent"], batch["prefix_mask"] = pad_latents([plan.history_latent] * rows)
+        batch["target_start"] = torch.full((rows,), elapsed_frames, dtype=torch.long)
+        return {
+            key: value.to(
+                device=self.model_device,
+                dtype=self._model_dtype if value.is_floating_point() else value.dtype,
+            )
+            for key, value in batch.items()
+        }
+
+    def _resolve_target_length(
+        self,
+        plan: RequestPlan,
+        new_text_ids: torch.Tensor,
+        new_text_mask: torch.Tensor,
+        *,
+        log_fn: LogFn,
+    ) -> tuple[int, int]:
+        """``(frames to generate, audio samples to keep)``: the request's ``seconds`` if it
+        sets them, else the Duration Predictor's estimate, within the plan's bounds."""
+        max_samples = (
+            math.floor(plan.max_seconds * self.codec.sample_rate)
+            if math.isfinite(plan.max_seconds)
+            else None
+        )
+        if max_samples is not None and max_samples < 1:
+            raise ValueError("max_seconds must allow at least one audio sample")
+        if plan.manual_seconds is not None:
+            return self._manual_target_length(plan, log_fn=log_fn)
+        if self.model_cfg.use_duration_predictor:
+            return self._predicted_target_length(
+                plan, new_text_ids, new_text_mask, max_samples=max_samples, log_fn=log_fn
+            )
+        raise ValueError("This checkpoint has no Duration Predictor; set seconds (--seconds).")
+
+    def _manual_target_length(self, plan: RequestPlan, *, log_fn: LogFn) -> tuple[int, int]:
+        manual_seconds = plan.manual_seconds
+        clamped_seconds = min(plan.max_seconds, max(plan.min_seconds, manual_seconds))
+        if clamped_seconds != manual_seconds:
+            msg = (
+                f"warning: manual duration {manual_seconds:.3f}s was clamped to "
+                f"{clamped_seconds:.3f}s."
+            )
+            plan.messages.append(msg)
+            log_fn(msg)
+        target_samples = max(1, int(clamped_seconds * self.codec.sample_rate))
+        target_frames = math.ceil(target_samples / self._hop_length)
+        msg = f"info: using manual duration {clamped_seconds:.3f}s."
+        plan.messages.append(msg)
+        log_fn(msg)
+        return target_frames, target_samples
+
+    def _predicted_target_length(
+        self,
+        plan: RequestPlan,
+        new_text_ids: torch.Tensor,
+        new_text_mask: torch.Tensor,
+        *,
+        max_samples: int | None,
+        log_fn: LogFn,
+    ) -> tuple[int, int]:
+        hop_length = self._hop_length
+        start = start_timer(self.model_device)
+        # Same conditions as for generation, but only the new text.
+        duration_batch = {
+            **plan.condition_batch,
+            "text_ids": new_text_ids,
+            "text_mask": new_text_mask,
+        }
+        log_frames = self.model.duration_from_batch(duration_batch)
+        predicted_frames = torch.expm1(log_frames).float().mean().item()
+        min_frames = max(1, math.ceil(plan.min_seconds * self.codec.sample_rate / hop_length))
+        max_frames = math.inf if max_samples is None else max(1, max_samples // hop_length)
+        target_frames = int(round(predicted_frames * plan.duration_scale))
+        target_frames = max(min_frames, min(max_frames, target_frames))
+        target_samples = int(target_frames * hop_length)
+        # The minimum and maximum can fall inside the same codec frame.
+        if max_samples is not None:
+            target_samples = min(target_samples, max_samples)
+        seconds = elapsed_seconds(start, self.model_device)
+        plan.stage_timings.append(("predict_duration", seconds))
+        msg = (
+            f"info: predicted duration frames={predicted_frames:.1f}, "
+            f"scale={plan.duration_scale:.3f}, using_frames={target_frames} "
+            f"({target_samples / float(self.codec.sample_rate):.3f}s)."
+        )
+        plan.messages.append(msg)
+        log_fn(msg)
+        log_fn(f"[runtime] predict_duration: {seconds * 1000.0:.1f} ms")
+        return target_frames, target_samples
+
+    # -------------------------------------------------------------------- 3. generating
+
+    def _generate(
+        self,
+        plans: Sequence[RequestPlan],
+        *,
+        tag_scale: float | None,
+        step_callback: Callable[[int, int], None] | None,
+        log_fn: LogFn,
+    ) -> torch.Tensor:
+        """Sample the latents of all plans in one batch: (rows, frames, latent_dim), the
+        candidates of each plan in consecutive rows, zero beyond a row's length.
+
+        The sampler settings are those of the first plan (the others agree, see
+        :func:`batch_compatibility_key`) with the batch's tag scale.
+        """
+        first = plans[0]
+        guidance = replace(
+            first.guidance, scale_tag=DEFAULT_TAG_SCALE if tag_scale is None else tag_scale
+        )
+        start = start_timer(self.model_device)
+        batch = {
+            key: _right_pad_cat([plan.condition_batch[key] for plan in plans])
+            for key in first.condition_batch
+        }
+        latents = generate_latents(
+            self.model,
+            batch,
+            [plan.target_frames for plan in plans for _ in range(plan.num_candidates)],
+            max_prefix_frames=self.defaults.max_prefix_frames,
+            max_clip_frames=self.defaults.max_clip_frames,
+            num_steps=first.num_steps,
+            seed=[
+                plan.used_seed + candidate * 100000
+                for plan in plans
+                for candidate in range(plan.num_candidates)
+            ],
+            use_context_kv_cache=first.req.context_kv_cache,
+            guidance=guidance,
+            speaker_uncond_mode=first.req.speaker_uncond_mode,
+            rf_options=first.rf_options,
+            step_callback=step_callback,
+        )
+        stage = "sample_meanflow" if self.is_meanflow else "sample_rf"
+        _record_stage(plans, stage, elapsed_seconds(start, self.model_device), log_fn)
+        return latents
+
+    # --------------------------------------------------------------------- 4. finishing
 
     def _finish_request(
-        self,
-        plan: _RequestPlan,
-        z_patched: torch.Tensor,
-        *,
-        post_load_t0: float,
-        log_fn: Callable[[str], None],
+        self, plan: RequestPlan, latents: torch.Tensor, *, started: float, log_fn: LogFn
     ) -> SamplingResult:
-        req = plan.req
-        messages = plan.messages
-        stage_timings = plan.stage_timings
-        num_candidates = plan.num_candidates
-        decode_mode = plan.decode_mode
-        latent_steps = plan.latent_steps
-        target_samples = plan.target_samples
-        used_seed = plan.used_seed
-        t0 = _measure_start(self.model_device)
-        z = unpatchify_latent(
-            z_patched,
-            patch_size=self.model_cfg.latent_patch_size,
-            latent_dim=self.model_cfg.latent_dim,
+        """Turn the generated latents of a plan, (candidates, frames, latent_dim), into its
+        result. ``started`` is the ``start_timer`` value of the whole call."""
+        start = start_timer(self.model_device, self.codec_device)
+        audios = self._decode_candidates(plan, latents[:, : plan.target_frames])
+        _record_stage(
+            [plan],
+            "decode_latent",
+            elapsed_seconds(start, self.model_device, self.codec_device),
+            log_fn,
+            detail=f" ({plan.decode_mode})",
         )
-        stage_sec = _measure_end(self.model_device, t0)
-        stage_timings.append(("unpatchify_latent", stage_sec))
-        log_fn(f"[runtime] unpatchify_latent: {stage_sec * 1000.0:.1f} ms")
-        z = z[:, :latent_steps]
-
-        t0 = _measure_start(self.model_device, self.codec_device)
-        trimmed_audios: list[torch.Tensor] = []
-        if decode_mode == "batch":
-            audio_batch = self.codec.decode_latent(z).cpu()
-            for i in range(num_candidates):
-                audio_i = audio_batch[i]
-                max_samples = target_samples
-                if bool(req.trim_tail):
-                    flattening_point = find_flattening_point(
-                        z[i],
-                        window_size=max(1, int(req.tail_window_size)),
-                        std_threshold=float(req.tail_std_threshold),
-                        mean_threshold=float(req.tail_mean_threshold),
-                    )
-                    flattening_samples = int(flattening_point * int(self.codec.model.hop_length))
-                    if flattening_samples > 0:
-                        max_samples = min(max_samples, flattening_samples)
-                trimmed_audios.append(audio_i[:, :max_samples])
-        else:
-            for i in range(num_candidates):
-                audio_i = self.codec.decode_latent(z[i : i + 1]).cpu()[0]
-                max_samples = target_samples
-                if bool(req.trim_tail):
-                    flattening_point = find_flattening_point(
-                        z[i],
-                        window_size=max(1, int(req.tail_window_size)),
-                        std_threshold=float(req.tail_std_threshold),
-                        mean_threshold=float(req.tail_mean_threshold),
-                    )
-                    flattening_samples = int(flattening_point * int(self.codec.model.hop_length))
-                    if flattening_samples > 0:
-                        max_samples = min(max_samples, flattening_samples)
-                trimmed_audios.append(audio_i[:, :max_samples])
-        stage_sec = _measure_end(self.model_device, t0, self.codec_device)
-        stage_timings.append(("decode_latent", stage_sec))
-        log_fn(f"[runtime] decode_latent ({decode_mode}): {stage_sec * 1000.0:.1f} ms")
 
         if self.watermarker.ready:
-            t0 = _measure_start(self.codec_device)
-            trimmed_audios = self.watermarker.encode_batch(
-                trimmed_audios,
-                sample_rate=int(self.codec.sample_rate),
+            start = start_timer(self.codec_device)
+            audios = self.watermarker.encode_batch(audios, sample_rate=int(self.codec.sample_rate))
+            _record_stage(
+                [plan], "silentcipher_watermark", elapsed_seconds(start, self.codec_device), log_fn
             )
-            stage_sec = _measure_end(self.codec_device, t0)
-            stage_timings.append(("silentcipher_watermark", stage_sec))
-            log_fn(f"[runtime] silentcipher_watermark: {stage_sec * 1000.0:.1f} ms")
         else:
             msg = (
                 "warning: SilentCipher watermark is unavailable; generated audio was not "
                 "watermarked."
             )
-            messages.append(msg)
+            plan.messages.append(msg)
             log_fn(msg)
 
-        total_to_decode = _measure_end(self.model_device, post_load_t0, self.codec_device)
+        total_to_decode = elapsed_seconds(started, self.model_device, self.codec_device)
         log_fn(f"[runtime] total_to_decode: {total_to_decode:.3f} s")
         return SamplingResult(
-            audio=trimmed_audios[0],
-            audios=trimmed_audios,
+            audio=audios[0],
+            audios=audios,
             sample_rate=int(self.codec.sample_rate),
-            stage_timings=stage_timings,
+            stage_timings=plan.stage_timings,
             total_to_decode=total_to_decode,
-            used_seed=used_seed,
-            messages=messages,
+            used_seed=plan.used_seed,
+            messages=plan.messages,
         )
 
-    def unload(self) -> None:
-        del self.model
-        del self.tokenizer
-        del self.codec
-        gc.collect()
-        for device in (self.model_device, self.codec_device):
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-            elif device.type == "mps":
-                mps = getattr(torch, "mps", None)
-                if mps is not None and hasattr(mps, "empty_cache"):
-                    mps.empty_cache()
-            elif device.type == "xpu":
-                xpu = getattr(torch, "xpu", None)
-                if xpu is not None and hasattr(xpu, "empty_cache"):
-                    xpu.empty_cache()
+    def _decode_candidates(self, plan: RequestPlan, latents: torch.Tensor) -> list[torch.Tensor]:
+        """Decode each candidate and cut it to its length: one (1, samples) tensor each."""
+        if plan.decode_mode == "batch":
+            decoded = iter(self._decode(plan, latents))
+        else:
+            decoded = (self._decode(plan, latents[i : i + 1])[0] for i in range(len(latents)))
+        return [
+            audio[:, : self._kept_samples(plan, latent)]
+            for audio, latent in zip(decoded, latents, strict=True)
+        ]
+
+    def _decode(self, plan: RequestPlan, latents: torch.Tensor) -> torch.Tensor:
+        """Decode latents (B, frames, latent_dim) to audio (B, 1, samples) on the CPU."""
+        history = plan.history_latent
+        if len(history) == 0:
+            return self.codec.decode_latent(latents).cpu()
+        # Decode a continuation with one second of its history as left context,
+        # then drop that context from the output.
+        context = history[-FRAMES_PER_SECOND:].to(latents)[None].expand(latents.shape[0], -1, -1)
+        decoded = self.codec.decode_latent(torch.cat((context, latents), 1)).cpu()
+        return decoded[:, :, context.shape[1] * self._hop_length :]
+
+    def _kept_samples(self, plan: RequestPlan, latent: torch.Tensor) -> int:
+        """How many samples of a candidate to keep: its target length, or less if its
+        latent (frames, latent_dim) goes flat before that."""
+        req = plan.req
+        if not bool(req.trim_tail):
+            return plan.target_samples
+        flattening_frame = find_flattening_point(
+            latent,
+            window_size=max(1, int(req.tail_window_size)),
+            std_threshold=float(req.tail_std_threshold),
+            mean_threshold=float(req.tail_mean_threshold),
+        )
+        flattening_samples = int(flattening_frame * self._hop_length)
+        if flattening_samples > 0:
+            return min(plan.target_samples, flattening_samples)
+        return plan.target_samples
 
 
+# One runtime shared by a process, for callers that serve one model at a time.
 _RUNTIME_CACHE_LOCK = threading.Lock()
 _RUNTIME_CACHE_KEY: RuntimeKey | None = None
 _RUNTIME_CACHE_VALUE: InferenceRuntime | None = None
 
 
 def get_cached_runtime(key: RuntimeKey) -> tuple[InferenceRuntime, bool]:
+    """The process-wide runtime for ``key`` and whether this call loaded it.
+
+    A runtime for another key is unloaded once the new one is built.
+    """
     global _RUNTIME_CACHE_KEY, _RUNTIME_CACHE_VALUE
     with _RUNTIME_CACHE_LOCK:
         if _RUNTIME_CACHE_VALUE is not None and _RUNTIME_CACHE_KEY == key:
@@ -1869,6 +949,7 @@ def get_cached_runtime(key: RuntimeKey) -> tuple[InferenceRuntime, bool]:
 
 
 def clear_cached_runtime() -> None:
+    """Unload the process-wide runtime, if there is one."""
     global _RUNTIME_CACHE_KEY, _RUNTIME_CACHE_VALUE
     with _RUNTIME_CACHE_LOCK:
         runtime = _RUNTIME_CACHE_VALUE
@@ -1877,41 +958,3 @@ def clear_cached_runtime() -> None:
 
     if runtime is not None:
         runtime.unload()
-
-
-def _reference_latent_key(
-    req: SamplingRequest, wav_paths: list[str], max_ref_seconds: float
-) -> tuple:
-    files = tuple(
-        (str(Path(p).resolve()), (st := Path(p).stat()).st_mtime_ns, st.st_size) for p in wav_paths
-    )
-    return (files, req.ref_normalize_db, bool(req.ref_ensure_max), max_ref_seconds)
-
-
-def _load_audio(path: str | Path) -> tuple[torch.Tensor, int]:
-    try:
-        return torchaudio.load(str(path))
-    except RuntimeError:
-        import soundfile as sf
-
-        data, sr = sf.read(str(path), dtype="float32")
-        wav = torch.from_numpy(data)
-        if wav.ndim == 1:
-            wav = wav.unsqueeze(0)
-        else:
-            wav = wav.T
-        return wav, sr
-
-
-def save_wav(path: str | Path, audio: torch.Tensor, sample_rate: int) -> Path:
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    audio_cpu = audio.detach().to(device="cpu", dtype=torch.float32)
-    try:
-        torchaudio.save(str(out_path), audio_cpu, sample_rate)
-    except RuntimeError:
-        import soundfile as sf
-
-        audio_np = audio_cpu.squeeze(0).numpy() if audio_cpu.shape[0] == 1 else audio_cpu.T.numpy()
-        sf.write(str(out_path), audio_np, sample_rate)
-    return out_path

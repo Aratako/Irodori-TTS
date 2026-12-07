@@ -1,0 +1,126 @@
+# Speaker Inversion on Irodori-TTS v5 Small: a speaker embedding learned from the clips of
+# one speaker while the model stays frozen (--init-checkpoint: the released weights or
+# another v5 checkpoint with a Duration Predictor). Only the embedding is saved.
+model:
+  latent_dim: 32
+  text_vocab_size: 102400
+  # Scoped style tags, appended to the backbone vocabulary in this order.
+  text_special_tokens:
+    - "<whisper>"
+    - "</whisper>"
+    - "<emphasis>"
+    - "</emphasis>"
+    - "<soft>"
+    - "</soft>"
+    - "<fast>"
+    - "</fast>"
+    - "<slow>"
+    - "</slow>"
+    - "<stress>"
+    - "</stress>"
+    - "<forceful>"
+    - "</forceful>"
+  # Pretrained backbone of the text encoder and of the caption encoder.
+  text_tokenizer_repo: sbintuitions/modernbert-ja-310m
+  text_encoder_revision: 77675fc96a7e445e982e2ba90246b816efc74ec6
+  text_add_bos: true
+  pretrained_projector_hidden_ratio: 2.0
+  pretrained_projector_dropout: 0.0
+  model_dim: 1280
+  num_layers: 12
+  num_heads: 20
+  mlp_ratio: 2.875
+  speaker_mlp_ratio: 2.6
+  text_dim: 512
+  speaker_dim: 768
+  speaker_layers: 8
+  speaker_heads: 12
+  speaker_patch_size: 4
+  timestep_embed_dim: 512
+  adaln_rank: 192
+  caption_dim: 512
+  # Must match the base checkpoint, which has a Duration Predictor.
+  use_duration_predictor: true
+  duration_hidden_dim: 1024
+  duration_layers: 3
+  duration_dropout: 0.1
+  # Initial frames per plain text token and per [...] unit.
+  duration_token_init_frames: 8.2
+  duration_bracket_init_frames: 13.0
+  prefix_dim: 768
+  prefix_layers: 8
+  prefix_heads: 12
+  prefix_mlp_ratio: 2.6
+  prefix_patch_size: 4
+train:
+  train_mode: rf
+  speaker_inversion_enabled: true
+  # Length of the learned embedding, which takes the place of the encoded reference.
+  speaker_inversion_tokens: 16
+  speaker_inversion_init_std: 0.02
+  # A saved embedding to continue from.
+  speaker_inversion_init_embedding: null
+  # Set these for your hardware.
+  batch_size: 16
+  gradient_accumulation_steps: 1
+  num_workers: 8
+  dataloader_persistent_workers: true
+  dataloader_prefetch_factor: 4
+  dataloader_cuda_prefetch: true
+  length_bucket_enabled: true
+  length_bucket_window_batches: 64
+  allow_tf32: true
+  compile_model: false
+  # Saves memory: the gradient has to pass through every diffusion block of the frozen model.
+  gradient_checkpointing: true
+  precision: bf16
+  optimizer: adamw
+  learning_rate: 0.01
+  weight_decay: 0.0
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-08
+  lr_scheduler: none
+  max_steps: 3000
+  max_text_len: 1024
+  # The embedding is the speaker identity of every row; no condition is dropped.
+  text_condition_dropout: 0.0
+  tag_dropout: 0.0
+  speaker_condition_dropout: 0.0
+  voice_condition_dropout: 0.0
+  style_condition_dropout: 0.0
+  ref_min_seconds: 1.0
+  ref_max_seconds: 120.0
+  # The Duration Predictor stays frozen in this mode: its loss is logged, not trained.
+  duration_loss_weight: 0.1
+  duration_speaker_dropout: 0.0
+  duration_voice_dropout: 0.0
+  duration_style_dropout: 0.0
+  duration_huber_delta: 0.1
+  log_every: 20
+  save_every: 250
+  checkpoint_best_n: 0
+  wandb_enabled: false
+  wandb_project: null
+  wandb_entity: null
+  wandb_run_name: null
+  wandb_mode: online
+  ddp_find_unused_parameters: false
+  valid_ratio: 0.0
+  valid_every: 0
+  seed: 0
+  max_voice_len: 256
+  max_style_len: 256
+  # Clips longer than 750 frames are read four times per epoch.
+  length_repeat:
+    - [750, 4]
+  output_dir: outputs/v5_speaker_inversion
+sampling:
+  # Training windows, in latent frames.
+  max_clip_frames: 1500
+  max_prefix_frames: 1500
+  min_frames: 25
+  full_probability: 0.9
+  start_probability: 0.1
+  target_max_probability: 0.5
+  prefix_max_probability: 0.5

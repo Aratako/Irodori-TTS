@@ -1,3 +1,7 @@
+"""Speaker Inversion: a learned sequence of speaker tokens that stands in for the
+encoded reference audio, trained with the rest of the model frozen and stored as a
+``.speaker.safetensors`` file."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -176,6 +180,8 @@ def speaker_inversion_batch_tensors(
 
 
 def speaker_inversion_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    """The learned embedding of a model with Speaker Inversion enabled, as the FP32 CPU
+    tensor dictionary that is saved."""
     module = getattr(model, "speaker_inversion", None)
     if not isinstance(module, SpeakerInversionEmbedding):
         raise ValueError("Model does not have an enabled SpeakerInversionEmbedding module.")
@@ -190,6 +196,8 @@ def save_speaker_inversion_checkpoint(
     *,
     model: nn.Module,
 ) -> None:
+    """Save the learned embedding of ``model``; a Speaker Inversion checkpoint holds
+    nothing else."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     state = speaker_inversion_state_dict(model)

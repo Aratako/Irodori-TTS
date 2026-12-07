@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+"""Quantize the weights of an exported checkpoint with torchao and write them as a new
+exported checkpoint, which inference loads like any other."""
+
 from __future__ import annotations
 
 import argparse
@@ -6,12 +9,14 @@ import shutil
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 from safetensors.torch import save_file
 
-from irodori_tts.config import ModelConfig, merge_dataclass_overrides
-from irodori_tts.inference_runtime import _load_checkpoint_for_inference
-from irodori_tts.model import TextToLatentRFDiT
+from irodori_tts.checkpoint import (
+    build_model,
+    find_bundled_tokenizer,
+    load_exported_checkpoint,
+    read_safetensors_metadata,
+)
 from irodori_tts.quantization import (
     DEFAULT_INT4_GROUP_SIZE,
     INT4_GROUP_SIZES,
@@ -50,8 +55,8 @@ def _resolve_device(raw: str) -> torch.device:
 
 
 def _copy_bundled_tokenizer(input_path: Path, output_path: Path) -> Path | None:
-    source = input_path.parent / "tokenizer"
-    if not (source / "tokenizer_config.json").is_file():
+    source = find_bundled_tokenizer(input_path, search_parent_dir=False)
+    if source is None:
         return None
     destination = output_path.parent / "tokenizer"
     if source.resolve() != destination.resolve():
@@ -61,7 +66,8 @@ def _copy_bundled_tokenizer(input_path: Path, output_path: Path) -> Path | None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Convert an Irodori inference safetensors checkpoint with torchao."
+        description="Convert an Irodori inference safetensors checkpoint with torchao.",
+        allow_abbrev=False,
     )
     parser.add_argument("input_checkpoint", help="Source Irodori .safetensors checkpoint.")
     parser.add_argument(
@@ -124,26 +130,11 @@ def main() -> None:
     if output_path.exists() and not bool(args.force):
         raise FileExistsError(f"Output already exists: {output_path} (use --force to overwrite)")
 
-    with safe_open(str(input_path), framework="pt", device="cpu") as handle:
-        source_metadata = handle.metadata() or {}
+    source_metadata = read_safetensors_metadata(input_path)
     if parse_quantization_metadata(source_metadata) is not None:
         raise ValueError(f"Input checkpoint is already quantized: {input_path}")
 
-    model_state, model_cfg_dict, _, text_encoder_config = _load_checkpoint_for_inference(
-        input_path
-    )
-    model_cfg = merge_dataclass_overrides(
-        ModelConfig(),
-        model_cfg_dict,
-        section="checkpoint model_config",
-    )
-    model = TextToLatentRFDiT(
-        model_cfg,
-        pretrained_backbone_config=text_encoder_config,
-        load_pretrained_backbone_weights=not model_cfg.use_pretrained_text_encoder,
-    )
-    model.load_state_dict(model_state, assign=model_cfg.use_pretrained_text_encoder)
-    del model_state
+    model = build_model(load_exported_checkpoint(input_path))
 
     device = _resolve_device(args.device)
     compute_dtype = torch.bfloat16
@@ -170,7 +161,9 @@ def main() -> None:
     save_file(flattened_state, str(output_path), metadata=metadata)
     tokenizer_dir = _copy_bundled_tokenizer(input_path, output_path)
 
-    tensor_bytes = sum(tensor.numel() * tensor.element_size() for tensor in flattened_state.values())
+    tensor_bytes = sum(
+        tensor.numel() * tensor.element_size() for tensor in flattened_state.values()
+    )
     print(f"Input: {input_path}")
     print(f"Saved: {output_path}")
     print(f"Quantization: {args.quantization}")

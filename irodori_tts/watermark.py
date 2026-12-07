@@ -1,3 +1,6 @@
+"""Inaudible SilentCipher watermark on generated audio. It is optional: without the
+``silentcipher`` package or its model, audio is returned unmarked."""
+
 from __future__ import annotations
 
 import logging
@@ -26,6 +29,9 @@ def _match_original_rank(audio: torch.Tensor, *, reference: torch.Tensor) -> tor
 
 
 class SilentCipherWatermarker:
+    """Embeds the Irodori-TTS payload into audio. ``ready`` is False when the backend
+    could not be loaded; encoding then returns its input unchanged."""
+
     def __init__(self, *, device: str, model_type: str = "44.1k") -> None:
         self.model = self._load_backend(device=device, model_type=model_type)
 

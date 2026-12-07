@@ -1,29 +1,36 @@
-"""Avoid rare multi-character tokens of the v4 Small text tokenizer at inference.
+"""Opt-in: avoid rare multi-character tokens of the text tokenizer at inference.
 
 The modernbert-ja Unigram vocabulary keeps many long phrases as a single token
 (e.g. "浦和レッズ", "ゼルダの伝説"). Such tokens are rare in the TTS training
-data, so the model often misreads or skips them. At inference we encode with a
-copy of the tokenizer in which those tokens are effectively disabled
-(score -1e9); Unigram then falls back to shorter, well-trained pieces
-("浦和|レッ|ズ"). The input text itself is never rewritten.
+data, so the model can misread or skip them. With ``RuntimeKey.split_rare_tokens`` the
+reading text is encoded with a copy of the tokenizer in which those tokens are
+effectively disabled (score -1e9); Unigram then falls back to shorter, well-trained
+pieces ("浦和|レッ|ズ"). The input text itself is never rewritten.
 
 Rule (threshold measured on the modernbert-ja-310m score scale, so it is only
-applied to models that use that tokenizer):
+available for models that use that tokenizer):
 - disable tokens with >= 4 characters and log-prob score <= -13,
 - except hiragana-only tokens (splitting them does not change the reading but
   breaks prosody) and KEEP_TOKENS,
 - FORCE_SPLITS lists frequent tokens above the threshold that are still misread,
   with the split that was confirmed to be read correctly.
 
-Listening tests on v4.1 Small: sentences with hard words went from 41% to 75%
-read correctly; on ordinary sentences tokens +8%, audio length +3%, no new
-misreadings.
+Annotation tags are not reading text and keep their ordinary tokens: scoped tags
+(``<whisper>``) stay single tokens, and a ``[...]`` description is tokenized as in
+training, including a token that joins a bracket with a neighboring character.
+
+The threshold and both word lists were tuned by listening tests on v4.1 Small
+(sentences with hard words went from 41% to 75% read correctly; on ordinary sentences
+tokens +8%, audio length +3%, no new misreadings). They have not been evaluated on v5
+yet, which is why the option is off by default.
 """
 
 from __future__ import annotations
 
 import json
 import re
+
+from .text_normalization import ANNOTATION_TAG_PATTERN
 
 SPLIT_TOKENIZER_REPO = "sbintuitions/modernbert-ja-310m"
 SCORE_THRESHOLD = -13.0
@@ -169,16 +176,20 @@ class RareTokenSplitter:
     def __init__(self, backend_tokenizer) -> None:
         from tokenizers import Tokenizer
 
-        data = json.loads(backend_tokenizer.to_str())
+        serialized = backend_tokenizer.to_str()
+        data = json.loads(serialized)
         model = data.get("model", {})
         if model.get("type") != "Unigram" or not model.get("vocab"):
             raise ValueError("Rare token splitting requires a Unigram tokenizer.")
         for item in model["vocab"]:
             if _disabled(item[0], float(item[1])):
                 item[1] = -1e9
+        # Private copies: the caller's tokenizer keeps its own padding and truncation state.
+        self.plain = Tokenizer.from_str(serialized)
         self.tokenizer = Tokenizer.from_str(json.dumps(data, ensure_ascii=False))
-        self.tokenizer.no_padding()
-        self.tokenizer.no_truncation()
+        for tokenizer in (self.plain, self.tokenizer):
+            tokenizer.no_padding()
+            tokenizer.no_truncation()
         # token id -> ids of its pieces, for FORCE_SPLITS words present in the vocabulary.
         self.forced: dict[int, list[int]] = {}
         for word, pieces in FORCE_SPLITS.items():
@@ -201,7 +212,28 @@ class RareTokenSplitter:
                 self.forced[word_id] = ids
 
     def encode(self, text: str) -> list[int]:
+        """Token ids of ``text``; annotation tags keep the ids of the unchanged tokenizer."""
+        plain = self.plain.encode(text, add_special_tokens=False)
+        split = self.tokenizer.encode(text, add_special_tokens=False)
+        in_tag = [False] * (len(text) + 1)
+        for match in ANNOTATION_TAG_PATTERN.finditer(text):
+            in_tag[match.start() : match.end()] = [True] * (match.end() - match.start())
+        # Both encodings cover the same characters. Where a token ends in both, the text
+        # before it is covered by whole tokens in both, so either side can supply them.
+        shared_ends = sorted({end for _, end in plain.offsets} & {end for _, end in split.offsets})
         ids: list[int] = []
-        for token_id in self.tokenizer.encode(text, add_special_tokens=False).ids:
-            ids.extend(self.forced.get(token_id, (token_id,)))
+        plain_index = split_index = 0
+        for boundary in shared_ends:
+            plain_start, split_start = plain_index, split_index
+            while plain_index < len(plain.ids) and plain.offsets[plain_index][1] <= boundary:
+                plain_index += 1
+            while split_index < len(split.ids) and split.offsets[split_index][1] <= boundary:
+                split_index += 1
+            if any(any(in_tag[start:end]) for start, end in plain.offsets[plain_start:plain_index]):
+                ids.extend(plain.ids[plain_start:plain_index])
+            else:
+                for token_id in split.ids[split_start:split_index]:
+                    ids.extend(self.forced.get(token_id, (token_id,)))
+        if plain_index != len(plain.ids) or split_index != len(split.ids):
+            raise RuntimeError("Tokenizer offsets do not cover the text")
         return ids

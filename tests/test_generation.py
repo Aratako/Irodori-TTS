@@ -1,0 +1,540 @@
+"""Latent generation: guidance per condition, the samplers, history and clip limits."""
+
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+import torch
+
+from irodori_tts import generation
+from irodori_tts.config import TrainConfig
+from irodori_tts.generation import generate_latents
+from irodori_tts.guidance import DEFAULT_TAG_SCALE, CfgGuidance
+from irodori_tts.model import TextToLatentRFDiT
+from irodori_tts.rf import sample_euler_rf_cfg
+from tests.support import batch, make_nonzero, tiny_config
+
+
+class GuidanceTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(2)
+        torch.manual_seed(17)
+
+    def test_tag_branch_is_needed_only_when_tags_are_guided_differently_from_text(self):
+        for changes, expected in (
+            ({}, True),  # defaults: tag scale 5, text scale 3
+            ({"scale_tag": 3.0, "min_t_tag": 0.5}, False),
+            ({"scale_tag": 3.0}, True),  # same scale, but the tag interval starts later
+            ({"scale_tag": 3.0, "min_t": 0.7}, False),
+            ({"scale_text": 0.0, "scale_tag": 0.0}, False),
+            ({"scale_text": -1.0, "scale_tag": 0.0}, False),  # a negative text scale is off
+            ({"scale_text": 0.0}, True),
+        ):
+            with self.subTest(changes=changes):
+                guidance = CfgGuidance(**changes)
+                self.assertEqual(guidance.needs_tag_branch, expected)
+                cfg = TrainConfig(
+                    meanflow_cfg_text_scale=guidance.scale_text,
+                    meanflow_cfg_tag_scale=guidance.scale_tag,
+                    meanflow_cfg_min_t=guidance.min_t,
+                    meanflow_cfg_min_t_tag=guidance.min_t_tag,
+                )
+                self.assertEqual(cfg.meanflow_guidance, guidance)
+                self.assertEqual(cfg.meanflow_needs_untagged_text, expected)
+
+    @torch.inference_mode()
+    def test_tag_guidance_velocity_and_branch_counts(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        make_nonzero(model)
+        b = batch()
+        cond = model.encode_conditions(b)
+        stripped_mask = b["text_mask"].clone()
+        stripped_mask[:, -2:] = False
+        stripped = model.encode_text(b["text_ids"], stripped_mask)
+        noise = torch.randn(2, 4, 4)
+        t = torch.full((2,), 0.999)
+        mask = torch.ones(2, 4, dtype=torch.bool)
+        full, plain, null = (
+            model.velocity(noise, t, c, mask)
+            for c in (
+                cond,
+                replace(cond, text=stripped, text_mask=stripped_mask),
+                cond.drop("text"),
+            )
+        )
+        for mode in ("independent", "alternating"):
+            for text, tag, branches in (
+                (2, 5, 3),
+                (3, 1, 3),
+                (2, 0, 3),
+                (0, 4, 2),
+                (3, 3, 2),
+                (0, 0, 1),
+            ):
+                with (
+                    self.subTest(mode=mode, text=text, tag=tag),
+                    patch.object(
+                        model,
+                        "velocity",
+                        wraps=model.velocity,
+                    ) as forward,
+                ):
+                    result = sample_euler_rf_cfg(
+                        model,
+                        initial_noise=noise,
+                        latent_mask=mask,
+                        conditions=cond,
+                        untagged_text=(stripped, stripped_mask),
+                        num_steps=1,
+                        cfg_guidance_mode=mode,
+                        guidance=CfgGuidance(
+                            scale_text=text,
+                            scale_tag=tag,
+                            scale_speaker=0,
+                            scale_voice=0,
+                            scale_style=0,
+                        ),
+                    )
+                    expected = noise - t[0] * (full + text * (plain - null) + tag * (full - plain))
+                    torch.testing.assert_close(result, expected)
+                    self.assertEqual(
+                        sum(call.args[0].shape[0] for call in forward.call_args_list),
+                        2 * branches,
+                    )
+
+    @torch.inference_mode()
+    def test_tag_branch_is_evaluated_for_tagged_rows_only(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        make_nonzero(model)
+        b = batch()
+        c = model.encode_conditions(b)
+        noise = torch.randn(2, 4, 4)
+        mask = torch.ones(2, 4, dtype=torch.bool)
+        plain_mask = b["text_mask"].clone()
+        plain_mask[0] = False
+        plain_mask[1, -2:] = False
+        plain = model.encode_text(b["text_ids"], plain_mask)
+        t = torch.full((2,), 0.999)
+        full = model.velocity(noise, t, c, mask)
+        null = model.velocity(noise, t, c.drop("text"), mask)
+        dropped = model.velocity(noise, t, replace(c, text=plain, text_mask=plain_mask), mask)
+        velocity = full + 3 * (full - null)
+        velocity[1] += 2 * (full[1] - dropped[1])
+        for mode, sizes in (("independent", [5]), ("alternating", [2, 2, 1])):
+            for cache in (False, True):
+                with (
+                    self.subTest(mode=mode, cache=cache),
+                    patch.object(
+                        model,
+                        "velocity",
+                        wraps=model.velocity,
+                    ) as forward,
+                ):
+                    actual = sample_euler_rf_cfg(
+                        model,
+                        conditions=c,
+                        initial_noise=noise,
+                        latent_mask=mask,
+                        num_steps=1,
+                        untagged_text=(plain, plain_mask),
+                        cfg_guidance_mode=mode,
+                        use_context_kv_cache=cache,
+                        guidance=CfgGuidance(
+                            scale_tag=5, scale_speaker=0, scale_style=0, scale_voice=0
+                        ),
+                    )
+                    self.assertEqual(
+                        [call.args[0].shape[0] for call in forward.call_args_list], sizes
+                    )
+                    torch.testing.assert_close(actual, noise - t[0] * velocity)
+
+    @torch.inference_mode()
+    def test_per_condition_cfg_intervals(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        make_nonzero(model)
+        b = batch()
+        c = model.encode_conditions(b)
+        self.assertTrue(bool(c.voice_mask.any()) and bool(c.style_mask.any()))
+        plain_mask = b["text_mask"].clone()
+        plain_mask[:, -2:] = False
+        plain = model.encode_text(b["text_ids"], plain_mask)
+        noise = torch.randn(2, 4, 4)
+        mask = torch.ones(2, 4, dtype=torch.bool)
+        steps = 5  # t = 0.999, 0.799, 0.599, 0.400, 0.200
+        schedule = (1.0 - torch.linspace(0.0, 1.0, steps + 1)) * 0.999
+        text, voice, style, tag = 2.0, 4.0, 3.0, 6.0
+        dropped = {
+            "text": c.drop("text"),
+            "voice": c.drop("voice"),
+            "style": c.drop("style"),
+            "tag": replace(c, text=plain, text_mask=plain_mask),
+        }
+
+        def velocity(x, tt, name=None):
+            return model.velocity(x, tt, c if name is None else dropped[name], mask)
+
+        # Text guides words from t=0.5; voice, style and tags only from t=0.7. The
+        # default tag scale is 5.
+        for tag_scale, sizes in (
+            (tag, [10, 10, 6, 2, 2]),
+            (DEFAULT_TAG_SCALE, [10, 10, 6, 2, 2]),
+            (text, [8, 8, 6, 2, 2]),
+        ):
+            expected = noise.clone()
+            for i in range(steps):
+                t_value = float(schedule[i])
+                tt = torch.full((2,), schedule[i])
+                full = velocity(expected, tt)
+                v = full.clone()
+                text_t = text if t_value >= 0.5 else 0.0
+                tag_t = tag_scale if t_value >= 0.7 else 0.0
+                if text_t:
+                    v = v + text_t * (full - velocity(expected, tt, "text"))
+                if t_value >= 0.7:
+                    v = v + voice * (full - velocity(expected, tt, "voice"))
+                    v = v + style * (full - velocity(expected, tt, "style"))
+                if tag_t != text_t:
+                    v = v + (tag_t - text_t) * (full - velocity(expected, tt, "tag"))
+                expected = expected + v * (schedule[i + 1] - schedule[i])
+
+            for cache in (False, True):
+                with (
+                    self.subTest(tag=tag_scale, cache=cache),
+                    patch.object(
+                        model,
+                        "velocity",
+                        wraps=model.velocity,
+                    ) as forward,
+                ):
+                    actual = sample_euler_rf_cfg(
+                        model,
+                        conditions=c,
+                        initial_noise=noise,
+                        latent_mask=mask,
+                        num_steps=steps,
+                        untagged_text=(plain, plain_mask),
+                        use_context_kv_cache=cache,
+                        guidance=CfgGuidance(
+                            scale_text=text,
+                            scale_voice=voice,
+                            scale_style=style,
+                            scale_tag=tag_scale,
+                            scale_speaker=0,
+                        ),
+                    )
+                    # Only active branches are evaluated; between t=0.5 and 0.7 the
+                    # tag-drop branch removes the tag part of text guidance.
+                    self.assertEqual(
+                        [call.args[0].shape[0] for call in forward.call_args_list], sizes
+                    )
+                    torch.testing.assert_close(actual, expected)
+
+        # Equal intervals reproduce the former single-interval sampler.
+        same = sample_euler_rf_cfg(
+            model,
+            conditions=c,
+            initial_noise=noise,
+            latent_mask=mask,
+            num_steps=steps,
+            guidance=CfgGuidance(
+                scale_text=text,
+                scale_voice=voice,
+                scale_style=style,
+                scale_speaker=0,
+                min_t_voice=0.5,
+                min_t_style=0.5,
+            ),
+        )
+        reference = noise.clone()
+        for i in range(steps):
+            tt = torch.full((2,), schedule[i])
+            full = velocity(reference, tt)
+            v = full.clone()
+            if float(schedule[i]) >= 0.5:
+                for name, scale in (("text", text), ("voice", voice), ("style", style)):
+                    v = v + scale * (full - velocity(reference, tt, name))
+            reference = reference + v * (schedule[i + 1] - schedule[i])
+        torch.testing.assert_close(same, reference)
+
+    @torch.inference_mode()
+    def test_alternating_cfg_takes_turns_among_active_conditions(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        make_nonzero(model)
+        b = batch()
+        c = model.encode_conditions(b)
+        noise = torch.randn(2, 4, 4)
+        mask = torch.ones(2, 4, dtype=torch.bool)
+        steps = 10  # step 3 (t=0.699) is style's turn by index but only text guides.
+        schedule = (1.0 - torch.linspace(0.0, 1.0, steps + 1)) * 0.999
+        scales, starts = {"text": 2.0, "style": 3.0}, {"text": 0.5, "style": 0.7}
+        expected = noise.clone()
+        for i in range(steps):
+            tt = torch.full((2,), schedule[i])
+            v = model.velocity(expected, tt, c, mask)
+            turns = [name for name in scales if float(schedule[i]) >= starts[name]]
+            if turns:
+                name = turns[i % len(turns)]
+                dropped = model.velocity(expected, tt, c.drop(name), mask)
+                v = v + scales[name] * (v - dropped)
+            expected = expected + v * (schedule[i + 1] - schedule[i])
+        actual = sample_euler_rf_cfg(
+            model,
+            conditions=c,
+            initial_noise=noise,
+            latent_mask=mask,
+            num_steps=steps,
+            cfg_guidance_mode="alternating",
+            guidance=CfgGuidance(
+                scale_text=scales["text"],
+                scale_style=scales["style"],
+                scale_voice=0,
+                scale_speaker=0,
+            ),
+        )
+        torch.testing.assert_close(actual, expected)
+
+    def test_noise_as_unconditional_speaker_keeps_the_reference_mask(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        for mode in ("independent", "alternating"):
+            for has_reference in (False, True):
+                with self.subTest(mode=mode, has_reference=has_reference):
+                    b = batch()
+                    b["ref_mask"].zero_()
+                    if has_reference:
+                        b["ref_mask"][1, :1] = True
+                    with patch.object(
+                        model,
+                        "velocity",
+                        wraps=model.velocity,
+                    ) as forward:
+                        generate_latents(
+                            model,
+                            b,
+                            4,
+                            max_prefix_frames=7,
+                            num_steps=1,
+                            speaker_uncond_mode="noise",
+                            guidance=CfgGuidance(
+                                scale_speaker=3, scale_text=0, scale_voice=0, scale_style=0
+                            ),
+                            rf_options={"cfg_guidance_mode": mode},
+                        )
+                    # Independent CFG packs both branches into one forward.
+                    masks = torch.cat([c.args[2].speaker_mask for c in forward.call_args_list])
+                    states = torch.cat([c.args[2].speaker for c in forward.call_args_list])
+                    if not has_reference:
+                        # Without any reference there is no speaker branch to guide.
+                        self.assertEqual(masks.any(1).tolist(), [False, False])
+                        continue
+                    mask, unconditional_mask = masks.chunk(2)
+                    conditional, unconditional = states.chunk(2)
+                    self.assertEqual(mask.any(1).tolist(), [False, True])
+                    self.assertTrue(torch.equal(unconditional_mask, mask))
+                    self.assertFalse(torch.equal(conditional[mask], unconditional[mask]))
+
+
+class GenerationTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(2)
+        torch.manual_seed(17)
+
+    def test_history_is_encoded_once_and_the_target_starts_after_it(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        make_nonzero(model)
+        b = {k: v[:1] for k, v in batch().items()}
+        c = model.encode_conditions(b)
+        self.assertEqual(int(c.target_start[0]), 9)
+        starts = []
+        lengths = []
+        original = model.encode_prefix
+
+        def observe(x, mask):
+            result = original(x, mask)
+            _, patch_mask, p, start = result
+            starts.append(int(p[0, 0]))
+            lengths.append(int(patch_mask.sum()))
+            self.assertEqual(int(start[0]), 7)
+            return result
+
+        model.encode_prefix = observe
+        progress = []
+        z = generate_latents(
+            model,
+            b,
+            26,
+            max_prefix_frames=7,
+            num_steps=2,
+            guidance=CfgGuidance(scale_voice=1),
+            step_callback=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(z.shape, (1, 26, 4))
+        self.assertTrue(torch.isfinite(z).all())
+        # One pass: the history is encoded once and the target is not split.
+        self.assertEqual(lengths, [2])
+        self.assertEqual(starts, [0])
+        self.assertEqual(progress, [(0, 2), (1, 2), (2, 2)])
+
+    def test_generation_applies_the_condition_drop_masks_of_the_batch(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        make_nonzero(model)
+        b = batch()
+        full = generate_latents(model, b, 12, num_steps=2)
+        dropped = {
+            **b,
+            "speaker_drop": torch.tensor([True, False]),
+            "voice_drop": torch.tensor([False, True]),
+            "style_drop": torch.tensor([True, True]),
+            "text_drop": torch.tensor([False, False]),
+        }
+        with patch.object(
+            generation, "sample_euler_rf_cfg", wraps=generation.sample_euler_rf_cfg
+        ) as sampler:
+            result = generate_latents(model, dropped, 12, num_steps=2)
+        conditions = sampler.call_args.args[1]
+        self.assertEqual(conditions.speaker_mask.any(1).tolist(), [False, True])
+        self.assertEqual(conditions.voice_mask.any(1).tolist(), [True, False])
+        self.assertEqual(conditions.style_mask.any(1).tolist(), [False, False])
+        self.assertEqual(conditions.text_mask.all(1).tolist(), [True, True])
+        self.assertFalse(torch.equal(result, full))
+        # A batch without drop masks, as inference builds it, is generated as before.
+        torch.testing.assert_close(
+            generate_latents(model, b, 12, num_steps=2), full, rtol=0, atol=0
+        )
+        # A row whose text is dropped does not get it back through the tag branch: its
+        # transcript without tags has no influence, while the other row's still has.
+        guidance = CfgGuidance(scale_tag=7, min_t_tag=0, min_t=0)
+        tagged = {
+            **b,
+            "untagged_ids": torch.randint(1, 30, (2, 5)),
+            "untagged_mask": torch.ones(2, 5, dtype=torch.bool),
+            "text_drop": torch.tensor([True, False]),
+        }
+        with patch.object(
+            generation, "sample_euler_rf_cfg", wraps=generation.sample_euler_rf_cfg
+        ) as sampler:
+            result = generate_latents(model, tagged, 12, num_steps=2, guidance=guidance)
+        self.assertEqual(sampler.call_args.args[1].text_mask.any(1).tolist(), [False, True])
+        self.assertEqual(
+            sampler.call_args.kwargs["untagged_text"][1].any(1).tolist(), [False, True]
+        )
+        for row, changes_row in ((0, False), (1, True)):
+            other = {**tagged, "untagged_ids": tagged["untagged_ids"].clone()}
+            other["untagged_ids"][row] = (other["untagged_ids"][row] + 1) % 30
+            changed = generate_latents(model, other, 12, num_steps=2, guidance=guidance)
+            self.assertEqual(torch.equal(changed, result), not changes_row)
+            self.assertTrue(torch.equal(changed[1 - row], result[1 - row]))
+
+    def test_history_shares_the_clip_budget_with_the_target(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        b = batch()  # Only the first row has an external prefix.
+        b["prefix_latent"] = torch.randn(2, 3000, 4)
+        b["prefix_mask"] = torch.zeros(2, 3000, dtype=torch.bool)
+        b["prefix_mask"][0] = True
+        b["target_start"][0] = 3750
+        with patch.object(model, "encode_prefix", wraps=model.encode_prefix) as encode:
+            result = generate_latents(model, b, [300, 1500], num_steps=1)
+        self.assertEqual(result.shape, (2, 1500, 4))
+        self.assertTrue((result[0, 300:] == 0).all())
+        (call,) = encode.call_args_list
+        raw, mask = call.args
+        # 1500 frames of clip budget leave 1200 for the history of a 300-frame target.
+        torch.testing.assert_close(raw[0, mask[0]], b["prefix_latent"][0, -1200:])
+        self.assertEqual(mask[1].sum().item(), 0)
+        with patch.object(model, "encode_prefix", wraps=model.encode_prefix) as encode:
+            generate_latents(model, b, [300, 300], max_prefix_frames=500, num_steps=1)
+        self.assertEqual(encode.call_args.args[1][0].sum().item(), 500)
+        with self.assertRaisesRegex(ValueError, "one-pass limit"):
+            generate_latents(model, b, [300, 1501], num_steps=1)
+
+    def test_target_can_use_the_entire_clip_budget(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        b = {k: v[:1] for k, v in batch().items()}
+        with patch.object(model, "encode_prefix", wraps=model.encode_prefix) as encode:
+            result = generate_latents(model, b, 12, max_clip_frames=12, num_steps=1)
+        self.assertEqual(result.shape, (1, 12, 4))
+        self.assertEqual(encode.call_args.args[1].sum().item(), 0)
+        with self.assertRaisesRegex(ValueError, "one-pass limit"):
+            generate_latents(model, b, 13, max_clip_frames=12, num_steps=1)
+
+    def test_step_callback_and_cancellation(self):
+        for flow in ("rf_velocity", "meanflow"):
+            with self.subTest(flow=flow):
+                model = TextToLatentRFDiT(tiny_config(flow_parameterization=flow)).eval()
+                make_nonzero(model)
+                b = batch()
+                args = {"max_prefix_frames": 7, "num_steps": 6, "seed": [7, 11]}
+                expected = generate_latents(model, b, [25, 17], **args)
+                progress = []
+                actual = generate_latents(
+                    model,
+                    b,
+                    [25, 17],
+                    **args,
+                    step_callback=lambda done, total, progress=progress: progress.append(
+                        (done, total)
+                    ),
+                )
+                self.assertEqual(progress, [(i, 6) for i in range(7)])
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+                progress.clear()
+
+                def cancel(done, total, progress=progress):
+                    progress.append((done, total))
+                    if done == 3:
+                        raise RuntimeError("sampling canceled")
+
+                with self.assertRaisesRegex(RuntimeError, "sampling canceled"):
+                    generate_latents(model, b, [25, 17], **args, step_callback=cancel)
+                self.assertEqual(progress, [(i, 6) for i in range(4)])
+
+    def test_batched_rows_and_sampler_options_match_individual_requests(self):
+        for flow in ("rf_velocity", "meanflow"):
+            model = TextToLatentRFDiT(tiny_config(flow_parameterization=flow)).eval()
+            make_nonzero(model)
+            b = batch()
+            options = {
+                "cfg_guidance_mode": "alternating",
+                "t_schedule_mode": "sway",
+                "sway_coeff": -0.5,
+                "speaker_kv_scale": 1.3,
+                "speaker_kv_min_t": 0.6,
+                "speaker_kv_max_layers": 1,
+                "truncation_factor": 0.9,
+                "rescale_k": 1.1,
+                "rescale_sigma": 1.0,
+            }
+            args = {
+                "max_prefix_frames": 7,
+                "num_steps": 3,
+                "rf_options": options,
+            }
+            actual = generate_latents(model, b, [25, 17], seed=[7, 11], **args)
+            for i, (n, seed) in enumerate(((25, 7), (17, 11))):
+                single = {k: v[i : i + 1] for k, v in b.items()}
+                expected = generate_latents(model, single, n, seed=seed, **args)
+                torch.testing.assert_close(actual[i : i + 1, :n], expected, rtol=2e-5, atol=2e-5)
+            self.assertEqual(int(torch.count_nonzero(actual[1, 17:])), 0)
+
+    def test_noise_as_unconditional_speaker_supports_several_rows(self):
+        model = TextToLatentRFDiT(tiny_config()).eval()
+        make_nonzero(model)
+        result = generate_latents(
+            model,
+            batch(),
+            25,
+            max_prefix_frames=7,
+            num_steps=2,
+            speaker_uncond_mode="noise",
+        )
+        self.assertEqual(result.shape, (2, 25, 4))
+        self.assertTrue(torch.isfinite(result).all())
+        upper_case = generate_latents(
+            model,
+            batch(),
+            25,
+            max_prefix_frames=7,
+            num_steps=2,
+            speaker_uncond_mode=" NOISE ",
+        )
+        self.assertTrue(torch.isfinite(upper_case).all())

@@ -1,0 +1,469 @@
+# Inference and control guide
+
+This guide explains how to get the speech you want out of Irodori-TTS v5: which inputs the
+model takes, how to write tags and captions, and how to adjust how strongly each input acts.
+The [README](../README.md#quick-start) shows how to install and run the model;
+[parameters.md](parameters.md#inference-runtimekey-samplingrequest-and-inferpy-options)
+lists every option and its default.
+
+The examples use `infer.py`. The Gradio web UI (`gradio_app.py`) and the Python API
+(`SamplingRequest`) take the same inputs; a request field is named like its option
+(`--voice-caption` is `voice_caption`).
+
+## Contents
+
+- [The inputs at a glance](#the-inputs-at-a-glance)
+- [Two ways to choose the voice](#two-ways-to-choose-the-voice)
+- [Continuation](#continuation)
+- [Tags](#tags)
+- [Captions](#captions)
+- [Reference audio](#reference-audio)
+- [Guidance: how strongly each input acts](#guidance-how-strongly-each-input-acts)
+- [Length and speed](#length-and-speed)
+- [MeanFlow model](#meanflow-model)
+- [When the result is not what you wanted](#when-the-result-is-not-what-you-wanted)
+
+## The inputs at a glance
+
+| Input | Option | What it controls |
+| --- | --- | --- |
+| Text | `--text` | What is spoken. May contain tags. |
+| Tags | written inside the text | Delivery of a span or from a point on, and non-verbal sounds at a point. |
+| Reference audio | `--ref-wav` | Who speaks: the voice is cloned from a recording. |
+| Voice caption | `--voice-caption` | Who speaks: the voice is described in words. |
+| Style caption | `--style-caption` | How the whole utterance is delivered. |
+| Preceding audio and its transcript | `--continuation-wav`, `--original-text` | Continuation: the new speech follows existing speech. |
+
+Text is the only required input. Everything else is optional and can be combined, with one
+exception: a request takes its voice from one source, so reference audio and a Voice caption
+cannot be given together.
+
+The three kinds of control work at different ranges:
+
+- A **Voice caption** or **reference audio** fixes the speaker for the whole utterance.
+- A **Style caption** describes the delivery of the whole utterance.
+- **Tags** act locally, at the place in the text where they are written.
+
+They are meant to be used together. A typical expressive request has a voice (reference or
+Voice caption), a Style caption for the overall mood, and tags in the text for what changes
+within the utterance.
+
+## Two ways to choose the voice
+
+### Voice cloning: reference audio
+
+```bash
+uv run --no-sync python infer.py \
+  --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
+  --text "[cheerful, animated]おはようございます！今日も一日、よろしくお願いします。" \
+  --ref-wav path/to/reference.wav \
+  --style-caption "明るく元気な話し方。テンポはやや速めで、はきはきと発音する。" \
+  --output-wav outputs/clone.wav
+```
+
+The voice follows the recording. See [Reference audio](#reference-audio) for what makes a
+good recording.
+
+### Voice design: Voice caption
+
+```bash
+uv run --no-sync python infer.py \
+  --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
+  --text "[calm, measured narration]その夜、町には静かに雪が降りはじめた。" \
+  --voice-caption "温かみのある響きと、滑らかで澄んだ低めの音域を持つ大人の男性の声。" \
+  --style-caption "落ち着いたナレーション。一定のペースで、明瞭に、淡々と語る。" \
+  --output-wav outputs/design.wav
+```
+
+The voice is generated from the description. A caption does not identify one speaker:
+another seed gives another voice that fits the same description. To keep one designed voice
+across many utterances, generate it once, pick a result you like and use that audio as
+reference audio from then on.
+
+### Neither
+
+With no reference, no Voice caption and no preceding audio (see
+[Continuation](#continuation)) the voice is not constrained and differs from run to run. A
+Style caption and tags still apply.
+
+## Continuation
+
+Continuation generates speech that follows existing speech: the same speaker, in the same
+recording conditions, picking up the flow of what was said. Give the existing audio and its
+transcript; `--text` is only the new part, and the output contains the new part only.
+
+```bash
+uv run --no-sync python infer.py \
+  --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
+  --continuation-wav path/to/previous.wav \
+  --original-text "[calm, reflective]あの日のことは、今でもよく覚えています。" \
+  --text "[pause]駅のホームで、[soft inhalation]彼女は何も言わずに手を振っていました。" \
+  --output-wav outputs/continuation.wav
+```
+
+- Write `--original-text` as accurately as you can, including the tags that describe how the
+  existing audio sounds. The two texts are joined as they are, so end the first or begin the
+  second with the punctuation you want between them.
+- Continuation combines with every other input: add `--ref-wav` or a Voice caption, and a
+  Style caption, as for any request. Without them the voice is carried over from the
+  preceding audio alone.
+- The existing audio and the new audio share one window of 60 seconds (released model). When both do not fit,
+  only the most recent part of the existing audio is used. The new part can be at most 59
+  seconds long.
+- Long texts can be generated piece by piece this way, each piece continuing the previous
+  one.
+
+## Tags
+
+Tags are annotations written inside the text. They are not read aloud. There are two kinds.
+
+### Free-form tags
+
+A free-form tag `[...]` is a pair of square brackets that holds a short description in plain English. You are not limited to
+a fixed list: the model reads the words. Free-form tags are used in two ways.
+
+**Delivery tags** describe how the following words are spoken: an emotion, a manner, a voice
+quality, a register. Put one where the delivery starts or changes, most often at the
+beginning of the utterance or of a sentence. It has no closing tag: the model has learned
+that it colors what follows, usually up to the next delivery tag. To bound an effect to
+exact words, use a scoped tag.
+
+```text
+[calm, matter-of-fact]手続きは以上です。[pause][gentle, reassuring]何かあれば、いつでも聞いてくださいね。
+[hesitant, shy]あの……[soft inhale]これ、受け取ってもらえますか。
+[stern, commanding]全員、持ち場に戻れ。[low, tense]時間がない。
+```
+
+**Event tags** describe a sound made at that point: a breath, a laugh, a sigh, a gasp, a
+pause. Put one exactly where the sound should be, including in the middle of a sentence or
+at the very end.
+
+```text
+[soft breathy chuckle]まったく、君にはかなわないな。
+ええと、[brief pause]たしか三丁目の角を、[soft inhalation]右に曲がったところです。
+[sharp gasp]うそ、もうこんな時間!?
+今日は本当に疲れた……[long breathy sigh]
+```
+
+How to write them:
+
+- **Write in English**, in lower case. Tags in other languages are not expected to work.
+- **Keep them short.** One to three words per description is typical: `[teasing]`,
+  `[sharp gasp]`, `[soft breathy sigh]`.
+- **Combine descriptions with commas** inside one tag: `[shy, breathy, hesitant]`,
+  `[serious, composed narrative tone]`. Two or three descriptions are common.
+- **Modify an event** with ordinary adjectives: `soft`, `sharp`, `quick`, `long`, `shaky`,
+  `breathy`, `trailing`. `[gasp]`, `[sharp gasp]`, `[shaky gasp]` and `[quick breathy gasp]`
+  are four different sounds.
+- **Put tags next to each other** when you need both kinds at one point: an event followed
+  by the delivery of what comes next, `[soft exhale][weary, breathy]もう、いいよ。`
+- Longer phrases work too (`[laughing through speech]`, `[breathy sigh and inhalation]`),
+  but common, simple wording is more reliable than an elaborate sentence.
+
+A sound that is spelled out in the text is spoken as text: `はぁ` or `ふふっ` is read as
+written, while `[breathy sigh]` or `[soft breathy giggle]` produces the sound without words.
+Both can be used, also together.
+
+### Scoped tags
+
+Seven fixed tags of the form `<name>...</name>` enclose a span of text and change how that span is spoken:
+
+| Tag | Effect on the enclosed text | Typical span |
+| --- | --- | --- |
+| `<soft>` | Soft, gentle, quiet voice | A whole utterance or sentence |
+| `<whisper>` | Whispered | A whole utterance or sentence, or a phrase |
+| `<slow>` | Spoken slowly, drawn out | A whole utterance, or a word or phrase |
+| `<fast>` | Spoken quickly | A clause or sentence |
+| `<forceful>` | Forceful, loud, projected | A clause or sentence |
+| `<emphasis>` | The word or phrase is emphasized | One word or a short phrase |
+| `<stress>` | Strong stress on a word | One word |
+
+```text
+<soft>[gentle, breathy]おやすみなさい。また明日ね。</soft>
+これは<emphasis>絶対に</emphasis>誰にも言わないでください。
+[alarmed, urgent shouting]<forceful><fast>早く逃げて!</fast></forceful>
+<whisper>ここだけの話なんだけど、</whisper>[playful, teasing]実はもう知ってたんだ。
+[drawn-out, realizing]<slow>へえ、そうなんだ。</slow>[quick gasp]<fast>あ、いけない、もう行かなきゃ。</fast>
+```
+
+- A scoped tag may enclose the **whole text**. `<soft>`, `<whisper>` and `<slow>` are most
+  often used this way; `<emphasis>` and `<stress>` are meant for a single word or short
+  phrase within a sentence.
+- Scoped tags **nest** (`<soft><slow>...</slow></soft>`, `<forceful>こっちが<emphasis>どれだけ</emphasis>…</forceful>`)
+  and free-form tags can be written **inside** them.
+- Close every tag you open. An opening tag without its closing tag applies to the rest of
+  the text.
+- `<slow>` and `<fast>` also change the predicted length of the enclosed text, so the
+  automatic output length follows them.
+- `<soft>` is by far the most common scoped tag in the training data and `<stress>` the
+  rarest; expect `<stress>` to be the least reliable. `<emphasis>` covers most needs for
+  highlighting a word.
+
+Scoped tags say *which words*; free-form tags say *in what way*. They are often used
+together: `<soft>[shy, breathy]…</soft>` marks the span as soft and describes its color.
+
+### Why tags matter
+
+In the training data, almost every expressive utterance carries tags, and text without any
+tag is mostly plain reading. The model has learned this: **text without tags tends to come
+out flat**, even when a Style caption asks for emotion. If you want expressive speech, write
+at least one delivery tag at the start, and add event tags where a breath, a laugh or a
+pause belongs. For neutral reading or narration, plain text or a narration tag such as
+`[calm, measured narration]` is the right choice.
+
+### Frequent tags
+
+The model is not limited to a list, but descriptions it has seen often are the most
+reliable. [tags.csv](tags.csv) lists the descriptions that occurred frequently in the
+training data, in alphabetical order, each with a frequency tier: 1 for the most common
+descriptions, 2 for common ones and 3 for less common ones.
+
+Each row is one description, as written between commas inside a tag. The lower the tier
+number, the more often the model has seen the wording, and the more reliably it can be
+expected to work. The list is unselected and includes descriptions of sexual vocalizations.
+The text box of the Gradio web UI suggests these descriptions while you type a tag, most
+common first.
+
+A few of the most common descriptions of each kind:
+
+| Kind | Examples |
+| --- | --- |
+| Emotion and attitude | `calm`, `cheerful`, `flustered`, `gentle`, `playful`, `serious`, `shy`, `teasing` |
+| Voice quality and manner | `breathy`, `breathless`, `hesitant`, `hushed`, `strained`, `trembling` |
+| Narration | `calm narrative tone`, `measured narration`, `reflective narration` |
+| Breaths | `audible breath`, `sharp inhale`, `soft breath`, `soft exhale`, `soft inhalation` |
+| Gasps and sighs | `breathy sigh`, `gasp`, `sharp gasp`, `soft breathy sigh`, `soft sigh` |
+| Pauses | `brief pause`, `long pause`, `pause`, `short pause` |
+| Laughter | `breathy chuckle`, `laughing`, `soft breathy chuckle`, `soft breathy giggle` |
+
+Breaths, gasps, sighs and pauses are the most frequent events and the most dependable.
+Sounds such as coughing, yawning, throat clearing or tongue clicks can be written
+(`[coughing]`, `[yawning]`, `[throat clear]`, `[mouth click]`) but were rare in training, so
+results vary more; generate a few candidates.
+
+## Captions
+
+A caption is a free-form description in natural language. There are two, with separate
+jobs:
+
+- The **Voice caption** describes *who speaks*: the properties of the voice that stay the
+  same whatever is said.
+- The **Style caption** describes *how this utterance is spoken*: the performance.
+
+Keep the two apart. Emotion and pace belong in the Style caption; age, gender, pitch and
+timbre belong in the Voice caption. A Voice caption that says "angry" or a Style caption
+that says "deep male voice" asks one input to do the other's job and works less well.
+
+**Captions can be written in English or in Japanese.** Both languages were used in
+training. Use whichever you describe sounds in more precisely.
+
+Captions do not need to follow a template. Several ways of writing were used in training,
+and all of them work:
+
+| Pattern | Looks like |
+| --- | --- |
+| Descriptive sentence | A full sentence describing the voice or the performance. |
+| Keyword list | Short terms separated by commas. |
+| Note in parentheses | A terse note like a stage direction: `(…)` or `（…）`. |
+| Instruction | A direction to the speaker: "Deliver this …", "Use a …", 「…でお願いします」. |
+| Request | A casual request: "Can you make it sound …?", 「…な感じで話してほしいな」. |
+| Listener's impression | What a listener hears: "You hear …", 「耳に届くのは…」. |
+
+One or two sentences are enough. A caption has a token limit (256 for the released model);
+a longer one is an error, not shortened.
+
+### Voice caption
+
+A Voice caption usually names, in this order of importance:
+
+1. **Who**: gender and age impression (young woman, adult man, youthful, elderly).
+2. **Pitch**: high, mid-high, mid, low-to-mid, low, deep.
+3. **Resonance**: bright, light, airy, thin, warm, full, dark, nasal, chest or head
+   resonance.
+4. **Texture**: clear, smooth, soft, breathy, husky, raspy, gravelly, slightly strained.
+
+Examples, one per pattern:
+
+```text
+A high-pitched, youthful feminine voice with a bright, clear resonance and a smooth texture.
+A deep, low-pitched adult masculine voice with chest resonance and a slightly raspy texture.
+young adult female, mid-high pitch, soft, airy resonance, smooth, lightly breathy texture
+(adult man, low-to-mid register; warm, full resonance, smooth and clear)
+Use a high-pitched young adult female voice. Keep the resonance light and airy, and make the texture soft and breathy.
+You hear a young man's voice in a lower-mid register that sounds warm and focused; it comes across as smooth and clean.
+```
+
+```text
+明るく澄んだ響きを持つ、高めの若い女性の声。濁りのない、なめらかでクリアな質感。
+低めの音域を持つ成人男性の声。響きは重厚で温かみがあり、かすかな掠れが混じっている。
+若い女性、中高音、柔らかくエアリーな響き、なめらかで息漏れのある声質
+（成人男性、低音。深く胸に響く声、わずかなかすれ）
+落ち着いた低めの大人の女性の声でお願いします。温かみのある響きで、なめらかな質感に。
+耳に届くのは、明るく軽やかな響きを持った高音の若い女性の声。透明感があり、かすかに息が混じっている。
+```
+
+### Style caption
+
+A Style caption usually covers some of the following; none is required:
+
+- **Emotion and attitude**: calm, cheerful, flustered, tearful, teasing, serious.
+- **Kind of speech**: narration, conversation, character performance, close and intimate
+  talk.
+- **Pace and rhythm**: slow, moderate, brisk; steady, bouncy, halting; where the pauses are.
+- **Volume and energy**: hushed, soft, moderate, loud, projected.
+- **Intonation**: flat, wide pitch movement, rising or falling at the end, trailing off.
+- **Articulation and voice use**: crisp, relaxed, breathy, trembling, strained.
+- **Course of the utterance**: how it begins, what happens in the middle, how it ends.
+
+Examples:
+
+```text
+A calm, composed narrative performance delivered at a steady moderate pace with crisp articulation and natural phrasing.
+An animated, cheerful, friendly conversational delivery with a bouncy rhythm and expressive pitch variation.
+A slow, hushed, tender delivery with a brief pause after the first word, ending on a gentle, questioning rise.
+panicked, urgent, tense, fast pace, loud, forceful projection, wide pitch swings, sharp breath between clauses
+(matter-of-fact, calm; steady, even delivery at a moderate pace, clear articulation, falling finish)
+Deliver this with bright, cheerful energy. Keep the pace lively and the rhythm bouncy, with clear articulation.
+Can you make it sound really tired and resigned? Keep it slow and soft, and let it trail off with a sigh at the end.
+```
+
+```text
+落ち着いた、淡々としたナレーション。中程度の速度と音量を保ち、明瞭に、一定のリズムで語る。
+明るく親しみやすい、快活な話し方。弾むようなリズムで抑揚を豊かに使い、最後は丁寧に結ぶ。
+控えめで内気な様子が伝わる、静かな語り口。ためらいがちなリズムで、最後は消え入るように音量を落とす。
+遊び心、明るい、からかい調、普通の速さ、弾むようなリズム、明るい上昇調の結び、明瞭な発音
+（明るく快活に。弾むような抑揚で、テンポよく。最後の単語は誇らしげに長く引き伸ばして）
+自信たっぷりに、相手をからかうような芝居がかった口調で演じてください。言葉をはっきりと、大げさに。
+すごく優しくて、どこか切ない雰囲気でお願い。ささやくような静かなトーンで、ゆっくり、間を大切にしながら話してほしいな。
+```
+
+A Style caption may mention events and their place ("a sharp gasp at the start", "trails
+off into a breathy exhalation"). It works best when the text carries the matching tags:
+the caption sets the overall performance, the tags fix where things happen.
+
+## Reference audio
+
+- **Length.** The model was trained with references between 1 second and 2 minutes long.
+  A longer recording is cut to the length the checkpoint was trained with, 2 minutes for
+  the released model (`--max-ref-seconds` changes the cap); a recording shorter than a
+  second carries too little of the voice.
+- **Content.** One speaker, clean speech, no music and little noise or reverberation. The
+  model tends to reproduce the recording conditions together with the voice, so a noisy or
+  distant reference can give noisy or distant speech.
+- **Delivery carries over.** The reference also conveys a manner of speaking. A calm
+  reference pulls the result towards calm speech even when tags and the Style caption ask
+  for excitement. For expressive output, choose a reference whose delivery is close to what
+  you want, or lower the reference guidance (see below).
+- **Several clips.** `--ref-wavs a.wav b.wav` encodes each clip on its own and joins them.
+  Use clips of the same speaker.
+- **Loudness** is normalized before encoding (`--ref-normalize-db`, default −16), so a
+  quiet or loud recording is fine. Normalization does not repair clipping or remove noise.
+- **The transcript of the reference is not needed.** (The transcript is needed only for the
+  preceding audio of a continuation.)
+
+A Speaker Inversion embedding (`--ref-embed`) takes the place of reference audio for a
+speaker it was trained on; see the [training guide](training.md).
+
+## Guidance: how strongly each input acts
+
+The RF model applies classifier-free guidance separately to each input. Each has its own
+scale: a higher value makes the result follow that input more closely, a lower value gives
+the model more freedom, and 0 switches that guidance off (the input is still given to the
+model).
+
+| Input | Option | Default |
+| --- | --- | --- |
+| Text (the words) | `--cfg-scale-text` | 3 |
+| Reference audio | `--cfg-scale-speaker` | 5 |
+| Voice caption | `--cfg-scale-voice` | 3 |
+| Style caption | `--cfg-scale-style` | 5 |
+| Tags | `--cfg-scale-tag` | 5 |
+
+**The defaults are a reasonable starting point, not tuned optima.** They have not been
+optimized per use case, and the best values depend on the voice, the text and what you are
+after. If an input has too little or too much effect, changing its scale is the first thing
+to try.
+
+- **Tags or the Style caption are ignored**: raise `--cfg-scale-tag` or `--cfg-scale-style`
+  (for example to 6 or 7). With reference audio, lowering `--cfg-scale-speaker` (for example
+  to 3) also helps, because the reference pulls towards its own delivery.
+- **The delivery is exaggerated, or the audio sounds harsh or distorted**: lower the scale
+  of the input that is overdone. Very high scales cost naturalness and audio quality.
+- **The voice does not resemble the reference**: raise `--cfg-scale-speaker`.
+- **The voice does not fit the Voice caption**: raise `--cfg-scale-voice`.
+- **Words are skipped, repeated or mispronounced**: raise `--cfg-scale-text` a little.
+
+Change one scale at a time, in steps of about 1, and compare with a fixed `--seed`.
+
+Each guidance acts during a part of the sampling process, given as a range of the flow time
+`t` (1 is pure noise, 0 is the finished audio). Text and reference guidance act for
+`t ≥ 0.5` (`--cfg-min-t`), Voice, Style and tag guidance for `t ≥ 0.7`
+(`--cfg-min-t-voice`, `--cfg-min-t-style`, `--cfg-min-t-tag`). Lowering a value extends
+that guidance further into sampling and strengthens its effect; this is a finer adjustment
+than the scale and rarely needed.
+
+`--cfg-guidance-mode alternating` takes the guided inputs in turn, one per step, instead of
+guiding all of them at every step (tags are guided together with the text). Each step costs less, and each guidance acts on only some of the steps, so the result
+differs from the default `independent`; scales found for one mode do not carry over to the
+other.
+
+`--num-steps` (default 40) trades speed for quality. Fewer steps are faster; more steps
+rarely help beyond the default.
+
+## Length and speed
+
+- By default the Duration Predictor sets the output length from the text, the tags, the
+  voice and the Style caption. Pauses, events and `<slow>` / `<fast>` are counted.
+- `--duration-scale` multiplies the predicted length: `1.1` to `1.2` for slower, more
+  relaxed speech, `0.9` for faster speech. This is the simplest way to change the overall
+  pace.
+- `--seconds` sets the length directly. A length that is too short for the text makes the
+  speech rushed or cuts words; one that is too long adds silence or stretched sounds.
+- One generation is at most as long as a training clip, 60 seconds for the released model.
+  Split longer texts at sentence boundaries, and
+  use [continuation](#continuation) to keep the pieces coherent.
+- `--num-candidates N` generates several candidates in one pass; `--seed` reproduces a
+  result.
+
+## MeanFlow model
+
+> **Coming soon:** the MeanFlow model will be released a few days after the RF model.
+
+[Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) is
+a distilled model that generates in 4 steps by default instead of 40 (`--num-steps` changes
+the number). It is used the same way, with these differences:
+
+- **No voice design.** It does not accept a Voice caption. Choose the voice with reference
+  audio (or leave it unconstrained).
+- **No guidance settings.** Guidance was distilled into the weights, so the guidance
+  options of the previous section and the RF sampler options have no effect. To change how strongly an input acts,
+  change the input itself (the wording of tags and of the Style caption, the reference), or
+  use the RF model.
+- Style captions, tags, reference audio, continuation and the length options work as for
+  the RF model.
+
+```bash
+uv run --no-sync python infer.py \
+  --hf-checkpoint Aratako/Irodori-TTS-v5-Small-MF \
+  --text "[cheerful, animated]おはようございます！今日も一日、よろしくお願いします。" \
+  --ref-wav path/to/reference.wav \
+  --style-caption "明るく元気な話し方。テンポはやや速めで、はきはきと発音する。" \
+  --output-wav outputs/meanflow.wav
+```
+
+## When the result is not what you wanted
+
+| Symptom | Try |
+| --- | --- |
+| Flat, read-aloud delivery | Add a delivery tag at the start and event tags where they belong; add a Style caption; raise `--cfg-scale-tag` / `--cfg-scale-style`. |
+| A tag has no audible effect | Use a more common wording (see [frequent tags](#frequent-tags) and [tags.csv](tags.csv)); move an event tag to the exact position; raise `--cfg-scale-tag`; try other seeds. |
+| A scoped tag is read aloud or ignored | Check the spelling: only the seven tags of the [table](#scoped-tags) exist, each with its closing tag. |
+| The Style caption has little effect with reference audio | Lower `--cfg-scale-speaker`; raise `--cfg-scale-style`; use a reference with a closer delivery; add tags. |
+| The voice changes between utterances with a Voice caption | Expected: fix a generated voice by using its audio as reference audio. |
+| Speech too fast or too slow | `--duration-scale`, or `<slow>` / `<fast>` on the span concerned. |
+| Words dropped or garbled | Raise `--cfg-scale-text`; shorten the text; write unusual words in kana; generate several candidates. |
+| Harsh or distorted audio | Lower the guidance scales you raised; check the quality of the reference. |
+| Noise or room sound in the output | Use a cleaner reference. |
+
+Generation is random: for anything that matters, generate a few candidates
+(`--num-candidates`) and choose.

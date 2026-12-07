@@ -1,36 +1,54 @@
 #!/usr/bin/env python3
+"""Export a training checkpoint, or a LoRA adapter merged into its base model, as the
+safetensors file that inference loads (see ``irodori_tts/checkpoint.py`` for the format).
+
+The tokenizer is written to a ``tokenizer/`` directory beside the output.
+"""
+
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
-import math
-import os
-import shutil
-from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from safetensors.torch import save_file
 
-from irodori_tts.config import ModelConfig, merge_dataclass_overrides
-from irodori_tts.inference_runtime import _load_checkpoint_for_inference
+from irodori_tts.checkpoint import (
+    build_export_config,
+    build_export_metadata,
+    check_model_config_compatibility,
+    find_bundled_tokenizer,
+    load_checkpoint,
+    load_torch_payload,
+    load_training_checkpoint,
+    normalize_checkpoint_path,
+    read_v5_model_config,
+)
+from irodori_tts.config import ModelConfig
 from irodori_tts.lora import (
+    LORA_ADAPTER_STATE_NAMES,
     LORA_METADATA_NAME,
     LORA_TRAINER_STATE_NAME,
-    checkpoint_state_uses_lora,
     is_lora_adapter_dir,
     load_lora_adapter,
 )
 from irodori_tts.model import TextToLatentRFDiT
 from irodori_tts.quantization import is_torchao_quantized_state_dict
 
-CONFIG_META_KEY = "config_json"
-TEXT_ENCODER_CONFIG_META_KEY = "text_encoder_config_json"
-INFERENCE_INT_CONFIG_KEYS = ("max_text_len", "max_caption_len", "fixed_target_latent_steps")
-INFERENCE_FLOAT_CONFIG_KEYS = ("ref_max_seconds",)
-INFERENCE_CONFIG_KEYS = INFERENCE_INT_CONFIG_KEYS + INFERENCE_FLOAT_CONFIG_KEYS
+
+class ExportSource(NamedTuple):
+    """A model ready to be written: its weights (contiguous, on the CPU) and configs."""
+
+    state: dict[str, torch.Tensor]
+    model_cfg: ModelConfig
+    train_config: dict[str, Any] | None
+    text_encoder_config: dict[str, Any] | None
+    # The checkpoint whose bundled tokenizer is exported again; None takes the tokenizer
+    # from the model's tokenizer repository.
+    tokenizer_checkpoint: Path | None
+    merged_lora: bool
 
 
 def _default_output_path(input_path: Path) -> Path:
@@ -39,169 +57,34 @@ def _default_output_path(input_path: Path) -> Path:
     return input_path.with_suffix(".safetensors")
 
 
-def _normalize_checkpoint_path(path: str | Path) -> Path:
-    return Path(os.path.abspath(str(Path(path).expanduser())))
-
-
-def _load_checkpoint(path: Path) -> dict[str, Any]:
-    load_kwargs: dict[str, Any] = {"map_location": "cpu"}
-    load_params = inspect.signature(torch.load).parameters
-    if "weights_only" in load_params:
-        load_kwargs["weights_only"] = True
-    if "mmap" in load_params:
-        load_kwargs["mmap"] = True
-
-    payload = torch.load(path, **load_kwargs)
-    if not isinstance(payload, dict):
-        raise ValueError(f"Checkpoint payload must be a dictionary, got {type(payload)!r}.")
-    return payload
-
-
-def _extract_model_state(payload: dict[str, Any]) -> dict[str, torch.Tensor]:
-    raw_model = payload.get("model")
-    if raw_model is None and all(isinstance(v, torch.Tensor) for v in payload.values()):
-        raw_model = payload
-
-    if not isinstance(raw_model, dict):
-        raise ValueError("Checkpoint does not contain a model state dictionary under 'model'.")
-
-    model_state: dict[str, torch.Tensor] = {}
-    for key, value in raw_model.items():
-        if not isinstance(key, str):
-            raise ValueError(f"Model state key must be str, got {type(key)!r}.")
-        if not isinstance(value, torch.Tensor):
-            raise ValueError(f"Model state '{key}' is not a tensor (got {type(value)!r}).")
+def _exportable_state(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """The state dict as safetensors stores it: detached, contiguous tensors on the CPU."""
+    exportable: dict[str, torch.Tensor] = {}
+    for key, value in state.items():
         tensor = value.detach().cpu()
-        if not tensor.is_contiguous():
-            tensor = tensor.contiguous()
-        model_state[key] = tensor
-
-    if not model_state:
+        exportable[key] = tensor if tensor.is_contiguous() else tensor.contiguous()
+    if not exportable:
         raise ValueError("Model state is empty.")
-    return model_state
+    return exportable
 
 
-def _extract_model_config(payload: dict[str, Any]) -> dict[str, Any]:
-    model_cfg = payload.get("model_config")
-    if not isinstance(model_cfg, dict):
-        raise ValueError(
-            "Checkpoint is missing 'model_config' dictionary required for inference compatibility."
-        )
-    return model_cfg
-
-
-def _extract_train_config(payload: dict[str, Any]) -> dict[str, Any] | None:
-    train_cfg = payload.get("train_config")
-    if train_cfg is None:
-        return None
-    if not isinstance(train_cfg, dict):
-        raise ValueError("Checkpoint 'train_config' must be a dictionary when present.")
-    return train_cfg
-
-
-def _extract_inference_config(payload: dict[str, Any]) -> dict[str, int | float]:
-    raw = _extract_train_config(payload)
-    if raw is None:
-        return {}
-
-    inference_cfg: dict[str, int | float] = {}
-    for key in INFERENCE_INT_CONFIG_KEYS:
-        value = raw.get(key)
-        if isinstance(value, int):
-            inference_cfg[key] = int(value)
-    for key in INFERENCE_FLOAT_CONFIG_KEYS:
-        value = raw.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            value_float = float(value)
-            if math.isfinite(value_float) and value_float > 0.0:
-                inference_cfg[key] = value_float
-    return inference_cfg
-
-
-def _build_flat_config(payload: dict[str, Any]) -> dict[str, Any]:
-    model_cfg = merge_dataclass_overrides(
-        ModelConfig(),
-        _extract_model_config(payload),
-        section="checkpoint model_config",
+def _load_training_source(path: Path) -> ExportSource:
+    checkpoint = load_training_checkpoint(path, mmap=True)
+    return ExportSource(
+        state=_exportable_state(checkpoint.state),
+        model_cfg=read_v5_model_config(checkpoint.model_config),
+        train_config=checkpoint.train_config,
+        text_encoder_config=checkpoint.text_encoder_config,
+        tokenizer_checkpoint=None,
+        merged_lora=False,
     )
-    flat_cfg = asdict(model_cfg)
-    flat_cfg.update(_extract_inference_config(payload))
-    return flat_cfg
 
 
-def _load_text_encoder_config(flat_config: dict[str, Any]) -> dict[str, Any] | None:
-    model_config = {k: v for k, v in flat_config.items() if k not in INFERENCE_CONFIG_KEYS}
-    model_cfg = merge_dataclass_overrides(
-        ModelConfig(),
-        model_config,
-        section="checkpoint model_config",
-    )
-    if not model_cfg.use_pretrained_text_encoder:
-        return None
-
-    from transformers import AutoConfig
-
-    config = AutoConfig.from_pretrained(
-        model_cfg.text_tokenizer_repo,
-        trust_remote_code=False,
-        revision=model_cfg.text_encoder_revision,
-    )
-    return config.to_dict()
-
-
-def _build_safetensors_metadata(
-    *,
-    flat_config: dict[str, Any],
-    text_encoder_config: dict[str, Any] | None,
-) -> dict[str, str]:
-    metadata = {
-        CONFIG_META_KEY: json.dumps(flat_config, ensure_ascii=False, separators=(",", ":")),
-    }
-    if text_encoder_config is not None:
-        metadata[TEXT_ENCODER_CONFIG_META_KEY] = json.dumps(
-            text_encoder_config,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-    return metadata
-
-
-def _export_tokenizer(
-    flat_config: dict[str, Any],
-    output_path: Path,
-    *,
-    source_checkpoint: Path | None = None,
-) -> Path | None:
-    model_config = {k: v for k, v in flat_config.items() if k not in INFERENCE_CONFIG_KEYS}
-    model_cfg = merge_dataclass_overrides(
-        ModelConfig(),
-        model_config,
-        section="checkpoint model_config",
-    )
-    if not model_cfg.use_pretrained_text_encoder:
-        return None
-
-    tokenizer_dir = output_path.parent / "tokenizer"
-    if source_checkpoint is not None:
-        bundled_tokenizer_dir = source_checkpoint.parent / "tokenizer"
-        if (bundled_tokenizer_dir / "tokenizer_config.json").is_file():
-            if bundled_tokenizer_dir.resolve() != tokenizer_dir.resolve():
-                shutil.copytree(bundled_tokenizer_dir, tokenizer_dir, dirs_exist_ok=True)
-            return tokenizer_dir
-
-    from transformers import AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_cfg.text_tokenizer_repo,
-        use_fast=True,
-        trust_remote_code=False,
-        revision=model_cfg.text_encoder_revision,
-    )
-    tokenizer.save_pretrained(tokenizer_dir)
-    return tokenizer_dir
+# ------------------------------------------------------------------- LoRA adapter directories
 
 
 def _load_saved_config(adapter_dir: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """``(model config, train config)`` of the run that trained the adapter."""
     config_path = adapter_dir / "config.json"
     if config_path.is_file():
         payload = json.loads(config_path.read_text(encoding="utf-8"))
@@ -213,9 +96,12 @@ def _load_saved_config(adapter_dir: Path) -> tuple[dict[str, Any], dict[str, Any
             raise ValueError(f"Adapter config is missing model section: {config_path}")
         if train_cfg is not None and not isinstance(train_cfg, dict):
             raise ValueError(f"Adapter config train section must be a mapping: {config_path}")
+        if isinstance(train_cfg, dict) and isinstance(payload.get("sampling"), dict):
+            # config.json keeps the sampling section beside `train`, as --config reads it.
+            train_cfg = {**train_cfg, "sampling": payload["sampling"]}
         return model_cfg, train_cfg
 
-    trainer_state = _load_checkpoint(adapter_dir / LORA_TRAINER_STATE_NAME)
+    trainer_state = load_torch_payload(adapter_dir / LORA_TRAINER_STATE_NAME, mmap=True)
     model_cfg = trainer_state.get("model_config")
     train_cfg = trainer_state.get("train_config")
     if not isinstance(model_cfg, dict):
@@ -226,12 +112,13 @@ def _load_saved_config(adapter_dir: Path) -> tuple[dict[str, Any], dict[str, Any
 
 
 def _load_adapter_metadata(adapter_dir: Path) -> dict[str, Any] | None:
+    """The record of the base model the adapter was trained on, if the adapter has one."""
     metadata_path = adapter_dir / LORA_METADATA_NAME
     if not metadata_path.is_file():
         trainer_state_path = adapter_dir / LORA_TRAINER_STATE_NAME
         if not trainer_state_path.is_file():
             return None
-        trainer_state = _load_checkpoint(trainer_state_path)
+        trainer_state = load_torch_payload(trainer_state_path, mmap=True)
         raw = trainer_state.get("base_init")
         if raw is None:
             return None
@@ -254,7 +141,7 @@ def _load_adapter_metadata(adapter_dir: Path) -> dict[str, Any] | None:
 
 def _resolve_base_checkpoint(adapter_dir: Path, override: str | None) -> Path:
     if override:
-        return _normalize_checkpoint_path(override)
+        return normalize_checkpoint_path(override)
 
     metadata = _load_adapter_metadata(adapter_dir)
     if metadata is None:
@@ -271,288 +158,193 @@ def _resolve_base_checkpoint(adapter_dir: Path, override: str | None) -> Path:
         raise ValueError(
             "Adapter checkpoint cannot be merged without a base checkpoint path. Pass --base-checkpoint."
         )
-    return _normalize_checkpoint_path(checkpoint_path)
+    return normalize_checkpoint_path(checkpoint_path)
 
 
-def _initialize_embedding_from_pretrained(
-    embedding: torch.nn.Embedding,
-    *,
-    repo_id: str,
-) -> None:
-    try:
-        from transformers import AutoModel
-    except ImportError as exc:
-        raise RuntimeError(
-            "transformers is required for pretrained text embedding initialization. "
-            "Install with `pip install transformers sentencepiece`."
-        ) from exc
+def _adapter_tensor_names(adapter_dir: Path) -> set[str]:
+    safetensors_name, pickle_name = LORA_ADAPTER_STATE_NAMES
+    if (adapter_dir / safetensors_name).is_file():
+        from safetensors import safe_open
 
-    text_backbone = AutoModel.from_pretrained(
-        repo_id,
-        trust_remote_code=False,
-        dtype=torch.float32,
-        low_cpu_mem_usage=True,
-    )
-    pretrained_embedding = text_backbone.get_input_embeddings()
-    if pretrained_embedding is None:
-        raise ValueError(f"Pretrained model has no input embeddings: {repo_id}")
-    src_weight = pretrained_embedding.weight.detach().to(device="cpu", dtype=torch.float32)
-    tgt_weight = embedding.weight
-    src_vocab, src_dim = tuple(src_weight.shape)
-    tgt_vocab, tgt_dim = tuple(tgt_weight.shape)
-    if src_dim != tgt_dim:
-        raise ValueError(
-            f"Embedding hidden size mismatch: pretrained={src_dim} model={tgt_dim} for repo={repo_id}."
-        )
-
-    copy_rows = min(src_vocab, tgt_vocab)
-    with torch.no_grad():
-        tgt_weight[:copy_rows].copy_(
-            src_weight[:copy_rows].to(device=tgt_weight.device, dtype=tgt_weight.dtype)
-        )
+        with safe_open(str(adapter_dir / safetensors_name), framework="pt") as handle:
+            return set(handle.keys())
+    return set(load_torch_payload(adapter_dir / pickle_name, mmap=True))
 
 
-def _initialize_caption_embedding_from_pretrained(
-    model: TextToLatentRFDiT,
-    model_cfg: ModelConfig,
-) -> None:
-    if model.caption_encoder is None:
-        raise RuntimeError(
-            "Caption embedding initialization requested but caption encoder is absent."
-        )
-    _initialize_embedding_from_pretrained(
-        model.caption_encoder.text_embedding,
-        repo_id=model_cfg.caption_tokenizer_repo_resolved,
-    )
-
-
-def _checkpoint_uses_caption_condition(
-    checkpoint_model_cfg: dict | None,
-    state_dict: dict[str, torch.Tensor],
-) -> bool:
-    if checkpoint_model_cfg is not None:
-        checkpoint_cfg = merge_dataclass_overrides(
-            ModelConfig(),
-            checkpoint_model_cfg,
-            section="checkpoint model_config",
-        )
-        if checkpoint_cfg.use_caption_condition:
-            return True
-    return any(
-        key.startswith("caption_encoder.")
-        or key.startswith("caption_norm.")
-        or ".wk_caption." in key
-        or ".wv_caption." in key
-        for key in state_dict
-    )
-
-
-def _checkpoint_uses_duration_predictor(
-    checkpoint_model_cfg: dict | None,
-    state_dict: dict[str, torch.Tensor],
-) -> bool:
-    if checkpoint_model_cfg is not None:
-        checkpoint_cfg = merge_dataclass_overrides(
-            ModelConfig(),
-            checkpoint_model_cfg,
-            section="checkpoint model_config",
-        )
-        if checkpoint_cfg.use_duration_predictor:
-            return True
-    return any(key.startswith("duration_predictor.") for key in state_dict)
-
-
-def _is_caption_only_parameter(key: str) -> bool:
-    return (
-        key.startswith("caption_encoder.")
-        or key.startswith("caption_norm.")
-        or ".wk_caption." in key
-        or ".wv_caption." in key
-    )
-
-
-def _is_speaker_only_parameter(key: str) -> bool:
-    return (
-        key.startswith("speaker_encoder.")
-        or key.startswith("speaker_norm.")
-        or ".wk_speaker." in key
-        or ".wv_speaker." in key
-    )
-
-
-def _is_duration_only_parameter(key: str) -> bool:
-    return key.startswith("duration_predictor.")
-
-
-def _load_model_state_partially(
-    model: TextToLatentRFDiT,
-    state_dict: dict[str, torch.Tensor],
-) -> tuple[list[str], list[str], list[str]]:
-    model_state = model.state_dict()
-    filtered_state: dict[str, torch.Tensor] = {}
-    skipped_shape: list[str] = []
-    skipped_extra: list[str] = []
-
-    for key, value in state_dict.items():
-        target = model_state.get(key)
-        if target is None:
-            skipped_extra.append(key)
-            continue
-        if tuple(target.shape) != tuple(value.shape):
-            skipped_shape.append(key)
-            continue
-        filtered_state[key] = value
-
-    missing_keys, unexpected_keys = model.load_state_dict(filtered_state, strict=False)
-    if unexpected_keys:
-        skipped_extra.extend(unexpected_keys)
-    return missing_keys, skipped_shape, skipped_extra
-
-
-def _validate_checkpoint_upgrade_partial_load(
-    checkpoint_path: Path,
-    missing_keys: list[str],
-    skipped_shape: list[str],
-    skipped_extra: list[str],
-    *,
-    allow_caption_missing: bool,
-    allow_duration_missing: bool,
-    allow_duration_extra: bool,
-    allow_speaker_extra: bool,
-) -> None:
-    if skipped_shape:
-        raise ValueError(
-            "Checkpoint/config shape mismatch while upgrading checkpoint config: "
-            f"{checkpoint_path} skipped_shape={skipped_shape[:8]}"
-        )
-
-    unexpected_extra = skipped_extra
-    if allow_speaker_extra:
-        unexpected_extra = [key for key in unexpected_extra if not _is_speaker_only_parameter(key)]
-    if allow_duration_extra:
-        unexpected_extra = [key for key in unexpected_extra if not _is_duration_only_parameter(key)]
-    if unexpected_extra:
-        raise ValueError(
-            "Unexpected checkpoint keys while upgrading checkpoint config: "
-            f"{checkpoint_path} skipped_extra={unexpected_extra[:8]}"
-        )
-
-    def _allowed_missing(key: str) -> bool:
-        return (allow_caption_missing and _is_caption_only_parameter(key)) or (
-            allow_duration_missing and _is_duration_only_parameter(key)
-        )
-
-    unexpected_missing = [key for key in missing_keys if not _allowed_missing(key)]
-    if unexpected_missing:
-        raise ValueError(
-            "Partial init from checkpoint left unexpected parameters missing: "
-            f"{checkpoint_path} missing={unexpected_missing[:8]}"
-        )
-
-
-def _load_adapter_checkpoint(
+def _load_merge_base(
+    cfg: ModelConfig,
+    base_state: dict[str, torch.Tensor],
+    base_model_cfg: dict[str, Any],
+    base_text_encoder_config: dict[str, Any] | None,
+    base_path: Path,
     adapter_dir: Path,
-    *,
-    base_checkpoint: str | None,
-) -> tuple[
-    dict[str, torch.Tensor],
-    dict[str, Any],
-    bool,
-    dict[str, Any] | None,
-    Path,
-]:
-    model_cfg, train_cfg = _load_saved_config(adapter_dir)
-    base_path = _resolve_base_checkpoint(adapter_dir, base_checkpoint)
-    base_state, base_model_cfg, _, base_text_encoder_config = _load_checkpoint_for_inference(
-        base_path
+) -> TextToLatentRFDiT:
+    """Build the model of a LoRA adapter, in FP32, with the values of its base weights.
+
+    The base must be the model the adapter was trained on, tensor for tensor, with the
+    same flow parameterization (LoRA training starts from RF bases only). The one
+    difference training allows is a Duration Predictor that the base lacks and the adapter
+    carries in full (``modules_to_save``).
+
+    ``base_state`` is emptied: each tensor is released once the model holds its value, so
+    that the base is not kept in memory next to the model.
+    """
+    base_cfg = read_v5_model_config(base_model_cfg)
+    check_model_config_compatibility(base_path, base_cfg, cfg)
+    if base_cfg.flow_parameterization != cfg.flow_parameterization:
+        raise ValueError(
+            f"Base checkpoint is a {base_cfg.flow_parameterization} model but the adapter was "
+            f"trained on a {cfg.flow_parameterization} model: {base_path}"
+        )
+    if base_cfg.use_duration_predictor and not cfg.use_duration_predictor:
+        raise ValueError(
+            "Base checkpoint has a Duration Predictor but the adapter was trained on a model "
+            f"without one: {base_path}"
+        )
+    model = TextToLatentRFDiT(
+        cfg,
+        pretrained_backbone_config=base_text_encoder_config,
+        load_pretrained_backbone_weights=False,
     )
-    if is_torchao_quantized_state_dict(base_state):
+    target = model.state_dict()
+    missing = target.keys() - base_state.keys()
+    unexpected = sorted(base_state.keys() - target.keys())
+    mismatched = sorted(
+        key
+        for key in target.keys() & base_state.keys()
+        if target[key].shape != base_state[key].shape
+    )
+    adapter_supplied: set[str] = set()
+    if cfg.use_duration_predictor and not base_cfg.use_duration_predictor:
+        carried = _adapter_tensor_names(adapter_dir)
+        adapter_supplied = {
+            key
+            for key in missing
+            if key.startswith("duration_predictor.") and "base_model.model." + key in carried
+        }
+    missing = sorted(missing - adapter_supplied)
+    if missing or unexpected or mismatched:
+        raise ValueError(
+            f"Base checkpoint does not match the model the adapter was trained on: {base_path} "
+            f"(tensors neither in the base nor in the adapter: {missing[:8]}, tensors the model "
+            f"does not have: {unexpected[:8]}, shape mismatches: {mismatched[:8]})"
+        )
+    # A base stored in another dtype is widened to FP32 (exactly), so that the adapter is
+    # merged at the precision it was trained at; _restore_base_dtypes narrows the result.
+    with torch.no_grad():
+        for key in list(base_state):
+            target[key].copy_(base_state.pop(key))
+    return model
+
+
+def _restore_base_dtypes(
+    merged: dict[str, torch.Tensor], base_dtypes: dict[str, torch.dtype]
+) -> None:
+    """Cast every merged tensor to the dtype it has in the base checkpoint, in place.
+
+    A tensor that only the adapter supplies takes the floating dtype of the base, if the
+    base has a single one. Tensors are replaced one at a time, so that ``merged`` is never
+    held in both dtypes when nothing else refers to its tensors.
+    """
+    base_float_dtypes = {dtype for dtype in base_dtypes.values() if dtype.is_floating_point}
+    supplied_dtype = base_float_dtypes.pop() if len(base_float_dtypes) == 1 else None
+    for key in list(merged):
+        value = merged[key]
+        dtype = base_dtypes.get(key)
+        if dtype is None:
+            floating = supplied_dtype is not None and value.is_floating_point()
+            dtype = supplied_dtype if floating else value.dtype
+        merged[key] = value.to(dtype)
+
+
+def _load_adapter_source(adapter_dir: Path, *, base_checkpoint: str | None) -> ExportSource:
+    """Merge a LoRA adapter into its base model.
+
+    The base is ``base_checkpoint`` or, without it, the checkpoint the adapter recorded
+    when it was trained. Its text encoder config and bundled tokenizer are exported again.
+    The merge is computed in FP32 and stored in the dtypes of the base checkpoint.
+    """
+    model_cfg_dict, train_cfg = _load_saved_config(adapter_dir)
+    base_path = _resolve_base_checkpoint(adapter_dir, base_checkpoint)
+    base = load_checkpoint(base_path)
+    if is_torchao_quantized_state_dict(base.state):
         raise ValueError(
             "LoRA merge requires the matching full-precision base checkpoint. Merge the adapter "
             "first, then quantize the merged safetensors checkpoint."
         )
-    resolved_model_cfg = merge_dataclass_overrides(
-        ModelConfig(),
-        model_cfg,
-        section="adapter model config",
-    )
+    model_cfg = read_v5_model_config(model_cfg_dict)
 
-    model = TextToLatentRFDiT(
-        resolved_model_cfg,
-        pretrained_backbone_config=base_text_encoder_config,
-        load_pretrained_backbone_weights=not resolved_model_cfg.use_pretrained_text_encoder,
+    base_dtypes = {key: value.dtype for key, value in base.state.items()}
+    model = _load_merge_base(
+        model_cfg, base.state, base.model_config, base.text_encoder_config, base_path, adapter_dir
     )
-    checkpoint_has_caption = _checkpoint_uses_caption_condition(base_model_cfg, base_state)
-    current_has_caption = bool(resolved_model_cfg.use_caption_condition)
-    checkpoint_has_duration = _checkpoint_uses_duration_predictor(base_model_cfg, base_state)
-    current_has_duration = bool(resolved_model_cfg.use_duration_predictor)
-    drop_duration = checkpoint_has_duration and not current_has_duration
-    if checkpoint_has_caption and not current_has_caption:
-        raise ValueError(
-            "Caption-conditioned base checkpoint cannot initialize a caption-free adapter config."
-        )
-    if drop_duration and not (current_has_caption and not checkpoint_has_caption):
-        raise ValueError(
-            "Duration-predictor base checkpoint cannot initialize a duration-free adapter config "
-            "unless upgrading a caption-free base checkpoint to a caption-enabled phase-1 config."
-        )
-    upgrade_caption = current_has_caption and not checkpoint_has_caption
-    upgrade_duration = current_has_duration and not checkpoint_has_duration
-    if upgrade_caption or upgrade_duration or drop_duration:
-        missing_keys, skipped_shape, skipped_extra = _load_model_state_partially(model, base_state)
-        _validate_checkpoint_upgrade_partial_load(
-            base_path,
-            missing_keys,
-            skipped_shape,
-            skipped_extra,
-            allow_caption_missing=upgrade_caption,
-            allow_duration_missing=upgrade_duration,
-            allow_duration_extra=drop_duration,
-            allow_speaker_extra=(
-                upgrade_caption and not resolved_model_cfg.use_speaker_condition_resolved
-            ),
-        )
-    else:
-        model.load_state_dict(
-            base_state,
-            strict=True,
-            assign=resolved_model_cfg.use_pretrained_text_encoder,
-        )
-
-    if upgrade_caption:
-        _initialize_caption_embedding_from_pretrained(model, resolved_model_cfg)
     peft_model = load_lora_adapter(model, adapter_dir, is_trainable=False)
     if not hasattr(peft_model, "merge_and_unload"):
         raise RuntimeError("Loaded PEFT adapter does not support merge_and_unload().")
-    merged = peft_model.merge_and_unload()
+    state = dict(peft_model.merge_and_unload().state_dict())
+    # Only `state` may refer to the FP32 tensors while they are narrowed one by one.
+    del model, peft_model
+    _restore_base_dtypes(state, base_dtypes)
+    return ExportSource(
+        state=_exportable_state(state),
+        model_cfg=model_cfg,
+        train_config=train_cfg,
+        text_encoder_config=base.text_encoder_config,
+        tokenizer_checkpoint=base_path,
+        merged_lora=True,
+    )
 
-    flat_config = asdict(resolved_model_cfg)
-    if isinstance(train_cfg, dict):
-        for key in INFERENCE_INT_CONFIG_KEYS:
-            value = train_cfg.get(key)
-            if isinstance(value, int):
-                flat_config[key] = int(value)
-        for key in INFERENCE_FLOAT_CONFIG_KEYS:
-            value = train_cfg.get(key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                value_float = float(value)
-                if math.isfinite(value_float) and value_float > 0.0:
-                    flat_config[key] = value_float
 
-    merged_state: dict[str, torch.Tensor] = {}
-    for key, value in merged.state_dict().items():
-        tensor = value.detach().cpu()
-        if not tensor.is_contiguous():
-            tensor = tensor.contiguous()
-        merged_state[key] = tensor
-    return merged_state, flat_config, True, base_text_encoder_config, base_path
+# ------------------------------------------------------------------------------- writing
+
+
+def _download_text_encoder_config(model_cfg: ModelConfig) -> dict[str, Any]:
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(
+        model_cfg.text_tokenizer_repo,
+        trust_remote_code=False,
+        revision=model_cfg.text_encoder_revision,
+    )
+    return config.to_dict()
+
+
+def _export_tokenizer(
+    model_cfg: ModelConfig, output_path: Path, *, source_checkpoint: Path | None = None
+) -> Path:
+    """Save the model's tokenizer, control tokens included, beside ``output_path``."""
+    tokenizer_dir = output_path.parent / "tokenizer"
+    tokenizer_source = model_cfg.text_tokenizer_repo
+    tokenizer_revision = model_cfg.text_encoder_revision
+    if source_checkpoint is not None:
+        bundled = find_bundled_tokenizer(source_checkpoint, search_parent_dir=False)
+        if bundled is not None:
+            tokenizer_source = str(bundled)
+            tokenizer_revision = None
+
+    from transformers import AutoTokenizer
+
+    from irodori_tts.tokenizer import register_special_tokens
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer_source,
+        use_fast=True,
+        trust_remote_code=False,
+        revision=tokenizer_revision,
+    )
+    register_special_tokens(
+        tokenizer, model_cfg.text_special_tokens_resolved, base_vocab_size=model_cfg.text_vocab_size
+    )
+    tokenizer.save_pretrained(tokenizer_dir)
+    return tokenizer_dir
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Convert checkpoints (.pt or LoRA adapter dirs) to safetensors for inference. "
-        )
+        ),
+        allow_abbrev=False,
     )
     parser.add_argument(
         "input_checkpoint",
@@ -593,54 +385,32 @@ def main() -> None:
         raise FileExistsError(f"Output already exists: {output_path} (use --force to overwrite)")
 
     if is_lora_adapter_dir(input_path):
-        (
-            model_state,
-            flat_config,
-            merged_lora,
-            text_encoder_config,
-            tokenizer_source_checkpoint,
-        ) = _load_adapter_checkpoint(input_path, base_checkpoint=args.base_checkpoint)
+        source = _load_adapter_source(input_path, base_checkpoint=args.base_checkpoint)
     else:
-        payload = _load_checkpoint(input_path)
-        raw_model_state = _extract_model_state(payload)
-        if checkpoint_state_uses_lora(raw_model_state):
-            raise ValueError(
-                "LoRA checkpoints must be passed as adapter checkpoint directories, not .pt files."
-            )
-        model_state = raw_model_state
-        merged_lora = False
-        flat_config = _build_flat_config(payload)
-        raw_text_encoder_config = payload.get("text_encoder_config")
-        if raw_text_encoder_config is not None and not isinstance(raw_text_encoder_config, dict):
-            raise ValueError("Checkpoint text_encoder_config must be a dictionary when present.")
-        text_encoder_config = raw_text_encoder_config
-        tokenizer_source_checkpoint = None
+        source = _load_training_source(input_path)
 
+    text_encoder_config = source.text_encoder_config
     if text_encoder_config is None:
-        text_encoder_config = _load_text_encoder_config(flat_config)
-    metadata = _build_safetensors_metadata(
-        flat_config=flat_config,
-        text_encoder_config=text_encoder_config,
+        text_encoder_config = _download_text_encoder_config(source.model_cfg)
+    metadata = build_export_metadata(
+        build_export_config(source.model_cfg, source.train_config), text_encoder_config
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    save_file(model_state, str(output_path), metadata=metadata)
+    save_file(source.state, str(output_path), metadata=metadata)
     tokenizer_dir = _export_tokenizer(
-        flat_config,
-        output_path,
-        source_checkpoint=tokenizer_source_checkpoint,
+        source.model_cfg, output_path, source_checkpoint=source.tokenizer_checkpoint
     )
 
-    total_params = sum(int(t.numel()) for t in model_state.values())
-    total_bytes = sum(int(t.numel()) * int(t.element_size()) for t in model_state.values())
+    total_params = sum(int(t.numel()) for t in source.state.values())
+    total_bytes = sum(int(t.numel()) * int(t.element_size()) for t in source.state.values())
     print(f"Input: {input_path}")
     print(f"Saved: {output_path}")
-    print(f"Tensors: {len(model_state)}")
+    print(f"Tensors: {len(source.state)}")
     print(f"Total params: {total_params:,}")
     print(f"Approx tensor bytes: {total_bytes / (1024**3):.2f} GiB")
-    if tokenizer_dir is not None:
-        print(f"Tokenizer: {tokenizer_dir}")
-    if merged_lora:
+    print(f"Tokenizer: {tokenizer_dir}")
+    if source.merged_lora:
         print("Merged LoRA adapter weights into the base model before export.")
 
 

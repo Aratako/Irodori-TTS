@@ -1,0 +1,328 @@
+"""The inference runtime: how a request becomes text, conditions, a length and a batch."""
+
+import tempfile
+import threading
+import unittest
+from contextlib import nullcontext
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from irodori_tts.checkpoint import InferenceDefaults
+from irodori_tts.generation import generate_latents
+from irodori_tts.guidance import DEFAULT_TAG_SCALE
+from irodori_tts.inference_runtime import InferenceRuntime, SamplingRequest, batch_compatibility_key
+from irodori_tts.request import check_condition_inputs, resolve_token_limits
+from tests.support import tiny_model
+
+
+class RuntimeTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(2)
+        torch.manual_seed(17)
+
+    def test_continuation_and_duration_inputs_of_a_request(self):
+        class Tokens:
+            pad_token_id = 0
+
+            def __init__(self):
+                self.seen = []
+
+            def encode(self, text):
+                self.seen.append(text)
+                return torch.ones(max(1, len(text.split())), dtype=torch.long)
+
+        runtime = object.__new__(InferenceRuntime)
+
+        runtime._infer_lock = threading.RLock()
+        runtime.key = SimpleNamespace(
+            model_device="cpu", model_precision="fp32", codec_device="cpu", codec_precision="fp32"
+        )
+        runtime.codec_device = torch.device("cpu")
+        runtime._select_lora_adapter = lambda *args, **kwargs: nullcontext()
+        runtime._load_speaker_embedding_condition = lambda **kwargs: (None, None)
+        runtime.model = tiny_model(use_duration_predictor=True).eval()
+        runtime.model_cfg = runtime.model.cfg
+        runtime.model_device = torch.device("cpu")
+        runtime._model_dtype = torch.float32
+        runtime.train_cfg = {"sampling": {"max_clip_frames": 200, "max_prefix_frames": 7}}
+        runtime.defaults = replace(
+            InferenceDefaults.from_train_config(runtime.train_cfg), max_text_len=512
+        )
+        runtime.tokenizer = Tokens()
+        runtime.caption_tokenizer = Tokens()
+        runtime.watermarker = SimpleNamespace(ready=False)
+        runtime.codec = SimpleNamespace(
+            sample_rate=50,
+            model=SimpleNamespace(hop_length=2),
+            decode_latent=lambda z: z[:, :, :1].transpose(1, 2).repeat_interleave(2, -1),
+        )
+        runtime._load_reference_latent = lambda *, batch_size, **kwargs: (
+            torch.zeros(batch_size, 4, 4),
+            torch.zeros(batch_size, 4, dtype=torch.bool),
+        )
+        # Force 25 frames; inspect that the predictor is called on the additional
+        # text while diffusion receives the full transcript.
+        runtime.model.duration_log_frames = lambda conditions, text_ids: torch.log1p(
+            torch.tensor([25.0])
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "original.pt"
+            torch.save(torch.randn(20, 4), path)
+            req = SamplingRequest(
+                text="new words",
+                original_text="old words ",
+                continuation_latent=str(path),
+                voice_caption="low",
+                style_caption="calm",
+                num_steps=1,
+                seed=2,
+            )
+            progress = []
+            result = runtime.synthesize(
+                req,
+                log_fn=lambda _: None,
+                step_callback=lambda done, total: progress.append((done, total)),
+            )
+            self.assertEqual(progress, [(0, 1), (1, 1)])
+            self.assertEqual(result.audio.shape, (1, 50))
+            self.assertIn("new words", runtime.tokenizer.seen)
+            self.assertIn("old words new words", runtime.tokenizer.seen)
+            self.assertTrue(torch.isfinite(result.audio).all())
+            for seconds in (None, 2.0):
+                capped = runtime.synthesize(
+                    replace(req, seconds=seconds, max_seconds=0.5, trim_tail=False)
+                )
+                # The 0.5-second limit falls halfway through a codec frame.
+                self.assertEqual(capped.audio.shape, (1, 25))
+            # Generation is one pass: the limit is the training clip length
+            # (200 frames of 2 samples at 50 Hz), and a larger request cannot raise it.
+            plan = runtime._plan_request(replace(req, seconds=31), log_fn=lambda _: None)
+            self.assertEqual(plan.max_seconds, 8.0)
+            plan = runtime._plan_request(replace(req, max_seconds=60), log_fn=lambda _: None)
+            self.assertEqual(plan.max_seconds, 8.0)
+            # A continuation keeps one second (min_frames) of the budget for history.
+            long = runtime.synthesize(replace(req, seconds=31, trim_tail=False))
+            self.assertEqual(long.audio.shape, (1, 350))
+            self.assertTrue(any("clamped" in message for message in long.messages))
+            whole = runtime.synthesize(
+                replace(
+                    req, seconds=31, trim_tail=False, continuation_latent=None, original_text=None
+                )
+            )
+            self.assertEqual(whole.audio.shape, (1, 400))
+            requests = [
+                replace(
+                    req,
+                    original_text="昨日は雨。",
+                    text="今日は晴れ。",
+                    seconds=0.6,
+                    trim_tail=False,
+                ),
+                replace(
+                    req,
+                    original_text="Hello",
+                    text=" world.",
+                    seconds=1.1,
+                    num_candidates=2,
+                    trim_tail=False,
+                ),
+            ]
+            progress.clear()
+            results = runtime.synthesize_batch(
+                requests,
+                log_fn=lambda _: None,
+                step_callback=lambda done, total: progress.append((done, total)),
+            )
+            self.assertEqual(progress, [(0, 1), (1, 1)])
+            self.assertEqual(results[0].audio.shape, (1, 30))
+            self.assertEqual(len(results[1].audios), 2)
+            self.assertEqual(results[1].audio.shape, (1, 55))
+            self.assertIn("昨日は雨。今日は晴れ。", runtime.tokenizer.seen)
+            self.assertIn("Hello world.", runtime.tokenizer.seen)
+            tagged = replace(
+                req,
+                text="[Happy;...]<slow>Ｎｅｗ words！</slow>[n]",
+                original_text="[hesitant...]Ｏｌｄ words？",
+                trim_tail=False,
+            )
+            runtime.synthesize(tagged, log_fn=lambda _: None)
+            normalized = "[Happy;...]<slow>New words!</slow>[n]"
+            self.assertIn(normalized, runtime.tokenizer.seen)
+            self.assertIn("[hesitant...]Old words?" + normalized, runtime.tokenizer.seen)
+            runtime.tokenizer.seen.clear()
+            runtime.synthesize(
+                replace(tagged, continuation_latent=None, original_text=None),
+                log_fn=lambda _: None,
+            )
+            self.assertIn(normalized, runtime.tokenizer.seen)
+            split = replace(tagged, seconds=0.6, cfg_scale_tag=5.0)
+            plain = replace(req, seconds=1.1, cfg_scale_tag=5.0)
+            runtime.tokenizer.seen.clear()
+            with patch.object(
+                runtime.model, "encode_text", wraps=runtime.model.encode_text
+            ) as encode:
+                runtime.synthesize_batch([plain, split])
+                self.assertEqual([call.args[0].shape[0] for call in encode.call_args_list], [2, 1])
+            self.assertIn("Old words?New words!", runtime.tokenizer.seen)
+            # The default tag interval starts after text, so even the text scale
+            # needs the tag-drop branch (tags get no guidance until t=0.7).
+            for later in (
+                replace(split, cfg_scale_tag=DEFAULT_TAG_SCALE),
+                replace(split, cfg_scale_tag=3),
+            ):
+                with patch.object(
+                    runtime.model,
+                    "encode_text",
+                    wraps=runtime.model.encode_text,
+                ) as encode:
+                    runtime.synthesize(later)
+                    self.assertEqual(encode.call_count, 2)
+            for unchanged in (
+                replace(split, cfg_scale_tag=3, cfg_min_t_tag=0.5),
+                plain,
+                replace(plain, original_text=None, continuation_latent=None, text="[laugh]"),
+            ):
+                runtime.tokenizer.seen.clear()
+                with patch.object(
+                    runtime.model,
+                    "encode_text",
+                    wraps=runtime.model.encode_text,
+                ) as encode:
+                    runtime.synthesize(unchanged)
+                    self.assertEqual(encode.call_count, 1)
+                self.assertNotIn("Old words?New words!", runtime.tokenizer.seen)
+            # Effective condition availability is part of the batch contract.
+            # Otherwise the first row can disable speaker CFG for later rows,
+            # or alternating CFG can change when another row adds a caption.
+            self.assertEqual(
+                batch_compatibility_key(plain),
+                batch_compatibility_key(replace(plain, cfg_scale_tag=DEFAULT_TAG_SCALE)),
+            )
+            with patch(
+                "irodori_tts.inference_runtime.generate_latents", wraps=generate_latents
+            ) as sample:
+                runtime.synthesize_batch([plain, replace(plain, cfg_scale_tag=0)])
+                self.assertEqual(sample.call_args.kwargs["guidance"].scale_tag, DEFAULT_TAG_SCALE)
+                self.assertNotIn("untagged_ids", sample.call_args.args[1])
+                # Voice, style and tag guidance start later than text by default.
+                runtime.synthesize(plain)
+                guidance = sample.call_args.kwargs["guidance"]
+                self.assertEqual(
+                    [guidance.min_t_voice, guidance.min_t_style, guidance.min_t_tag],
+                    [0.7, 0.7, 0.7],
+                )
+            for pair in (
+                [replace(plain, cfg_scale_tag=0), split],
+                [split, replace(plain, cfg_scale_tag=DEFAULT_TAG_SCALE)],
+            ):
+                runtime.synthesize_batch(pair)
+            with self.assertRaisesRegex(ValueError, "cannot share a batch"):
+                runtime.synthesize_batch([split, replace(split, cfg_scale_tag=4)])
+            for incompatible in (
+                replace(requests[0], ref_latent="reference.pt"),
+                replace(requests[0], voice_caption=None, cfg_guidance_mode="alternating"),
+                replace(requests[0], style_caption=None, cfg_guidance_mode="alternating"),
+            ):
+                base = replace(requests[0], cfg_guidance_mode=incompatible.cfg_guidance_mode)
+                with self.assertRaisesRegex(ValueError, "cannot share a batch"):
+                    runtime.synthesize_batch([base, incompatible])
+
+            for key, value in (
+                ("ref_wav", "ref.wav"),
+                ("ref_wavs", ["ref.wav"]),
+                ("ref_latent", "ref.pt"),
+                ("ref_latents", ["ref.pt"]),
+                ("ref_embed", "speaker.safetensors"),
+            ):
+                with (
+                    self.subTest(key=key),
+                    self.assertRaisesRegex(
+                        ValueError, "voice_caption cannot be combined with a speaker reference"
+                    ),
+                ):
+                    runtime.synthesize(replace(req, **{key: value}))
+
+            # The runtime accepts references shorter than one speaker patch,
+            # rather than rejecting them before the partial-patch encoder runs.
+            for length in (1, 3):
+                runtime._load_reference_latent = lambda length=length, **kwargs: (
+                    torch.ones(kwargs["batch_size"], length, 4),
+                    torch.ones(kwargs["batch_size"], length, dtype=torch.bool),
+                )
+                result = runtime.synthesize(
+                    replace(req, voice_caption=None, ref_latent="short-reference.pt", seconds=0.2)
+                )
+                self.assertTrue(torch.isfinite(result.audio).all())
+
+    @torch.no_grad()
+    def test_reference_latents_must_hold_frames(self):
+        runtime = object.__new__(InferenceRuntime)
+        runtime.model = tiny_model()
+        runtime.model_cfg = runtime.model.cfg
+        runtime.model_device = torch.device("cpu")
+        runtime._model_dtype = torch.float32
+        runtime.defaults = InferenceDefaults.from_train_config(None)
+        runtime.codec = SimpleNamespace(sample_rate=50, model=SimpleNamespace(hop_length=2))
+
+        def load(*shapes, **options):
+            paths = []
+            for index, shape in enumerate(shapes):
+                paths.append(str(Path(tmp) / f"{index}.pt"))
+                torch.save(torch.randn(shape), paths[-1])
+            request = SamplingRequest(text="a", ref_latents=paths, **options)
+            return runtime._load_reference_latent(
+                req=request, batch_size=2, messages=[], uses_speaker=True
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Zero frames in either layout, alone or next to a usable reference.
+            for shapes in (((0, 4),), ((4, 0),), ((1, 0, 4),), ((6, 4), (0, 4))):
+                with self.subTest(shapes), self.assertRaisesRegex(ValueError, "latent is empty"):
+                    load(*shapes)
+            # The shortest reference and the tightest length cap still leave one frame.
+            for shapes, options, frames in (
+                (((1, 4),), {}, 1),
+                (((6, 4), (3, 4)), {}, 9),
+                (((6, 4), (3, 4)), {"max_ref_seconds": 0.001}, 1),
+            ):
+                latent, mask = load(*shapes, **options)
+                self.assertEqual(latent.shape, (2, frames, 4))
+                self.assertTrue(mask.all())
+
+
+class RequestValidationTests(unittest.TestCase):
+    def test_reference_cap_must_be_finite(self):
+        for value in (float("nan"), float("inf"), -float("inf")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "max_ref_seconds"):
+                check_condition_inputs(SamplingRequest(text="a", max_ref_seconds=value))
+        # None is the checkpoint's cap, a value <= 0 no cap.
+        for value in (None, 0, -1.0, 12.5):
+            check_condition_inputs(SamplingRequest(text="a", max_ref_seconds=value))
+
+    def test_token_limits_default_to_the_checkpoint_and_must_be_positive(self):
+        defaults = {"default_text": 10, "default_voice": 20, "default_style": 30}
+        self.assertEqual(resolve_token_limits(SamplingRequest(text="a"), **defaults), (10, 20, 30))
+        request = SamplingRequest(text="a", max_text_len=1, max_voice_len=2, max_style_len=3)
+        self.assertEqual(resolve_token_limits(request, **defaults), (1, 2, 3))
+        for name in ("max_text_len", "max_voice_len", "max_style_len"):
+            for value in (0, -1):
+                with (
+                    self.subTest(name=name, value=value),
+                    self.assertRaisesRegex(ValueError, f"{name} must be > 0, got {value}"),
+                ):
+                    resolve_token_limits(SamplingRequest(text="a", **{name: value}), **defaults)
+
+    def test_every_name_of_the_base_model_gives_the_same_batch_key(self):
+        base = batch_compatibility_key(SamplingRequest(text="a"))
+        for name in ("none", " None ", "", "base", "off"):
+            with self.subTest(name=name):
+                request = SamplingRequest(text="a", lora_adapter=name)
+                self.assertIsNone(request.lora_adapter_dir)
+                self.assertEqual(batch_compatibility_key(request), base)
+        adapter = SamplingRequest(text="a", lora_adapter=" adapters/a ")
+        self.assertEqual(adapter.lora_adapter_dir, "adapters/a")
+        self.assertNotEqual(batch_compatibility_key(adapter), base)
