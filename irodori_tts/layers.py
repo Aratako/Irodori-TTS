@@ -96,7 +96,7 @@ def get_timestep_embedding(timestep: torch.Tensor, dim: int) -> torch.Tensor:
     assert dim % 2 == 0
     half = dim // 2
     freqs = 1000.0 * torch.exp(
-        -torch.log(torch.tensor(10000.0, device=timestep.device, dtype=torch.float32))
+        -torch.log(timestep.new_full((), 10000.0, dtype=torch.float32))
         * torch.arange(half, device=timestep.device, dtype=torch.float32)
         / half
     )

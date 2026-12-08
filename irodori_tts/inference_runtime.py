@@ -470,6 +470,7 @@ class InferenceRuntime:
             guidance=guidance,
             rf_options={
                 "cfg_guidance_mode": guidance_mode,
+                "rf_cuda_graph": req.rf_cuda_graph,
                 **noise_options,
                 **speaker_kv_options,
                 "t_schedule_mode": str(req.t_schedule_mode),
