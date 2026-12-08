@@ -12,7 +12,8 @@ Guidance for coding agents and human contributors working in this repository.
   LoRA or Speaker Inversion.
 - Only v5 is supported. v4.1 weights are accepted solely as starting weights of RF training.
 - Docs: [README.md](README.md), [docs/architecture.md](docs/architecture.md),
-  [docs/training.md](docs/training.md), [docs/parameters.md](docs/parameters.md).
+  [docs/training.md](docs/training.md), [docs/inference.md](docs/inference.md),
+  [docs/tag_examples.md](docs/tag_examples.md), [docs/parameters.md](docs/parameters.md).
 
 ## Environment
 
@@ -97,6 +98,20 @@ uv run --no-sync python infer.py \
   --text "こんにちは。" --style-caption "明るく元気に話す" \
   --output-wav outputs/sample.wav
 ```
+
+When asked to write the text, tags or captions of a synthesis (for example to generate
+samples), read [docs/inference.md](docs/inference.md) first and start from a text of
+[docs/tag_examples.md](docs/tag_examples.md) that is close to the request. What matters most:
+
+- Most of the training data is tagged, so text without tags tends to sound flat. Start the
+  text with a delivery tag of two or three comma-separated descriptors, such as
+  `[calm, measured narration]`, and put sound tags such as `[soft inhalation]` or `[pause]`
+  at phrase boundaries.
+- Tags and their descriptors are written in English, also for Japanese text. Prefer wordings
+  from [docs/tags.csv](docs/tags.csv) (tier 1 is the most frequent) over invented ones.
+- The seven scoped tags (`<whisper>`, `<emphasis>`, `<soft>`, `<fast>`, `<slow>`, `<stress>`,
+  `<forceful>`) need their closing tag.
+- A request takes its voice from reference audio or from a Voice caption, not both.
 
 Without the released weights, the end-to-end test (`tests/test_end_to_end.py`) is the
 reference for a complete train, export and infer run on a tiny model; `tests/support.py`

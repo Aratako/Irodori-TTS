@@ -116,6 +116,8 @@ uv run --no-sync python infer.py \
 ## Tags
 
 Tags are annotations written inside the text. They are not read aloud. There are two kinds.
+[tag_examples.md](tag_examples.md) has about 100 complete texts with tags, grouped by use, to
+copy and adapt.
 
 ### Free-form tags
 

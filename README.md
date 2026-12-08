@@ -181,6 +181,9 @@ uv run --no-sync python infer.py \
   --output-wav outputs/sample_tags.wav
 ```
 
+[docs/tag_examples.md](docs/tag_examples.md) has about 100 texts with tags, grouped by use, to copy
+and adapt.
+
 ### Continuation
 
 Give the existing audio and its transcript; `--text` is only what is spoken next. The
@@ -319,6 +322,7 @@ Irodori-TTS/
 │   ├── training.md             # Training guide
 │   ├── inference.md            # Inference and control guide
 │   ├── tags.csv                # Frequent free-form tags with a frequency tier
+│   ├── tag_examples.md         # Texts with tags, grouped by use
 │   ├── parameters.md           # Reference of all settings
 │   └── images/architecture.svg # Architecture figure
 │
