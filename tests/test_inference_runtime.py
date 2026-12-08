@@ -65,20 +65,51 @@ class RuntimeTests(unittest.TestCase):
         runtime.key = RuntimeKey(checkpoint="unused", model_device="cuda", low_vram=True)
         runtime.model_device = runtime.codec_device = torch.device("cuda")
         runtime._active_weights = None
+        runtime._host_parameters = []
         runtime.model = torch.nn.Linear(2, 2)
+        runtime.model.register_buffer("counter", torch.zeros(1))
+        runtime._pin_for_upload(runtime.model)
+        original_storage = runtime.model.weight.data_ptr()
         runtime.codec = object.__new__(DACVAECodec)
         runtime.codec.model = torch.nn.utils.weight_norm(torch.nn.Linear(2, 2))
         with self.assertRaisesRegex(RuntimeError, "cancel"), runtime._offload_after_request():
             runtime._use_weights("model")
             self.assertTrue(runtime.model.weight.is_cuda)
+            runtime.model.counter.add_(1)
             runtime._use_weights("codec")
             self.assertFalse(runtime.model.weight.is_cuda)
+            self.assertEqual(runtime.model.weight.data_ptr(), original_storage)
+            self.assertEqual(runtime.model.counter.item(), 1)
             runtime.codec.model(torch.ones(1, 2, device="cuda"))
             self.assertTrue(runtime.codec.model.weight.is_cuda)
             raise RuntimeError("cancel")
         self.assertIsNone(runtime._active_weights)
         self.assertFalse(runtime.codec.model.weight.is_cuda)
         self.assertTrue(all(p.device.type == "cpu" for p in runtime.codec.model.parameters()))
+        self.assertEqual(runtime._host_parameters, [])
+
+        # A failed adapter load can mutate an existing parameter before raising.
+        runtime._lora_adapter_names = {}
+
+        def change_weight(model, *args, **kwargs):
+            with torch.no_grad():
+                model.weight.fill_(3)
+            raise RuntimeError("adapter failed")
+
+        with (
+            patch("irodori_tts.inference_runtime.load_lora_adapter", side_effect=change_weight),
+            self.assertRaisesRegex(RuntimeError, "adapter failed"),
+            runtime._offload_after_request(),
+        ):
+            runtime._activate_lora_adapter("test-adapter", messages=[], log_fn=lambda _: None)
+        self.assertTrue(torch.equal(runtime.model.weight, torch.full((2, 2), 3.0)))
+
+    def test_low_vram_can_use_pageable_memory(self):
+        module = torch.nn.Linear(2, 2)
+        original_storage = module.weight.data_ptr()
+        with patch.object(torch.Tensor, "pin_memory", side_effect=RuntimeError("pin failed")):
+            InferenceRuntime._pin_for_upload(module)
+        self.assertEqual(module.weight.data_ptr(), original_storage)
 
     def test_continuation_and_duration_inputs_of_a_request(self):
         class Tokens:

@@ -8,8 +8,9 @@ lists every option and its default.
 
 On CUDA, `--low-vram` keeps idle model and codec weights in system RAM and moves them
 back for the phase that uses them. This is useful when other applications share the GPU.
-Allow additional host RAM and transfer time. Weights for an active phase and its
-intermediate tensors still need to fit on the device.
+The runtime keeps a CPU copy of inference weights and uses page-locked RAM when
+available to speed up host-to-device copies. Allow additional host RAM and transfer
+time. The active weights and intermediate tensors still need to fit on the device.
 
 The examples use `infer.py`. The Gradio web UI (`gradio_app.py`) and the Python API
 (`SamplingRequest`) take the same inputs; a request field is named like its option

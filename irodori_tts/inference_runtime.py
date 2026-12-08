@@ -189,11 +189,16 @@ class InferenceRuntime:
                 )
             self.tokenizer = tokenizer.with_rare_token_split()
         self.codec = codec
+        self._host_parameters: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
         if key.low_vram:
             if self.model_device.type == "cuda":
                 self.model.cpu()
+                with torch.cuda.device(self.model_device):
+                    self._pin_for_upload(self.model)
             if self.codec_device.type == "cuda":
                 self.codec.park_weights()
+                with torch.cuda.device(self.codec_device):
+                    self._pin_for_upload(self.codec.model)
             self._release_cuda_cache()
         self.defaults = InferenceDefaults.from_train_config(train_cfg)
         self.watermarker = SilentCipherWatermarker(device=str(self.codec_device))
@@ -256,10 +261,25 @@ class InferenceRuntime:
 
     # ------------------------------------------------------------------ small helpers
 
+    @staticmethod
+    def _pin_for_upload(module: torch.nn.Module) -> None:
+        for param in module.parameters():
+            try:
+                pinned = param.detach().pin_memory()
+            except RuntimeError:
+                # Page-locked RAM is optional; the remaining weights can use ordinary RAM.
+                break
+            param.data = pinned
+
     def _use_weights(self, component: str | None) -> None:
         """Only the current phase needs weights on CUDA. Called under the inference lock."""
         if not self.key.low_vram or component == self._active_weights:
             return
+        # Inference leaves parameters untouched. Reattach their host storage instead of
+        # transferring the same bytes back. Mutable buffers still follow the usual move.
+        for param, host in self._host_parameters:
+            param.data = host
+        self._host_parameters.clear()
         if self._active_weights == "model":
             self.model.cpu()
         elif self._active_weights == "codec":
@@ -275,7 +295,8 @@ class InferenceRuntime:
                 # Record ownership before transfer so a partial move is also unwound.
                 self._active_weights = component
                 module = self.model if component == "model" else self.codec.model
-                module.to(device)
+                self._host_parameters = [(p, p.detach()) for p in module.parameters()]
+                module.to(device, non_blocking=True)
 
     @contextmanager
     def _offload_after_request(self):
@@ -366,6 +387,10 @@ class InferenceRuntime:
         self, resolved_path: str, *, messages: list[str], log_fn: LogFn
     ) -> None:
         self._use_weights("model")
+        if self.key.low_vram:
+            # Adapter loading may replace or mutate parameters. Park the resulting
+            # weights normally and capture the new host storage on the next upload.
+            self._host_parameters.clear()
         adapter_name = self._lora_adapter_names.get(resolved_path)
         if adapter_name is None:
             digest = hashlib.sha1(resolved_path.encode("utf-8")).hexdigest()[:16]
