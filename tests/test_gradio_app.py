@@ -145,6 +145,7 @@ class GradioAppTests(unittest.TestCase):
             self.values(
                 model_device="cpu",
                 model_precision="fp32",
+                low_vram=True,
                 codec_device="cpu",
                 codec_repo="weights.pth",
                 codec_deterministic_decode=False,
@@ -156,6 +157,7 @@ class GradioAppTests(unittest.TestCase):
             key,
             RuntimeKey(
                 checkpoint="model.safetensors",
+                low_vram=True,
                 model_device="cpu",
                 codec_repo="weights.pth",
                 codec_device="cpu",

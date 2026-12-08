@@ -151,6 +151,12 @@ class InferCliTests(unittest.TestCase):
         self.assertIs(key.codec_deterministic_decode, False)
         self.assertEqual(key.checkpoint[-12:], ".safetensors")
 
+    def test_low_vram_is_an_opt_in_runtime_setting(self):
+        default, _ = self.run_cli()
+        enabled, _ = self.run_cli("--low-vram")
+        self.assertFalse(default.low_vram)
+        self.assertTrue(enabled.low_vram)
+
     def test_unknown_and_abbreviated_options_are_rejected(self):
         for options in (
             ("--cfg-guidance-mode", "joint"),

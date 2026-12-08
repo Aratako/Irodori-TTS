@@ -377,6 +377,7 @@ reports that in the result's `messages`.
 | `model_device` | `--model-device` | (required) | Device of the model: `cuda`, `cuda:1`, `mps`, `xpu`, `cpu`. `infer.py` defaults to the best available device. |
 | `codec_repo` | `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | The DACVAE codec: a Hugging Face repository with `weights.pth` (downloaded on first use), or a local path. |
 | `model_precision` | `--model-precision` | `fp32` | `fp32` or `bf16` (CUDA and XPU only). For a quantized checkpoint this sets the layers that are not quantized. |
+| `low_vram` | `--low-vram` / `--no-low-vram` | `False` | Stage the model and codec from system RAM for their CUDA phases. Requires a CUDA model or codec. Transfers trade synthesis time for lower GPU residency. |
 | `codec_device` | `--codec-device` | `cpu` | Device of the codec. The dataclass default is `cpu`; `infer.py` defaults to the best available device. |
 | `codec_precision` | `--codec-precision` | `fp32` | `fp32` or `bf16`. |
 | `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |

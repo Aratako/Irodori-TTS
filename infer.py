@@ -105,6 +105,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["fp32", "bf16"],
         help="Model precision for weights/compute.",
     )
+    _add_flag(
+        runtime,
+        "low_vram",
+        help="Keep idle CUDA model and codec weights in system RAM between inference phases.",
+    )
     _add(
         runtime,
         "codec_device",

@@ -6,6 +6,11 @@ The [README](../README.md#quick-start) shows how to install and run the model;
 [parameters.md](parameters.md#inference-runtimekey-samplingrequest-and-inferpy-options)
 lists every option and its default.
 
+On CUDA, `--low-vram` keeps idle model and codec weights in system RAM and moves them
+back for the phase that uses them. This is useful when other applications share the GPU.
+Allow additional host RAM and transfer time. Weights for an active phase and its
+intermediate tensors still need to fit on the device.
+
 The examples use `infer.py`. The Gradio web UI (`gradio_app.py`) and the Python API
 (`SamplingRequest`) take the same inputs; a request field is named like its option
 (`--voice-caption` is `voice_caption`).

@@ -12,9 +12,16 @@ from unittest.mock import patch
 import torch
 
 from irodori_tts.checkpoint import InferenceDefaults
+from irodori_tts.codec import DACVAECodec
 from irodori_tts.generation import generate_latents
 from irodori_tts.guidance import DEFAULT_TAG_SCALE
-from irodori_tts.inference_runtime import InferenceRuntime, SamplingRequest, batch_compatibility_key
+from irodori_tts.inference_runtime import (
+    InferenceRuntime,
+    RuntimeKey,
+    SamplingRequest,
+    batch_compatibility_key,
+)
+from irodori_tts.reference import ReferenceWavCache
 from irodori_tts.request import check_condition_inputs, resolve_token_limits
 from tests.support import tiny_model
 
@@ -23,6 +30,55 @@ class RuntimeTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(2)
         torch.manual_seed(17)
+
+    def test_low_vram_requires_a_cuda_device(self):
+        key = RuntimeKey(checkpoint="unused", model_device="cpu", low_vram=True)
+        with self.assertRaisesRegex(ValueError, "low_vram.*CUDA"):
+            InferenceRuntime.from_key(key)
+
+    def test_cached_reference_does_not_activate_codec_weights(self):
+        cache = ReferenceWavCache()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.wav"
+            path.touch()
+            with (
+                patch(
+                    "irodori_tts.reference.encode_reference_wavs", return_value=(torch.zeros(1), [])
+                ),
+                patch.object(InferenceRuntime, "_use_weights") as activate,
+            ):
+                for _ in range(2):
+                    cache.encode(
+                        object(),
+                        [str(path)],
+                        before_encode=lambda: activate("codec"),
+                        normalize_db=None,
+                        ensure_max=True,
+                        max_ref_seconds=5,
+                        max_frames=None,
+                    )
+            activate.assert_called_once_with("codec")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_low_vram_parks_weights_on_phase_switch_and_exception(self):
+        runtime = object.__new__(InferenceRuntime)
+        runtime.key = RuntimeKey(checkpoint="unused", model_device="cuda", low_vram=True)
+        runtime.model_device = runtime.codec_device = torch.device("cuda")
+        runtime._active_weights = None
+        runtime.model = torch.nn.Linear(2, 2)
+        runtime.codec = object.__new__(DACVAECodec)
+        runtime.codec.model = torch.nn.utils.weight_norm(torch.nn.Linear(2, 2))
+        with self.assertRaisesRegex(RuntimeError, "cancel"), runtime._offload_after_request():
+            runtime._use_weights("model")
+            self.assertTrue(runtime.model.weight.is_cuda)
+            runtime._use_weights("codec")
+            self.assertFalse(runtime.model.weight.is_cuda)
+            runtime.codec.model(torch.ones(1, 2, device="cuda"))
+            self.assertTrue(runtime.codec.model.weight.is_cuda)
+            raise RuntimeError("cancel")
+        self.assertIsNone(runtime._active_weights)
+        self.assertFalse(runtime.codec.model.weight.is_cuda)
+        self.assertTrue(all(p.device.type == "cpu" for p in runtime.codec.model.parameters()))
 
     def test_continuation_and_duration_inputs_of_a_request(self):
         class Tokens:
@@ -39,7 +95,11 @@ class RuntimeTests(unittest.TestCase):
 
         runtime._infer_lock = threading.RLock()
         runtime.key = SimpleNamespace(
-            model_device="cpu", model_precision="fp32", codec_device="cpu", codec_precision="fp32"
+            model_device="cpu",
+            model_precision="fp32",
+            codec_device="cpu",
+            codec_precision="fp32",
+            low_vram=False,
         )
         runtime.codec_device = torch.device("cpu")
         runtime._select_lora_adapter = lambda *args, **kwargs: nullcontext()
