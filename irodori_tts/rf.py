@@ -208,6 +208,49 @@ def _pack_branches(
     )
 
 
+class _CapturedVelocity(NamedTuple):
+    graph: torch.cuda.CUDAGraph
+    x: torch.Tensor
+    tau: torch.Tensor
+    mask: torch.Tensor
+    output: torch.Tensor
+
+
+def _cuda_graph_evaluator(evaluate, device):
+    """One graph per CFG branch, local to this sampling call and its condition/KV tensors."""
+    stream = torch.cuda.Stream(device=device)
+    warmed = set()
+    captures = {}
+
+    def run(name, x, tau, mask):
+        if name not in warmed:
+            current = torch.cuda.current_stream(device)
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream):
+                velocity = evaluate(name, x, tau, mask)
+            current.wait_stream(stream)
+            velocity.record_stream(current)
+            warmed.add(name)
+            return velocity
+
+        captured = captures.get(name)
+        if captured is None:
+            static_x, static_tau = x.clone(), tau.clone()
+            with torch.cuda.device(device):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    output = evaluate(name, static_x, static_tau, mask)
+            # Keep even the mask alive: alternating tag guidance can pass an indexed copy.
+            captured = captures[name] = _CapturedVelocity(graph, static_x, static_tau, mask, output)
+        else:
+            captured.x.copy_(x)
+            captured.tau.copy_(tau)
+        captured.graph.replay()
+        return captured.output.clone()
+
+    return run
+
+
 @torch.inference_mode()
 def sample_euler_rf_cfg(
     model: TextToLatentRFDiT,
@@ -225,6 +268,7 @@ def sample_euler_rf_cfg(
     rescale_k: float | None = None,
     rescale_sigma: float | None = None,
     use_context_kv_cache: bool = True,
+    rf_cuda_graph: bool = False,
     speaker_kv_scale: float | None = None,
     speaker_kv_max_layers: int | None = None,
     speaker_kv_min_t: float | None = None,
@@ -374,6 +418,9 @@ def sample_euler_rf_cfg(
 
     def evaluate(name, x, tau, mask):
         return model.velocity(x.to(dtype), tau, bundles[name], mask, context_kv=context_kv[name])
+
+    if rf_cuda_graph and device.type == "cuda" and torch.version.hip is None:
+        evaluate = _cuda_graph_evaluator(evaluate, device)
 
     def independent_velocity(i, active, x_t, tt):
         pack = packs[active]

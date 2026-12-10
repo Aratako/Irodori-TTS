@@ -436,6 +436,11 @@ rarely help beyond the default.
 - `--num-candidates N` generates several candidates in one pass; `--seed` reproduces a
   result.
 
+For faster RF inference on an NVIDIA GPU, try `--rf-cuda-graph` with `--show-timings`.
+This replays the velocity network at successive sampling steps. Capture takes place inside
+each request, so compare the full synthesis time for the text and step count you use.
+Graph capture uses additional GPU memory and is intended for a single active inference.
+
 ## MeanFlow model
 
 [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) is
