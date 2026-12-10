@@ -9,10 +9,12 @@ The examples follow how tags are used in the training data:
 - A line usually starts with a **delivery tag**: two or three descriptors separated by commas, such
   as `[calm, measured narration]` or `[shy, breathy]`. A single word such as `[angry]` is less
   typical.
-- **Sound tags** such as `[soft inhalation]`, `[pause]` or `[soft breathy giggle]` stand at the start
+- **Event tags** such as `[soft inhalation]`, `[pause]` or `[soft breathy giggle]` stand at the start
   of a line, at its end, or after `、`, `…` and `。`, not in the middle of a word.
-- Short lines have two tags or so, lines of ten seconds and more around three; lines with seven or
-  eight are not unusual.
+- How many tags depends on the kind of speech and on the length; short lines are denser. For
+  a line of about ten seconds: one or two tags for narration and casual talk, three or four
+  for character acting and for close-mic and whispered speech, five or six, nearly all of
+  them sounds, for adult scenes.
 - Tags are written in English.
 
 ## Basic shapes
@@ -67,7 +69,7 @@ A delivery tag that names the emotion, with breaths and sounds that fit it.
 | What it shows | Text |
 | --- | --- |
 | Joy | `[cheerful and energetic]やったあ!<emphasis>合格</emphasis>だって![breathy giggle]ねえ、信じられる?` |
-| Rage, then a low threat | `<forceful>[furious, shouting]ふざけるな!</forceful>[sharp inhale][low, menacing]……二度と、その名前を口にするな。` |
+| Rage, then a low threat | `[furious, shouting]<forceful>ふざけるな!</forceful>[sharp inhale][low, menacing]……二度と、その名前を口にするな。` |
 | Sadness, tearful voice | `[tearful, trembling]ごめんね……[shaky inhale]ちゃんと、さよならも言えなくて……[choked sob]` |
 | Surprise and confusion | `[sharp gasp][startled, breathy]えっ、うそ……![flustered, stammering]な、なんでここにいるの?` |
 | Shyness | `[shy, hesitant]あの、これ……[soft inhalation]よかったら、受け取ってほしいな、って。` |
@@ -92,7 +94,7 @@ A new delivery tag applies from where it stands, often after a pause or a sound.
 | Narration and a quoted line, back and forth | `[calm, measured narration]彼は足を止め、振り返った。[pause][cheerful and animated]「なあ、競争しようぜ!」[pause][calm, measured narration]返事を待たずに、もう走り出していた。` |
 | Casual talk turning into sudden panic | `[casual, conversational]で、その書類なんだけど、[sharp gasp][panicked, breathless]<fast>あっ、待って、提出って今日までじゃない?</fast>` |
 | A joke turning serious | `[cheerful and playful]なーんてね、冗談だよ。[pause][serious, hushed tone]……でも、半分は本気。` |
-| Anger turning into tears | `<forceful>[furious, shouting]どうして黙ってたの!</forceful>[shaky inhale][tearful, trembling]……心配、したんだから。` |
+| Anger turning into tears | `[furious, shouting]<forceful>どうして黙ってたの!</forceful>[shaky inhale][tearful, trembling]……心配、したんだから。` |
 | Composure breaking into laughter | `[serious, composed]では、結果を発表します。[brief pause][laughing through speech]……ごめん、だめだ、顔見たら笑っちゃう。` |
 | A whisper, then a normal voice | `<whisper>[hushed, breathy]ねえ、起きてる?</whisper>[pause][gentle, breathy]……なんだ、寝ちゃったのか。` |
 | Worn out, then suddenly lively | `[weary, breathy]もう歩けない……[sharp inhale][cheerful and eager]えっ、アイス買ってくれるの?行く行く!` |
@@ -158,6 +160,9 @@ breathy delivery tag and frequent breaths.
 ## NSFW
 
 Adult content, text only. The same structure as the previous section with a denser use of breaths and vocal sounds.
+
+> This section contains sexual content in text form. It is included as technical
+> documentation of how the model's tags are used for this kind of speech.
 
 | What it shows | Text |
 | --- | --- |

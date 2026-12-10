@@ -100,8 +100,12 @@ uv run --no-sync python infer.py \
 ```
 
 When asked to write the text, tags or captions of a synthesis (for example to generate
-samples), read [docs/inference.md](docs/inference.md) first and start from a text of
-[docs/tag_examples.md](docs/tag_examples.md) that is close to the request. What matters most:
+samples or voice lines), read the skill in
+[skills/irodori-tts/SKILL.md](skills/irodori-tts/SKILL.md) first and follow it: it explains
+how to write tags and captions that the model follows, with wordings and amounts for
+different situations. [docs/inference.md](docs/inference.md)
+is the full guide for people and [docs/tag_examples.md](docs/tag_examples.md) has about 100
+texts to start from. What matters most:
 
 - Most of the training data is tagged, so text without tags tends to sound flat. Start the
   text with a delivery tag of two or three comma-separated descriptors, such as

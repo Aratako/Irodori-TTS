@@ -20,6 +20,10 @@ class InferCliTests(unittest.TestCase):
         seen = {}
 
         class Runtime:
+            def predict_seconds(self, request):
+                seen["predicted"] = request
+                return 1.5
+
             def synthesize(self, request, log_fn=None):
                 seen["request"] = request
                 audio = torch.zeros(1, 4)
@@ -46,7 +50,8 @@ class InferCliTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             infer.main()
-        return seen["key"], seen["request"]
+        self.seen = seen
+        return seen["key"], seen.get("request")
 
     def test_defaults_are_those_of_the_request(self):
         key, request = self.run_cli()
@@ -115,6 +120,11 @@ class InferCliTests(unittest.TestCase):
         self.assertEqual(request.seed, 3)
         self.assertEqual(key.model_precision, "bf16")
         self.assertIs(key.split_rare_tokens, True)
+
+    def test_predict_seconds_predicts_and_does_not_generate(self):
+        _, request = self.run_cli("--predict-seconds", "--style-caption", "calm")
+        self.assertIsNone(request)
+        self.assertEqual(self.seen["predicted"].style_caption, "calm")
 
     def test_every_option_sets_one_field_and_every_field_has_an_option(self):
         args = infer.build_parser().parse_args(["--checkpoint", "x", "--text", "hi"])

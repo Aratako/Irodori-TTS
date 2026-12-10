@@ -368,6 +368,7 @@ reports that in the result's `messages`.
 | `--hf-checkpoint` | - | A Hugging Face repository (`owner/repo`) or `owner/repo/subfolder` that holds `model.safetensors`; the file and its `tokenizer/` are downloaded. |
 | `--output-wav` | `output.wav` | Output file. With several candidates the files are named `<stem>_001.wav`, `<stem>_002.wav`, ... |
 | `--show-timings` / `--no-show-timings` | `True` | Print the time of every stage after the model has loaded. |
+| `--predict-seconds` | off | Print the length in seconds that would be generated for the inputs (`Predicted: 12.34 s`) and exit without generating audio. |
 
 ### `RuntimeKey`: what is loaded
 

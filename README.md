@@ -210,7 +210,28 @@ only the most recent part of the existing audio is given to the model, while
 Without `--seconds`, the Duration Predictor sets the length; `--duration-scale` multiplies
 its estimate (above 1 for slower speech). `--seconds` sets the length directly. One
 generation is at most as long as a training clip, 60 seconds for the released
-configuration; `--max-seconds` can lower that bound.
+configuration; `--max-seconds` can lower that bound. `--predict-seconds` prints the length
+that would be generated for the given inputs and exits without generating, which helps to
+fit a text to a target length.
+
+### Agent skill
+
+[skills/irodori-tts](skills/irodori-tts/SKILL.md) is a skill for coding agents (Claude Code,
+Codex and other agents that read skill files): it tells an agent how to write text with tags,
+captions and reference setups that the model follows, and how to run the model. Agents
+working in this repository are pointed to it by `AGENTS.md`, so nothing has to be installed
+there.
+
+To use it in another project, install it with the [skills](https://github.com/vercel-labs/skills)
+command line (Node.js 22.20 or later), which puts it where your agents look for skills:
+
+```bash
+npx skills add Aratako/Irodori-TTS
+```
+
+Without Node.js, copy the `skills/irodori-tts` directory into the skills directory of your
+agent: `.agents/skills/` in the project for Codex and most other agents, `.claude/skills/`
+for Claude Code.
 
 ### Several candidates
 
@@ -225,8 +246,7 @@ weights, so the guidance and RF sampler options have no effect. An exported Mean
 checkpoint (`.safetensors`) does not accept a Voice caption.
 
 The released MeanFlow model is
-[Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF)
-(coming soon: it will be released a few days after the RF model):
+[Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF):
 
 ```bash
 uv run --no-sync python infer.py \
@@ -325,6 +345,8 @@ Irodori-TTS/
 │   ├── tag_examples.md         # Texts with tags, grouped by use
 │   ├── parameters.md           # Reference of all settings
 │   └── images/architecture.svg # Architecture figure
+│
+├── skills/irodori-tts/         # Agent skill: writing inputs for the model
 │
 ├── irodori_tts/                # Core library
 │   ├── config.py               # ModelConfig, TrainConfig, SamplingConfig
