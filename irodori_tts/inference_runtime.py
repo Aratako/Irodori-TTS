@@ -503,6 +503,26 @@ class InferenceRuntime:
         log("[runtime] done synthesize")
         return results
 
+    def predict_seconds(self, req: SamplingRequest, *, log_fn: LogFn | None = None) -> float:
+        """The length in seconds that :meth:`synthesize` would generate for ``req``, without
+        generating it: the Duration Predictor's estimate (or the request's ``seconds``),
+        scaled and bounded as for synthesis. Captions, tags and the speaker are taken into
+        account, so the references of the request are loaded. The audio of a synthesis can
+        be shorter when the trailing silence is trimmed (``trim_tail``)."""
+
+        def log(msg: str) -> None:
+            if log_fn is not None:
+                log_fn(msg)
+
+        plan = self._plan_request(req, log_fn=log)
+        with (
+            self._infer_lock,
+            self._select_lora_adapter(req, messages=[], stage_timings=[], log_fn=log),
+            torch.inference_mode(),
+        ):
+            self._prepare_request(plan, include_untagged_text=False, log_fn=log)
+        return plan.target_samples / float(self.codec.sample_rate)
+
     # ---------------------------------------------------------------------- 1. planning
 
     def _plan_request(self, req: SamplingRequest, *, log_fn: LogFn) -> RequestPlan:

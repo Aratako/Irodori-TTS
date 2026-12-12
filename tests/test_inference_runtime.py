@@ -224,6 +224,12 @@ class RuntimeTests(unittest.TestCase):
             )
             self.assertEqual(progress, [(0, 1), (1, 1)])
             self.assertEqual(result.audio.shape, (1, 50))
+            # The predicted length is the one synthesis uses: 25 frames of 2 samples at
+            # 50 Hz, then the same scale and bounds.
+            self.assertEqual(runtime.predict_seconds(req), 1.0)
+            self.assertEqual(runtime.predict_seconds(replace(req, duration_scale=1.2)), 1.2)
+            self.assertEqual(runtime.predict_seconds(replace(req, max_seconds=0.5)), 0.5)
+            self.assertEqual(runtime.predict_seconds(replace(req, seconds=0.6)), 0.6)
             self.assertIn("new words", runtime.tokenizer.seen)
             self.assertIn("old words new words", runtime.tokenizer.seen)
             self.assertTrue(torch.isfinite(result.audio).all())

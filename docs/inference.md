@@ -53,9 +53,10 @@ The three kinds of control work at different ranges:
 - A **Style caption** describes the delivery of the whole utterance.
 - **Tags** act locally, at the place in the text where they are written.
 
-They are meant to be used together. A typical expressive request has a voice (reference or
-Voice caption), a Style caption for the overall mood, and tags in the text for what changes
-within the utterance.
+They can be combined freely, and none of them is required. Tags do most of the work for
+expressive speech; a Style caption adds an overall mood; a voice source (reference or Voice
+caption) is given when a particular voice is wanted. Without one the model chooses a voice
+that suits the text.
 
 ## Two ways to choose the voice
 
@@ -125,6 +126,8 @@ uv run --no-sync python infer.py \
 ## Tags
 
 Tags are annotations written inside the text. They are not read aloud. There are two kinds.
+[tag_examples.md](tag_examples.md) has about 100 complete texts with tags, grouped by use, to
+copy and adapt.
 
 ### Free-form tags
 
@@ -262,6 +265,9 @@ jobs:
 Keep the two apart. Emotion and pace belong in the Style caption; age, gender, pitch and
 timbre belong in the Voice caption. A Voice caption that says "angry" or a Style caption
 that says "deep male voice" asks one input to do the other's job and works less well.
+
+A Voice caption is worth writing when a particular voice is wanted, not by default: one
+that does not fit the tags and the Style caption of the request tends to give noisy audio.
 
 **Captions can be written in English or in Japanese.** Both languages were used in
 training. Use whichever you describe sounds in more precisely.
@@ -428,6 +434,11 @@ rarely help beyond the default.
   pace.
 - `--seconds` sets the length directly. A length that is too short for the text makes the
   speech rushed or cuts words; one that is too long adds silence or stretched sounds.
+- `--predict-seconds` prints the length that would be generated for the given inputs and
+  exits without generating audio. It runs only the Duration Predictor, so it takes a
+  fraction of a second once the model is loaded: use it to fit a text to a target length
+  before generating. From Python, `InferenceRuntime.predict_seconds(request)` returns the
+  same number.
 - One generation is at most as long as a training clip, 60 seconds for the released model.
   Split longer texts at sentence boundaries, and
   use [continuation](#continuation) to keep the pieces coherent.
@@ -435,8 +446,6 @@ rarely help beyond the default.
   result.
 
 ## MeanFlow model
-
-> **Coming soon:** the MeanFlow model will be released a few days after the RF model.
 
 [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) is
 a distilled model that generates in 4 steps by default instead of 40 (`--num-steps` changes

@@ -25,7 +25,7 @@ from irodori_tts.inference_runtime import (
 
 # Options of this script itself; they are not fields of the runtime key or the request.
 # (``--checkpoint`` is resolved to the path that becomes ``RuntimeKey.checkpoint``.)
-CLI_ONLY_OPTIONS = {"checkpoint", "hf_checkpoint", "output_wav", "show_timings"}
+CLI_ONLY_OPTIONS = {"checkpoint", "hf_checkpoint", "output_wav", "show_timings", "predict_seconds"}
 # Request fields that have no option.
 FIELDS_WITHOUT_OPTION = {"min_seconds"}
 
@@ -83,6 +83,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--output-wav", default="output.wav")
+    parser.add_argument(
+        "--predict-seconds",
+        action="store_true",
+        help=(
+            "Print the length in seconds that would be generated for these inputs and exit "
+            "without generating audio. Use it to fit a text to a target length."
+        ),
+    )
     parser.add_argument(
         "--show-timings",
         action=argparse.BooleanOptionalAction,
@@ -480,6 +488,12 @@ def main() -> None:
         **{**_fields_from_args(RuntimeKey, args), "checkpoint": _resolve_checkpoint_path(args)}
     )
     runtime = InferenceRuntime.from_key(key)
+    if args.predict_seconds:
+        seconds = runtime.predict_seconds(
+            SamplingRequest(**_fields_from_args(SamplingRequest, args))
+        )
+        print(f"Predicted: {seconds:.2f} s")
+        return
     result = runtime.synthesize(
         SamplingRequest(**_fields_from_args(SamplingRequest, args)), log_fn=None
     )
