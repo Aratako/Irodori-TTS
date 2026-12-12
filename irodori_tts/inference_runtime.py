@@ -517,6 +517,7 @@ class InferenceRuntime:
         plan = self._plan_request(req, log_fn=log)
         with (
             self._infer_lock,
+            self._offload_after_request() if self.key.low_vram else nullcontext(),
             self._select_lora_adapter(req, messages=[], stage_timings=[], log_fn=log),
             torch.inference_mode(),
         ):
