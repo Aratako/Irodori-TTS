@@ -4,14 +4,15 @@ import tempfile
 import threading
 import unittest
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from weakref import WeakValueDictionary
 
 import torch
 
-from irodori_tts.checkpoint import InferenceDefaults
+from irodori_tts.checkpoint import InferenceDefaults, LoadedCheckpoint, build_model
 from irodori_tts.codec import DACVAECodec
 from irodori_tts.generation import generate_latents
 from irodori_tts.guidance import DEFAULT_TAG_SCALE
@@ -103,6 +104,49 @@ class RuntimeTests(unittest.TestCase):
         ):
             runtime._activate_lora_adapter("test-adapter", messages=[], log_fn=lambda _: None)
         self.assertTrue(torch.equal(runtime.model.weight, torch.full((2, 2), 3.0)))
+
+    def test_pageable_offload_releases_the_fp32_checkpoint(self):
+        source = tiny_model(use_duration_predictor=True)
+        original_tensors = WeakValueDictionary()
+
+        def load(_):
+            state = source.state_dict()
+            original_tensors.update(state)
+            return LoadedCheckpoint(state, asdict(source.cfg), None, None)
+
+        def build(checkpoint):
+            # A reference to even the last tensor in a conversion loop keeps the file mapped.
+            self.assertFalse(original_tensors)
+            return build_model(checkpoint)
+
+        key = RuntimeKey(
+            checkpoint="model.safetensors",
+            model_device="cuda",
+            codec_device="cuda",
+            model_precision="bf16",
+            low_vram=True,
+            pin_memory=False,
+        )
+        with (
+            patch("irodori_tts.inference_runtime.load_checkpoint", load),
+            patch("irodori_tts.inference_runtime.build_model", build),
+            patch("irodori_tts.inference_runtime.resolve_runtime_device", side_effect=torch.device),
+            patch("irodori_tts.inference_runtime.load_tokenizer"),
+            patch("irodori_tts.inference_runtime.SilentCipherWatermarker"),
+            patch.object(DACVAECodec, "load") as load_codec,
+            patch.object(InferenceRuntime, "_release_cuda_cache"),
+            patch.object(InferenceRuntime, "_pin_for_upload") as pin,
+        ):
+            load_codec.return_value.latent_dim = source.cfg.latent_dim
+            runtime = InferenceRuntime.from_key(key)
+        pin.assert_not_called()
+        load_codec.return_value.park_weights.assert_called_once_with()
+        weights = runtime.model.state_dict()
+        for name, original in source.state_dict().items():
+            expected = original.bfloat16() if original.is_floating_point() else original
+            actual = weights[name]
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            self.assertNotEqual(actual.data_ptr(), original.data_ptr(), name)
 
     def test_low_vram_can_use_pageable_memory(self):
         module = torch.nn.Linear(2, 2)

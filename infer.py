@@ -110,6 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
         "low_vram",
         help="Keep idle CUDA model and codec weights in system RAM between inference phases.",
     )
+    _add_flag(
+        runtime,
+        "pin_memory",
+        help="Use page-locked RAM for faster uploads in low-VRAM mode. Disable to save host RAM.",
+    )
     _add(
         runtime,
         "codec_device",

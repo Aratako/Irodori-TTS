@@ -56,6 +56,7 @@ from .generation import generate_latents
 from .guidance import DEFAULT_TAG_SCALE
 from .lora import is_lora_adapter_dir, load_lora_adapter
 from .model import TextToLatentRFDiT
+from .quantization import is_torchao_quantized_state_dict
 from .reference import (
     ReferenceWavCache,
     load_continuation_latent,
@@ -125,6 +126,7 @@ class RuntimeKey:
     # on v4.1 Small and is not evaluated on v5 yet.
     split_rare_tokens: bool = False
     low_vram: bool = False
+    pin_memory: bool = True
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
@@ -193,12 +195,14 @@ class InferenceRuntime:
         if key.low_vram:
             if self.model_device.type == "cuda":
                 self.model.cpu()
-                with torch.cuda.device(self.model_device):
-                    self._pin_for_upload(self.model)
+                if key.pin_memory:
+                    with torch.cuda.device(self.model_device):
+                        self._pin_for_upload(self.model)
             if self.codec_device.type == "cuda":
                 self.codec.park_weights()
-                with torch.cuda.device(self.codec_device):
-                    self._pin_for_upload(self.codec.model)
+                if key.pin_memory:
+                    with torch.cuda.device(self.codec_device):
+                        self._pin_for_upload(self.codec.model)
             self._release_cuda_cache()
         self.defaults = InferenceDefaults.from_train_config(train_cfg)
         self.watermarker = SilentCipherWatermarker(device=str(self.codec_device))
@@ -222,9 +226,25 @@ class InferenceRuntime:
         codec_dtype = resolve_runtime_dtype(precision=key.codec_precision, device=codec_device)
 
         checkpoint = load_checkpoint(key.checkpoint)
-        load_device = (
-            torch.device("cpu") if key.low_vram and model_device.type == "cuda" else model_device
-        )
+        offload_model = key.low_vram and model_device.type == "cuda"
+        if (
+            offload_model
+            and not key.pin_memory
+            and model_dtype == torch.bfloat16
+            and not is_torchao_quantized_state_dict(checkpoint.state)
+            and any(t.dtype == torch.float32 for t in checkpoint.state.values())
+        ):
+            # Release the FP32 weights before allocating the model. Even a small integer
+            # buffer can keep the entire safetensors mapping committed on Windows.
+            checkpoint = checkpoint._replace(
+                state={
+                    name: tensor.to(dtype=model_dtype, copy=True)
+                    if tensor.is_floating_point()
+                    else tensor.clone()
+                    for name, tensor in checkpoint.state.items()
+                }
+            )
+        load_device = torch.device("cpu") if offload_model else model_device
         model = move_module(build_model(checkpoint), device=load_device, dtype=model_dtype)
         model.eval()
         model_cfg = model.cfg

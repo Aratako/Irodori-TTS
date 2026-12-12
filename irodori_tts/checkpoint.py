@@ -238,8 +238,9 @@ def load_exported_checkpoint(path: str | Path) -> LoadedCheckpoint:
     ``load_state_dict(assign=True)``.
     """
     path = Path(path)
-    state = load_safetensors_state(path)
+    # Close the header mapping before mapping the weights on Windows.
     metadata, flat_config, text_encoder_config = read_export_header(path)
+    state = load_safetensors_state(path)
     if parse_quantization_metadata(metadata) is not None:
         state, _ = unflatten_quantized_state_dict(state, metadata=metadata)
     model_config, stored_inference_config = split_export_config(flat_config)

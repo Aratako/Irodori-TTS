@@ -67,6 +67,16 @@ class CheckpointFormatTests(unittest.TestCase):
             self.assertIn("unknown_field", str(raised.exception))
             self.assertNotIn("release", str(raised.exception))
 
+    def test_invalid_header_is_rejected_before_mapping_weights(self):
+        path = self.root / "missing-config.safetensors"
+        save_file({"weight": torch.ones(1)}, str(path))
+        with (
+            patch("irodori_tts.checkpoint.load_safetensors_state") as load_weights,
+            self.assertRaisesRegex(ValueError, "Missing required metadata field"),
+        ):
+            load_checkpoint(path)
+        load_weights.assert_not_called()
+
     def test_embedded_configs_are_type_checked_when_a_checkpoint_is_read(self):
         model_config = asdict(ModelConfig())
         weights = {"out_proj.bias": torch.zeros(4)}

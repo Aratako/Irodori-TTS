@@ -154,8 +154,12 @@ class InferCliTests(unittest.TestCase):
     def test_low_vram_is_an_opt_in_runtime_setting(self):
         default, _ = self.run_cli()
         enabled, _ = self.run_cli("--low-vram")
+        pageable, _ = self.run_cli("--low-vram", "--no-pin-memory")
         self.assertFalse(default.low_vram)
         self.assertTrue(enabled.low_vram)
+        self.assertTrue(enabled.pin_memory)
+        self.assertTrue(pageable.low_vram)
+        self.assertFalse(pageable.pin_memory)
 
     def test_unknown_and_abbreviated_options_are_rejected(self):
         for options in (
