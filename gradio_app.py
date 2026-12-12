@@ -723,6 +723,16 @@ def _build_model_section(c: dict[str, Any], w: dict[str, Any], *, checkpoint: st
                     label="Deterministic codec decode",
                     value=KEY_DEFAULTS["codec_deterministic_decode"],
                 )
+                c["low_vram"] = gr.Checkbox(
+                    label="Low VRAM",
+                    info="Keep idle CUDA model and codec weights in system RAM.",
+                    value=KEY_DEFAULTS["low_vram"],
+                )
+                c["pin_memory"] = gr.Checkbox(
+                    label="Pin weights in low-VRAM mode",
+                    info="Uncheck to save host RAM at the cost of slower CUDA transfers.",
+                    value=KEY_DEFAULTS["pin_memory"],
+                )
                 c["split_rare_tokens"] = gr.Checkbox(
                     label="Split rare tokens",
                     info="Encode the text without rare long tokens, which the model can "

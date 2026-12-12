@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 import torchaudio
 from huggingface_hub import hf_hub_download
+from torch.nn.utils.weight_norm import WeightNorm
 
 from .audio_io import load_audio
 
@@ -53,6 +54,15 @@ class DACVAECodec:
     deterministic_encode: bool
     deterministic_decode: bool
     normalize_db: float | None
+
+    def park_weights(self) -> None:
+        """Keep execution settings intact while returning the idle codec weights to RAM."""
+        self.model.cpu()
+        # Legacy weight_norm also caches a computed tensor outside parameters and buffers.
+        for layer in self.model.modules():
+            for hook in layer._forward_pre_hooks.values():
+                if isinstance(hook, WeightNorm):
+                    setattr(layer, hook.name, getattr(layer, hook.name).detach().cpu())
 
     @classmethod
     def load(

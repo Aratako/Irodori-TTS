@@ -6,6 +6,15 @@ The [README](../README.md#quick-start) shows how to install and run the model;
 [parameters.md](parameters.md#inference-runtimekey-samplingrequest-and-inferpy-options)
 lists every option and its default.
 
+On CUDA, `--low-vram` keeps idle model and codec weights in system RAM and moves them
+back for the phase that uses them. This is useful when other applications share the GPU.
+The active weights and intermediate tensors still need to fit on the device.
+
+By default, low-VRAM mode uses page-locked RAM when available to speed up CUDA transfers.
+If system RAM is tight, use `--low-vram --no-pin-memory`, uncheck **Pin weights in low-VRAM
+mode** in Gradio, or set `low_vram=True, pin_memory=False` in `RuntimeKey`. The runtime
+still reuses the CPU weights between requests, but transfers can take longer.
+
 The examples use `infer.py`. The Gradio web UI (`gradio_app.py`) and the Python API
 (`SamplingRequest`) take the same inputs; a request field is named like its option
 (`--voice-caption` is `voice_caption`).

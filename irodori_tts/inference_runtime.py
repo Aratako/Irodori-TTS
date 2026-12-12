@@ -23,7 +23,7 @@ import math
 import secrets
 import threading
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -56,6 +56,7 @@ from .generation import generate_latents
 from .guidance import DEFAULT_TAG_SCALE
 from .lora import is_lora_adapter_dir, load_lora_adapter
 from .model import TextToLatentRFDiT
+from .quantization import is_torchao_quantized_state_dict
 from .reference import (
     ReferenceWavCache,
     load_continuation_latent,
@@ -124,6 +125,8 @@ class RuntimeKey:
     # Encode reading text without rare long tokens (see token_split.py). The rule was tuned
     # on v4.1 Small and is not evaluated on v5 yet.
     split_rare_tokens: bool = False
+    low_vram: bool = False
+    pin_memory: bool = True
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
@@ -188,9 +191,23 @@ class InferenceRuntime:
                 )
             self.tokenizer = tokenizer.with_rare_token_split()
         self.codec = codec
+        self._host_parameters: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+        if key.low_vram:
+            if self.model_device.type == "cuda":
+                self.model.cpu()
+                if key.pin_memory:
+                    with torch.cuda.device(self.model_device):
+                        self._pin_for_upload(self.model)
+            if self.codec_device.type == "cuda":
+                self.codec.park_weights()
+                if key.pin_memory:
+                    with torch.cuda.device(self.codec_device):
+                        self._pin_for_upload(self.codec.model)
+            self._release_cuda_cache()
         self.defaults = InferenceDefaults.from_train_config(train_cfg)
         self.watermarker = SilentCipherWatermarker(device=str(self.codec_device))
         self._infer_lock = threading.Lock()
+        self._active_weights: str | None = None
         self._model_dtype = next(self.model.parameters()).dtype
         # Adapter directory -> name of the adapter once it is loaded into the model.
         self._lora_adapter_names: dict[str, str] = {}
@@ -203,11 +220,32 @@ class InferenceRuntime:
         """Load the checkpoint, its tokenizer and the codec that ``key`` names."""
         model_device = resolve_runtime_device(key.model_device)
         codec_device = resolve_runtime_device(key.codec_device)
+        if key.low_vram and model_device.type != "cuda" and codec_device.type != "cuda":
+            raise ValueError("low_vram requires a CUDA model or codec device")
         model_dtype = resolve_runtime_dtype(precision=key.model_precision, device=model_device)
         codec_dtype = resolve_runtime_dtype(precision=key.codec_precision, device=codec_device)
 
         checkpoint = load_checkpoint(key.checkpoint)
-        model = move_module(build_model(checkpoint), device=model_device, dtype=model_dtype)
+        offload_model = key.low_vram and model_device.type == "cuda"
+        if (
+            offload_model
+            and not key.pin_memory
+            and model_dtype == torch.bfloat16
+            and not is_torchao_quantized_state_dict(checkpoint.state)
+            and any(t.dtype == torch.float32 for t in checkpoint.state.values())
+        ):
+            # Release the FP32 weights before allocating the model. Even a small integer
+            # buffer can keep the entire safetensors mapping committed on Windows.
+            checkpoint = checkpoint._replace(
+                state={
+                    name: tensor.to(dtype=model_dtype, copy=True)
+                    if tensor.is_floating_point()
+                    else tensor.clone()
+                    for name, tensor in checkpoint.state.items()
+                }
+            )
+        load_device = torch.device("cpu") if offload_model else model_device
+        model = move_module(build_model(checkpoint), device=load_device, dtype=model_dtype)
         model.eval()
         model_cfg = model.cfg
         tokenizer = load_tokenizer(key.checkpoint, model_cfg)
@@ -242,6 +280,58 @@ class InferenceRuntime:
         release_device_memory(self.model_device, self.codec_device)
 
     # ------------------------------------------------------------------ small helpers
+
+    @staticmethod
+    def _pin_for_upload(module: torch.nn.Module) -> None:
+        for param in module.parameters():
+            try:
+                pinned = param.detach().pin_memory()
+            except RuntimeError:
+                # Page-locked RAM is optional; the remaining weights can use ordinary RAM.
+                break
+            param.data = pinned
+
+    def _use_weights(self, component: str | None) -> None:
+        """Only the current phase needs weights on CUDA. Called under the inference lock."""
+        if not self.key.low_vram or component == self._active_weights:
+            return
+        # Inference leaves parameters untouched. Reattach their host storage instead of
+        # transferring the same bytes back. Mutable buffers still follow the usual move.
+        for param, host in self._host_parameters:
+            param.data = host
+        self._host_parameters.clear()
+        if self._active_weights == "model":
+            self.model.cpu()
+        elif self._active_weights == "codec":
+            self.codec.park_weights()
+        if self._active_weights is not None:
+            previous = self.model_device if self._active_weights == "model" else self.codec_device
+            with torch.cuda.device(previous):
+                torch.cuda.empty_cache()
+        self._active_weights = None
+        if component is not None:
+            device = self.model_device if component == "model" else self.codec_device
+            if device.type == "cuda":
+                # Record ownership before transfer so a partial move is also unwound.
+                self._active_weights = component
+                module = self.model if component == "model" else self.codec.model
+                self._host_parameters = [(p, p.detach()) for p in module.parameters()]
+                module.to(device, non_blocking=True)
+
+    @contextmanager
+    def _offload_after_request(self):
+        try:
+            yield
+        finally:
+            self._use_weights(None)
+            # Decoding and watermarking also leave allocator blocks after their weights move.
+            self._release_cuda_cache()
+
+    def _release_cuda_cache(self) -> None:
+        for device in {self.model_device, self.codec_device}:
+            if device.type == "cuda":
+                with torch.cuda.device(device):
+                    torch.cuda.empty_cache()
 
     @property
     def is_meanflow(self) -> bool:
@@ -316,6 +406,11 @@ class InferenceRuntime:
     def _activate_lora_adapter(
         self, resolved_path: str, *, messages: list[str], log_fn: LogFn
     ) -> None:
+        self._use_weights("model")
+        if self.key.low_vram:
+            # Adapter loading may replace or mutate parameters. Park the resulting
+            # weights normally and capture the new host storage on the next upload.
+            self._host_parameters.clear()
         adapter_name = self._lora_adapter_names.get(resolved_path)
         if adapter_name is None:
             digest = hashlib.sha1(resolved_path.encode("utf-8")).hexdigest()[:16]
@@ -381,6 +476,7 @@ class InferenceRuntime:
         lora_timings: list[tuple[str, float]] = []
         with (
             self._infer_lock,
+            self._offload_after_request() if self.key.low_vram else nullcontext(),
             self._select_lora_adapter(
                 requests[0],
                 messages=lora_messages,
@@ -421,6 +517,7 @@ class InferenceRuntime:
         plan = self._plan_request(req, log_fn=log)
         with (
             self._infer_lock,
+            self._offload_after_request() if self.key.low_vram else nullcontext(),
             self._select_lora_adapter(req, messages=[], stage_timings=[], log_fn=log),
             torch.inference_mode(),
         ):
@@ -646,6 +743,7 @@ class InferenceRuntime:
             ref_latent, notes = self._reference_wavs.encode(
                 self.codec,
                 wav_paths,
+                before_encode=lambda: self._use_weights("codec"),
                 normalize_db=req.ref_normalize_db,
                 ensure_max=req.ref_ensure_max,
                 max_ref_seconds=max_ref_seconds,
@@ -676,6 +774,8 @@ class InferenceRuntime:
         History and target share the clip length, so a continuation also lowers the plan's
         ``max_seconds`` to keep room for some history.
         """
+        if plan.req.continuation_wav:
+            self._use_weights("codec")
         preceding = load_continuation_latent(
             plan.req, self.codec, latent_dim=self.model_cfg.latent_dim
         )
@@ -789,6 +889,7 @@ class InferenceRuntime:
             "text_ids": new_text_ids,
             "text_mask": new_text_mask,
         }
+        self._use_weights("model")
         log_frames = self.model.duration_from_batch(duration_batch)
         predicted_frames = torch.expm1(log_frames).float().mean().item()
         min_frames = max(1, math.ceil(plan.min_seconds * self.codec.sample_rate / hop_length))
@@ -836,6 +937,7 @@ class InferenceRuntime:
             key: _right_pad_cat([plan.condition_batch[key] for plan in plans])
             for key in first.condition_batch
         }
+        self._use_weights("model")
         latents = generate_latents(
             self.model,
             batch,
@@ -866,6 +968,7 @@ class InferenceRuntime:
         """Turn the generated latents of a plan, (candidates, frames, latent_dim), into its
         result. ``started`` is the ``start_timer`` value of the whole call."""
         start = start_timer(self.model_device, self.codec_device)
+        self._use_weights("codec")
         audios = self._decode_candidates(plan, latents[:, : plan.target_frames])
         _record_stage(
             [plan],
@@ -876,6 +979,7 @@ class InferenceRuntime:
         )
 
         if self.watermarker.ready:
+            self._use_weights(None)
             start = start_timer(self.codec_device)
             audios = self.watermarker.encode_batch(audios, sample_rate=int(self.codec.sample_rate))
             _record_stage(
