@@ -318,6 +318,9 @@ def compute_teacher_meanflow_target(
             }
 
             z = x_chunk
+            # Accumulate x_t - x_r directly in the zeroed output slice. Small
+            # updates can round away in z before the endpoints are subtracted.
+            chunk_target = target[chunk_start:chunk_end]
             for step_index in range(teacher_steps):
                 tau = chunk_t + step * float(step_index)
                 # Per-row weight of every guidance term at this step.
@@ -342,11 +345,13 @@ def compute_teacher_meanflow_target(
                     branch_batch_size=branch_batch_size,
                     fuse_base_branch=fuse_base_branch,
                 )
-                z = z + guided * step[:, None, None] * update_mask
+                update = guided * step[:, None, None] * update_mask
+                z = z + update
+                chunk_target.sub_(update)
+                del update
 
             delta = (chunk_t - chunk_r).clamp_min(1e-8)
-            chunk_target = (x_chunk - z) / delta[:, None, None]
-            target.index_copy_(0, chunk_index, chunk_target * update_mask)
+            chunk_target.div_(delta[:, None, None]).mul_(update_mask)
 
     return target
 

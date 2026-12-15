@@ -265,6 +265,9 @@ distillation trains a student that predicts the average velocity over an interva
 generates in a few steps without guidance; see
 [architecture.md](architecture.md#meanflow) for the method.
 
+The FP32 teacher target accumulates Euler updates before computing the average velocity,
+avoiding subtraction of nearly equal latent endpoints for short intervals.
+
 Set `train.teacher_checkpoint` in `configs/train_v5_small_meanflow.yaml` to the RF model
 of step 3 (the file already points to `outputs/v5_duration/checkpoint_final.pt`), then:
 

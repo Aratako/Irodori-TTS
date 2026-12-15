@@ -36,6 +36,83 @@ class MeanFlowTeacherTests(unittest.TestCase):
         torch.set_num_threads(2)
         torch.manual_seed(17)
 
+    def test_teacher_target_preserves_small_euler_updates(self):
+        teacher = tiny_model().eval().requires_grad_(False)
+        b = batch()
+        conditions = teacher.encode_conditions(b)
+        mask = b["latent_mask"]
+        t = torch.tensor([0.8, 0.5])
+        r = t - torch.tensor([1e-6, 0.2])
+        velocity = torch.tensor([1.0, -2.0, 0.25, -0.5])
+        guidance = CfgGuidance(
+            scale_text=0, scale_speaker=0, scale_voice=0, scale_style=0, scale_tag=0
+        )
+
+        def constant_velocity(x, *args, **kwargs):
+            self.assertFalse(torch.is_autocast_enabled("cpu"))
+            return velocity.expand_as(x)
+
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            x = torch.ones_like(b["latent"], dtype=dtype, requires_grad=True)
+            original = x.detach().clone()
+            for steps in (1, 40):
+                for autocast in (False, True):
+                    with (
+                        self.subTest(dtype=dtype, steps=steps, autocast=autocast),
+                        torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast),
+                        patch.object(teacher, "velocity", side_effect=constant_velocity) as forward,
+                    ):
+                        result = compute_teacher_meanflow_target(
+                            teacher=teacher,
+                            x_t=x,
+                            t=t,
+                            r=r,
+                            conditions=conditions,
+                            latent_mask=mask,
+                            guidance=guidance,
+                            untagged_tokens=None,
+                            teacher_steps=steps,
+                        )
+                        expected = velocity.expand_as(result) * mask[..., None]
+                        torch.testing.assert_close(result, expected, rtol=2e-6, atol=2e-6)
+                        self.assertEqual(result.dtype, torch.float32)
+                        self.assertFalse(result.requires_grad)
+                        self.assertEqual(forward.call_count, steps)
+                        torch.testing.assert_close(x, original, rtol=0, atol=0)
+
+    def test_teacher_target_matches_time_varying_euler_average(self):
+        teacher = tiny_model().eval().requires_grad_(False)
+        b = batch()
+        conditions = teacher.encode_conditions(b)
+        t = torch.tensor([0.8, 0.6])
+        r = t - torch.tensor([1e-6, 0.5])
+        guidance = CfgGuidance(
+            scale_text=0, scale_speaker=0, scale_voice=0, scale_style=0, scale_tag=0
+        )
+
+        def time_velocity(x, tau, *args, **kwargs):
+            return tau[:, None, None].expand_as(x)
+
+        for steps in (1, 7, 40):
+            with (
+                self.subTest(steps=steps),
+                patch.object(teacher, "velocity", side_effect=time_velocity),
+            ):
+                result = compute_teacher_meanflow_target(
+                    teacher=teacher,
+                    x_t=torch.ones_like(b["latent"]),
+                    t=t,
+                    r=r,
+                    conditions=conditions,
+                    latent_mask=b["latent_mask"],
+                    guidance=guidance,
+                    untagged_tokens=None,
+                    teacher_steps=steps,
+                )
+                average = t - (t - r) * (steps - 1) / (2 * steps)
+                expected = average[:, None, None] * b["latent_mask"][..., None]
+                torch.testing.assert_close(result, expected.expand_as(result), rtol=2e-6, atol=2e-6)
+
     @torch.no_grad()
     def test_teacher_per_condition_cfg_intervals(self):
         teacher = TextToLatentRFDiT(tiny_config()).eval()
