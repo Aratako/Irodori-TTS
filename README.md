@@ -1,5 +1,6 @@
 # Irodori-TTS
 
+[![arXiv](https://img.shields.io/badge/arXiv-2612.20156-b31b1b.svg)](https://arxiv.org/abs/2612.20156)
 [![Model](https://img.shields.io/badge/Model-HuggingFace-yellow)](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)
 [![Demo](https://img.shields.io/badge/Demo-HuggingFace%20Space-blue)](https://huggingface.co/spaces/Aratako/Irodori-TTS-v5-Small-Demo)
 [![License: MIT](https://img.shields.io/badge/Code%20License-MIT-green.svg)](LICENSE)
@@ -409,13 +410,14 @@ This project builds upon the following works:
 ## Citation
 
 ```bibtex
-@misc{irodori-tts,
-  author = {Chihiro Arata},
-  title = {Irodori-TTS: A Flow Matching-based Text-to-Speech Model with Emoji-driven Style Control},
-  year = {2026},
-  publisher = {GitHub},
-  journal = {GitHub repository},
-  howpublished = {\url{https://github.com/Aratako/Irodori-TTS}}
+@misc{irodorittsv5,
+  title         = {{Irodori-TTS} v5 Technical Report},
+  author        = {Chihiro Arata},
+  year          = {2026},
+  eprint        = {2612.20156},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.SD},
+  url           = {https://arxiv.org/abs/2612.20156}
 }
 ```
 
