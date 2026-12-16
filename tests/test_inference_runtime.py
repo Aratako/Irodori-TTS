@@ -22,6 +22,7 @@ from irodori_tts.inference_runtime import (
     SamplingRequest,
     batch_compatibility_key,
 )
+from irodori_tts.quantization import quantize_model
 from irodori_tts.reference import ReferenceWavCache
 from irodori_tts.request import check_condition_inputs, resolve_token_limits
 from tests.support import tiny_model
@@ -104,6 +105,73 @@ class RuntimeTests(unittest.TestCase):
         ):
             runtime._activate_lora_adapter("test-adapter", messages=[], log_fn=lambda _: None)
         self.assertTrue(torch.equal(runtime.model.weight, torch.full((2, 2), 3.0)))
+
+    def test_low_vram_parks_quantized_weights_inside_inference_mode(self):
+        runtime = object.__new__(InferenceRuntime)
+        runtime.key = RuntimeKey(checkpoint="unused", model_device="cuda", low_vram=True)
+        runtime.model_device = torch.device("cuda")
+        runtime._active_weights = "model"
+        runtime._host_parameters = []
+        runtime.model = torch.nn.Sequential(torch.nn.Linear(16, 16)).eval()
+        quantize_model(runtime.model, profile="all-linear")
+        # Even a CPU-to-CPU Module._apply detaches torchao wrappers. Exercise that
+        # dispatch without CUDA so this regression is also covered on CPU-only CI.
+        with (
+            torch.inference_mode(),
+            patch.object(torch.cuda, "device", return_value=nullcontext()),
+            patch.object(torch.cuda, "empty_cache"),
+        ):
+            runtime._use_weights(None)
+            self.assertTrue(torch.is_inference_mode_enabled())
+        self.assertIsNone(runtime._active_weights)
+        self.assertFalse(runtime.model[0].weight.qdata.is_cuda)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_low_vram_quantized_weights_survive_repeated_phase_switches(self):
+        runtime = object.__new__(InferenceRuntime)
+        runtime.key = RuntimeKey(checkpoint="unused", model_device="cuda", low_vram=True)
+        runtime.model_device = runtime.codec_device = torch.device("cuda")
+        runtime._active_weights = None
+        runtime._host_parameters = []
+        runtime.model = torch.nn.Sequential(torch.nn.Linear(16, 16)).eval().bfloat16()
+        quantize_model(runtime.model, profile="all-linear")
+        runtime.model.register_buffer("counter", torch.zeros(1))
+        runtime.codec = object.__new__(DACVAECodec)
+        runtime.codec.model = torch.nn.Linear(16, 16)
+        weight = runtime.model[0].weight
+        qdata, scale = weight.qdata.clone(), weight.scale.clone()
+        runtime._pin_for_upload(runtime.model)
+        self.assertFalse(weight.qdata.is_pinned())
+        self.assertTrue(runtime.model[0].bias.is_pinned())
+        bias_storage = runtime.model[0].bias.data_ptr()
+        x = torch.randn(2, 16, device="cuda", dtype=torch.bfloat16)
+        with torch.inference_mode():
+            for _ in range(2):
+                with (
+                    self.assertRaisesRegex(RuntimeError, "cancel"),
+                    runtime._offload_after_request(),
+                ):
+                    runtime._use_weights("model")
+                    self.assertTrue(torch.is_inference_mode_enabled())
+                    self.assertTrue(runtime.model[0].weight.qdata.is_cuda)
+                    self.assertTrue(runtime.model[0].weight.scale.is_cuda)
+                    self.assertTrue(
+                        all(type(p) is torch.nn.Parameter for p, _ in runtime._host_parameters)
+                    )
+                    actual = runtime.model(x)
+                    runtime.model.counter.add_(1)
+                    runtime._use_weights("codec")
+                    runtime._use_weights("model")
+                    torch.testing.assert_close(runtime.model(x), actual, rtol=0, atol=0)
+                    raise RuntimeError("cancel")
+                self.assertIsNone(runtime._active_weights)
+                self.assertFalse(runtime.model[0].weight.qdata.is_cuda)
+                self.assertFalse(runtime.model[0].weight.scale.is_cuda)
+                self.assertEqual(runtime.model[0].bias.data_ptr(), bias_storage)
+                torch.testing.assert_close(runtime.model[0].weight.qdata, qdata, rtol=0, atol=0)
+                torch.testing.assert_close(runtime.model[0].weight.scale, scale, rtol=0, atol=0)
+            self.assertEqual(runtime.model.counter.item(), 2)
+            self.assertEqual(runtime._host_parameters, [])
 
     def test_pageable_offload_releases_the_fp32_checkpoint(self):
         source = tiny_model(use_duration_predictor=True)

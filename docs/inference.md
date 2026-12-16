@@ -14,6 +14,9 @@ By default, low-VRAM mode uses page-locked RAM when available to speed up CUDA t
 If system RAM is tight, use `--low-vram --no-pin-memory`, uncheck **Pin weights in low-VRAM
 mode** in Gradio, or set `low_vram=True, pin_memory=False` in `RuntimeKey`. The runtime
 still reuses the CPU weights between requests, but transfers can take longer.
+Torchao quantized weights use their own CPU/CUDA transfers; they are not page-locked
+or kept as reusable CPU copies. Other weights in a quantized model still use the
+optimizations above.
 
 The examples use `infer.py`. The Gradio web UI (`gradio_app.py`) and the Python API
 (`SamplingRequest`) take the same inputs; a request field is named like its option

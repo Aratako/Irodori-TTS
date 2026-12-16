@@ -284,6 +284,10 @@ class InferenceRuntime:
     @staticmethod
     def _pin_for_upload(module: torch.nn.Module) -> None:
         for param in module.parameters():
+            # Tensor subclasses can wrap several storages; assigning .data does not
+            # replace those storages as it does for an ordinary Parameter.
+            if type(param) is not torch.nn.Parameter:
+                continue
             try:
                 pinned = param.detach().pin_memory()
             except RuntimeError:
@@ -291,6 +295,7 @@ class InferenceRuntime:
                 break
             param.data = pinned
 
+    @torch.inference_mode(False)
     def _use_weights(self, component: str | None) -> None:
         """Only the current phase needs weights on CUDA. Called under the inference lock."""
         if not self.key.low_vram or component == self._active_weights:
@@ -315,7 +320,11 @@ class InferenceRuntime:
                 # Record ownership before transfer so a partial move is also unwound.
                 self._active_weights = component
                 module = self.model if component == "model" else self.codec.model
-                self._host_parameters = [(p, p.detach()) for p in module.parameters()]
+                # torchao wrappers must use their own device-transfer dispatch. Their
+                # detach/to operations also require version counters (inference mode off).
+                self._host_parameters = [
+                    (p, p.detach()) for p in module.parameters() if type(p) is torch.nn.Parameter
+                ]
                 module.to(device, non_blocking=True)
 
     @contextmanager
