@@ -434,6 +434,7 @@ reports that in the result's `messages`.
 | `seed` | `--seed` | `None` | Seed of the initial noise; `None` draws a random one (reported as `used_seed`). Candidate `i` uses `seed + 100000 * i`. |
 | `num_candidates` | `--num-candidates` | `1` | Number of candidates generated in one batched pass. |
 | `context_kv_cache` | `--context-kv-cache` / `--no-context-kv-cache` | `True` | Project the condition keys and values once and reuse them at every step. |
+| `rf_cuda_graph` | `--rf-cuda-graph` / `--no-rf-cuda-graph` | `False` | Replay RF velocity evaluations on NVIDIA CUDA. Graphs are captured per request and CFG branch, adding setup time and GPU memory. Use with one active CUDA inference at a time. Other devices and MeanFlow use the ordinary sampler. |
 | `t_schedule_mode` | `--t-schedule-mode` | `linear` | RF time schedule: `linear`, or `sway` (Sway Sampling). |
 | `sway_coeff` | `--sway-coeff` | `-1.0` | Sway Sampling coefficient; negative values spend more steps near the noise end. |
 | `truncation_factor` | `--truncation-factor` | `None` | Multiply the initial noise by this factor. `None` leaves it unscaled. |

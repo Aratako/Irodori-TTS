@@ -270,6 +270,7 @@ class GradioAppTests(unittest.TestCase):
 
     def test_sampling_controls_reach_the_request(self):
         changed = {
+            "rf_cuda_graph": True,
             "num_steps": 12,
             "num_candidates": 3,
             "lora_adapter": "adapters/a",
@@ -299,6 +300,7 @@ class GradioAppTests(unittest.TestCase):
 
     def test_meanflow_request_leaves_rf_only_controls_out(self):
         rf_only = {
+            "rf_cuda_graph": True,
             "cfg_guidance_mode": "alternating",
             "cfg_scale_text": 9.0,
             "cfg_scale_tag": 9.0,

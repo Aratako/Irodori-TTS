@@ -81,6 +81,7 @@ REQUEST_DEFAULTS = {f.name: f.default for f in fields(SamplingRequest) if f.defa
 
 # Request fields that a control of the same name sets directly.
 RF_ONLY_FIELDS = (
+    "rf_cuda_graph",
     "cfg_guidance_mode",
     "cfg_scale_text",
     "cfg_scale_speaker",
@@ -889,6 +890,11 @@ def _build_rf_section(c: dict[str, Any], w: dict[str, Any]) -> None:
     )
     with gr.Group(visible=True) as w["rf_panel"]:
         gr.Markdown("**Guidance and sampler (RF checkpoints)**")
+        c["rf_cuda_graph"] = gr.Checkbox(
+            label="CUDA Graph replay",
+            info="Replay the RF velocity network on NVIDIA GPUs. Uses additional GPU memory.",
+            value=d["rf_cuda_graph"],
+        )
         with gr.Row():
             c["cfg_guidance_mode"] = gr.Dropdown(
                 label="Guidance mode",

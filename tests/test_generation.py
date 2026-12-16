@@ -20,6 +20,33 @@ class GuidanceTests(unittest.TestCase):
         torch.set_num_threads(2)
         torch.manual_seed(17)
 
+    @unittest.skipUnless(torch.cuda.is_available() and torch.version.hip is None, "requires CUDA")
+    @torch.inference_mode()
+    def test_cuda_graph_matches_eager_with_changing_guidance(self):
+        model = TextToLatentRFDiT(tiny_config()).cuda().eval()
+        make_nonzero(model)
+        inputs = batch(device="cuda")
+        cond = model.encode_conditions(inputs)
+        stripped_mask = inputs["text_mask"].clone()
+        stripped_mask[0] = False
+        stripped_mask[1, -2:] = False
+        args = {
+            "conditions": cond,
+            "latent_mask": torch.ones(2, 5, device="cuda", dtype=torch.bool),
+            "initial_noise": torch.randn(2, 5, model.cfg.latent_dim, device="cuda"),
+            "untagged_text": (model.encode_text(inputs["text_ids"], stripped_mask), stripped_mask),
+            "num_steps": 32,
+            "speaker_kv_scale": 1.25,
+            "speaker_kv_min_t": 0.8,
+        }
+        for mode in ("independent", "alternating"):
+            with self.subTest(mode=mode):
+                expected = sample_euler_rf_cfg(model, **args, cfg_guidance_mode=mode)
+                actual = sample_euler_rf_cfg(
+                    model, **args, cfg_guidance_mode=mode, rf_cuda_graph=True
+                )
+                torch.testing.assert_close(actual, expected)
+
     def test_tag_branch_is_needed_only_when_tags_are_guided_differently_from_text(self):
         for changes, expected in (
             ({}, True),  # defaults: tag scale 5, text scale 3
