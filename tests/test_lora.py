@@ -17,8 +17,14 @@ from safetensors.torch import save_file
 from convert_checkpoint_to_safetensors import _load_adapter_source, _load_merge_base
 from irodori_tts.checkpoint import build_export_config, build_export_metadata
 from irodori_tts.config import TrainConfig
-from irodori_tts.lora import LORA_TARGET_PRESETS, apply_lora, resolve_lora_modules_to_save
+from irodori_tts.lora import (
+    LORA_TARGET_PRESETS,
+    apply_lora,
+    load_lora_adapter,
+    resolve_lora_modules_to_save,
+)
 from irodori_tts.model import TextToLatentRFDiT
+from irodori_tts.quantization import quantize_model
 from irodori_tts.training.checkpoint_init import load_run_base
 from irodori_tts.training.checkpoints import save_checkpoint
 from irodori_tts.training.cli import RunConfig
@@ -350,6 +356,26 @@ class LoraTrainableParameterTests(unittest.TestCase):
                         getattr(prefix.attention, name).lora_A.default.weight.requires_grad
                     )
             self.assertEqual(hasattr(prefix.mlp.w1, "lora_A"), preset != "all_attn")
+
+
+class LoraInferenceTests(unittest.TestCase):
+    @torch.no_grad()
+    def test_load_adapter_on_int8_weight_only_base(self):
+        # Dynamic inference never merges the adapter into the packed weight.
+        adapter = apply_preset(tiny_model(), ["blocks.0.attention.wq"], None)
+        layer = adapter.blocks[0].attention.wq
+        layer.lora_A["default"].weight.fill_(0.1)
+        layer.lora_B["default"].weight.fill_(0.1)
+        model = tiny_model().eval().bfloat16()
+        quantize_model(model)
+        x = torch.ones(1, 2, model.cfg.model_dim, dtype=torch.bfloat16)
+        base = model.blocks[0].attention.wq(x)
+        with tempfile.TemporaryDirectory() as path:
+            adapter.save_pretrained(path)
+            loaded = load_lora_adapter(model, path, is_trainable=False, torch_device="cpu")
+        self.assertFalse(torch.equal(loaded.blocks[0].attention.wq(x), base))
+        with loaded.disable_adapter():
+            torch.testing.assert_close(loaded.blocks[0].attention.wq(x), base)
 
 
 class LoraMergeTests(unittest.TestCase):
