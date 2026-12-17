@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -153,6 +154,7 @@ class ReferenceWavCache:
         codec: DACVAECodec,
         wav_paths: list[str],
         *,
+        before_encode: Callable[[], None] | None = None,
         normalize_db: float | None,
         ensure_max: bool,
         max_ref_seconds: float,
@@ -167,6 +169,8 @@ class ReferenceWavCache:
         if key in self._entries:
             self._entries.move_to_end(key)
         else:
+            if before_encode is not None:
+                before_encode()
             self._entries[key] = encode_reference_wavs(
                 codec,
                 wav_paths,
