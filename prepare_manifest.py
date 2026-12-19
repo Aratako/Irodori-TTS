@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import sys
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -189,6 +190,44 @@ class _PreparedItem:
     error: str | None = None
 
 
+def _format_exception(exc: Exception) -> str:
+    """Name the exception type as well as its message: some failures (a missing shared
+    library, say) have an empty or cryptic message, and the type is the useful part."""
+    message = str(exc).strip()
+    return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+
+
+class _ErrorReporter:
+    """Print row failures to stderr, capped per reason.
+
+    A broken audio decoder fails every row the same way, so printing every failure would
+    bury the terminal; printing none leaves only a skip count to debug from. The first few
+    failures of each kind are printed with their row number and exception, and the rest are
+    counted in the final breakdown as before.
+    """
+
+    _MAX_PER_REASON = 5
+
+    def __init__(self, prefix: str = "") -> None:
+        self._prefix = prefix
+        self._shown: dict[str, int] = {}
+
+    def report(self, idx: int, reason: str, error: str | None) -> None:
+        if not error:
+            return
+        shown = self._shown.get(reason, 0)
+        if shown >= self._MAX_PER_REASON:
+            return
+        self._shown[reason] = shown + 1
+        where = f"row {idx}" if idx >= 0 else "dataset"
+        tqdm.write(f"{self._prefix}{where}: {reason}: {error}", file=sys.stderr)
+        if shown + 1 == self._MAX_PER_REASON:
+            tqdm.write(
+                f"{self._prefix}further {reason} errors are counted but not printed",
+                file=sys.stderr,
+            )
+
+
 _END = object()
 
 
@@ -252,7 +291,7 @@ def _prepare_example(
                 idx=idx,
                 status="skip",
                 skip_reason="audio_decode",
-                error=str(exc),
+                error=_format_exception(exc),
             )
 
         if args.min_sample_rate > 0 and sr < args.min_sample_rate:
@@ -275,7 +314,7 @@ def _prepare_example(
             idx=idx,
             status="error",
             skip_reason="prepare_error",
-            error=str(exc),
+            error=_format_exception(exc),
         )
 
 
@@ -304,7 +343,7 @@ def _start_prefetch(
                         idx=-1,
                         status="error",
                         skip_reason="dataset_iter_error",
-                        error=str(exc),
+                        error=_format_exception(exc),
                     )
                 )
             finally:
@@ -331,7 +370,7 @@ def _start_prefetch(
                     idx=-1,
                     status="error",
                     skip_reason="dataset_iter_error",
-                    error=str(exc),
+                    error=_format_exception(exc),
                 )
             )
         finally:
@@ -416,7 +455,7 @@ def _iter_rank_examples(
                         idx=int(idx),
                         status="error",
                         skip_reason="dataset_iter_error",
-                        error=str(exc),
+                        error=_format_exception(exc),
                     )
                     continue
                 yield int(idx), sample
@@ -582,6 +621,7 @@ def _run_worker(
     seen = 0
     skip_counts: dict[str, int] = {}
     rank_prefix = f"[rank {rank}/{world_size}] " if world_size > 1 else ""
+    error_reporter = _ErrorReporter(rank_prefix)
     rank_width = max(2, len(str(world_size - 1)))
     show_progress = bool(args.progress) and (world_size == 1 or args.progress_all or rank == 0)
     desc = "Precompute latents" if world_size == 1 else f"Precompute [rank {rank}/{world_size}]"
@@ -651,12 +691,14 @@ def _run_worker(
             pbar.update(1)
 
         if item.status == "skip":
+            error_reporter.report(item.idx, item.skip_reason or "skip", item.error)
             _inc_skip(item.skip_reason)
             _log_progress()
             return
         if item.status == "error":
             if item.skip_reason == _INVALID_CAPTIONS:
                 raise ValueError(f"Row {item.idx}: {item.error}")
+            error_reporter.report(item.idx, item.skip_reason or "prepare_error", item.error)
             _inc_skip(item.skip_reason or "prepare_error")
             _log_progress()
             return
@@ -677,7 +719,8 @@ def _run_worker(
         try:
             with torch.inference_mode():
                 latent = codec.encode_waveform(wav, sample_rate=sr)[0].cpu()
-        except Exception:
+        except Exception as exc:
+            error_reporter.report(item.idx, "encode_error", _format_exception(exc))
             _inc_skip("encode_error")
             _log_progress()
             return
