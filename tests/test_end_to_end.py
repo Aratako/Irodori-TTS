@@ -560,6 +560,8 @@ class CommandLineEndToEndTests(unittest.TestCase):
             )
             codec = SimpleNamespace(
                 sample_rate=50,
+                decode_sample_rate=50,
+                decode_hop_length=2,
                 model=SimpleNamespace(hop_length=2),
                 decode_latent=lambda z: z[:, :, :1].transpose(1, 2).repeat_interleave(2, -1),
             )

@@ -63,7 +63,8 @@ caption, a Style caption, and the preceding audio of a continuation.
 
 Audio is represented by the 32-dimensional latents of
 [Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)
-at 25 frames per second, decoded to a 48 kHz waveform.
+at 25 frames per second, decoded to a 48 kHz waveform. A smaller decoder for the same
+latents writes 24 kHz audio; see [Fast decoder](docs/inference.md#fast-decoder).
 
 See [docs/architecture.md](docs/architecture.md) for the full description.
 
@@ -405,6 +406,7 @@ This project builds upon the following works:
 - [Echo-TTS](https://jordandarefsky.com/blog/2025/echo/) — Architecture and training design reference
 - [dots.tts](https://github.com/studio-dots-ai/dots.tts) — MeanFlow implementation reference
 - [DACVAE](https://github.com/facebookresearch/dacvae) — Audio VAE
+- [Liquid Codec](https://huggingface.co/LiquidAI/Liquid-Codec) — Decoder architecture of the fast decoder
 - [SilentCipher](https://github.com/sony/silentcipher) — Audio watermarking
 
 ## Citation

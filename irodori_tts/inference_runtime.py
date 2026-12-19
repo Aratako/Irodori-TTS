@@ -349,11 +349,11 @@ class InferenceRuntime:
 
     @property
     def _hop_length(self) -> int:
-        """Audio samples per latent frame."""
-        return int(self.codec.model.hop_length)
+        """Samples of decoded audio per latent frame."""
+        return int(self.codec.decode_hop_length)
 
     def _frames_to_seconds(self, frames: int) -> float:
-        return frames * self._hop_length / float(self.codec.sample_rate)
+        return frames * self._hop_length / float(self.codec.decode_sample_rate)
 
     # ---------------------------------------------------------------------------- LoRA
 
@@ -531,7 +531,7 @@ class InferenceRuntime:
             torch.inference_mode(),
         ):
             self._prepare_request(plan, include_untagged_text=False, log_fn=log)
-        return plan.target_samples / float(self.codec.sample_rate)
+        return plan.target_samples / float(self.codec.decode_sample_rate)
 
     # ---------------------------------------------------------------------- 1. planning
 
@@ -851,7 +851,7 @@ class InferenceRuntime:
         """``(frames to generate, audio samples to keep)``: the request's ``seconds`` if it
         sets them, else the Duration Predictor's estimate, within the plan's bounds."""
         max_samples = (
-            math.floor(plan.max_seconds * self.codec.sample_rate)
+            math.floor(plan.max_seconds * self.codec.decode_sample_rate)
             if math.isfinite(plan.max_seconds)
             else None
         )
@@ -875,7 +875,7 @@ class InferenceRuntime:
             )
             plan.messages.append(msg)
             log_fn(msg)
-        target_samples = max(1, int(clamped_seconds * self.codec.sample_rate))
+        target_samples = max(1, int(clamped_seconds * self.codec.decode_sample_rate))
         target_frames = math.ceil(target_samples / self._hop_length)
         msg = f"info: using manual duration {clamped_seconds:.3f}s."
         plan.messages.append(msg)
@@ -902,7 +902,9 @@ class InferenceRuntime:
         self._use_weights("model")
         log_frames = self.model.duration_from_batch(duration_batch)
         predicted_frames = torch.expm1(log_frames).float().mean().item()
-        min_frames = max(1, math.ceil(plan.min_seconds * self.codec.sample_rate / hop_length))
+        min_frames = max(
+            1, math.ceil(plan.min_seconds * self.codec.decode_sample_rate / hop_length)
+        )
         max_frames = math.inf if max_samples is None else max(1, max_samples // hop_length)
         target_frames = int(round(predicted_frames * plan.duration_scale))
         target_frames = max(min_frames, min(max_frames, target_frames))
@@ -915,7 +917,7 @@ class InferenceRuntime:
         msg = (
             f"info: predicted duration frames={predicted_frames:.1f}, "
             f"scale={plan.duration_scale:.3f}, using_frames={target_frames} "
-            f"({target_samples / float(self.codec.sample_rate):.3f}s)."
+            f"({target_samples / float(self.codec.decode_sample_rate):.3f}s)."
         )
         plan.messages.append(msg)
         log_fn(msg)
@@ -991,7 +993,9 @@ class InferenceRuntime:
         if self.watermarker.ready:
             self._use_weights(None)
             start = start_timer(self.codec_device)
-            audios = self.watermarker.encode_batch(audios, sample_rate=int(self.codec.sample_rate))
+            audios = self.watermarker.encode_batch(
+                audios, sample_rate=int(self.codec.decode_sample_rate)
+            )
             _record_stage(
                 [plan], "silentcipher_watermark", elapsed_seconds(start, self.codec_device), log_fn
             )
@@ -1008,7 +1012,7 @@ class InferenceRuntime:
         return SamplingResult(
             audio=audios[0],
             audios=audios,
-            sample_rate=int(self.codec.sample_rate),
+            sample_rate=int(self.codec.decode_sample_rate),
             stage_timings=plan.stage_timings,
             total_to_decode=total_to_decode,
             used_seed=plan.used_seed,

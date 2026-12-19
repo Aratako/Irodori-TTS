@@ -32,6 +32,7 @@ The examples use `infer.py`. The Gradio web UI (`gradio_app.py`) and the Python 
 - [Reference audio](#reference-audio)
 - [Guidance: how strongly each input acts](#guidance-how-strongly-each-input-acts)
 - [Length and speed](#length-and-speed)
+- [Fast decoder](#fast-decoder)
 - [MeanFlow model](#meanflow-model)
 - [When the result is not what you wanted](#when-the-result-is-not-what-you-wanted)
 
@@ -452,6 +453,32 @@ For faster RF inference on an NVIDIA GPU, try `--rf-cuda-graph` with `--show-tim
 This replays the velocity network at successive sampling steps. Capture takes place inside
 each request, so compare the full synthesis time for the text and step count you use.
 Graph capture uses additional GPU memory and is intended for a single active inference.
+
+## Fast decoder
+
+The codec turns the generated latents into a waveform. `--codec-repo` selects it, and
+`Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder` is a codec with the same encoder as
+the default one and a smaller decoder:
+
+```bash
+uv run --no-sync python infer.py --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
+  --codec-repo Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder \
+  --text "[calm, matter-of-fact]明日の会議は、十時からに変更になりました。" \
+  --output-wav outputs/sample_fast.wav
+```
+
+- **The output is 24 kHz**, not 48 kHz: it has no content above 12 kHz. `result.sample_rate`
+  and the saved file carry the rate.
+- **The decoder has 9.2M parameters** against 65M, and decodes several times faster; the
+  difference is largest on a CPU. Sampling is unchanged, so the gain in total time depends
+  on how much of it was decoding: it is largest with few sampling steps.
+- **Everything before decoding is the same.** The latents are the same, reference audio
+  and the preceding audio of a continuation are encoded as before (at 48 kHz, whatever the
+  rate of the file), and lengths in seconds do not change. Latents saved with one codec
+  can be decoded with the other.
+- **Samples can exceed 1.0.** The decoder has no limiter, so a peak can pass full scale
+  where the speech is loud; a 16-bit file clips there. This is rarely audible.
+- `--codec-precision bf16` applies to the encoder only; the decoder runs in `fp32`.
 
 ## MeanFlow model
 

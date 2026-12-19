@@ -260,6 +260,8 @@ class RuntimeTests(unittest.TestCase):
         runtime.watermarker = SimpleNamespace(ready=False)
         runtime.codec = SimpleNamespace(
             sample_rate=50,
+            decode_sample_rate=50,
+            decode_hop_length=2,
             model=SimpleNamespace(hop_length=2),
             decode_latent=lambda z: z[:, :, :1].transpose(1, 2).repeat_interleave(2, -1),
         )
@@ -329,6 +331,25 @@ class RuntimeTests(unittest.TestCase):
                 )
             )
             self.assertEqual(whole.audio.shape, (1, 400))
+            # A decoder at half the encoder's rate: one sample per frame at 25 Hz. Lengths
+            # in seconds and frames stay, lengths in samples follow the decoder, also for
+            # the second of history that a continuation is decoded with.
+            half_rate = SimpleNamespace(
+                **{
+                    **vars(runtime.codec),
+                    "decode_sample_rate": 25,
+                    "decode_hop_length": 1,
+                    "decode_latent": lambda z: z[:, :, :1].transpose(1, 2),
+                }
+            )
+            with patch.object(runtime, "codec", half_rate):
+                slow = runtime.synthesize(req)
+                self.assertEqual((slow.sample_rate, slow.audio.shape), (25, (1, 25)))
+                self.assertEqual(runtime.predict_seconds(req), 1.0)
+                capped = runtime.synthesize(replace(req, max_seconds=0.5, trim_tail=False))
+                self.assertEqual(capped.audio.shape, (1, 12))
+                long = runtime.synthesize(replace(req, seconds=31, trim_tail=False))
+                self.assertEqual(long.audio.shape, (1, 175))
             requests = [
                 replace(
                     req,
@@ -481,7 +502,12 @@ class RuntimeTests(unittest.TestCase):
         runtime.model_device = torch.device("cpu")
         runtime._model_dtype = torch.float32
         runtime.defaults = InferenceDefaults.from_train_config(None)
-        runtime.codec = SimpleNamespace(sample_rate=50, model=SimpleNamespace(hop_length=2))
+        runtime.codec = SimpleNamespace(
+            sample_rate=50,
+            decode_sample_rate=50,
+            decode_hop_length=2,
+            model=SimpleNamespace(hop_length=2),
+        )
 
         def load(*shapes, **options):
             paths = []

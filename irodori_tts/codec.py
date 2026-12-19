@@ -1,4 +1,9 @@
-"""The DACVAE audio codec: waveform <-> latent frames, and helpers for stored latents."""
+"""The DACVAE audio codec: waveform <-> latent frames, and helpers for stored latents.
+
+Two kinds of weights file load as a codec: a DACVAE ``weights.pth``, and a fast-decoder
+file, which holds the same DACVAE encoder with an LFM decoder (``lfm_decoder.py``) in place
+of the DACVAE one. Both produce and read the same latents; the fast decoder writes audio
+at its own, lower sample rate."""
 
 from __future__ import annotations
 
@@ -17,6 +22,9 @@ _CODEC_DEFAULT = object()
 
 # Latent frames per second of audio.
 FRAMES_PER_SECOND = 25
+
+# The ``format`` entry of a fast-decoder weights file.
+FAST_DECODER_FORMAT = "semantic-dacvae-fast-decoder"
 
 
 def coerce_latent_shape(latent: torch.Tensor, latent_dim: int) -> torch.Tensor:
@@ -38,12 +46,59 @@ def coerce_latent_shape(latent: torch.Tensor, latent_dim: int) -> torch.Tensor:
     )
 
 
+def _read_fast_decoder_file(location: str) -> dict | None:
+    """The contents of a fast-decoder weights file, or None if ``location`` is not one
+    (a DACVAE weights file, or something ``DACVAE.load`` should report on)."""
+    try:
+        payload = torch.load(location, map_location="cpu", weights_only=True, mmap=True)
+    except Exception:
+        return None
+    if isinstance(payload, dict) and payload.get("format") == FAST_DECODER_FORMAT:
+        return payload
+    return None
+
+
+def _build_fast_decoder_model(dacvae_cls: type, payload: dict) -> torch.nn.Module:
+    """A DACVAE with the encoder of ``payload`` and its LFM decoder in place of the DACVAE
+    decoder, so that ``model.encode`` and ``model.decode`` work as for a DACVAE."""
+    from .lfm_decoder import LFMDecoder
+
+    version, kind = payload.get("version"), payload["decoder"].get("type")
+    if version != 1 or kind != "lfm":
+        raise ValueError(
+            f"Unsupported fast-decoder codec file (version={version!r}, decoder type={kind!r}); "
+            "update Irodori-TTS."
+        )
+    model = dacvae_cls(**payload["encoder"]["kwargs"])
+    # The file has no weights for the DACVAE decoder and its input projection.
+    missing, unexpected = model.load_state_dict(payload["encoder"]["state_dict"], strict=False)
+    not_replaced = [k for k in missing if not k.startswith(("decoder.", "quantizer.out_proj."))]
+    if unexpected or not_replaced:
+        raise ValueError(
+            "Fast-decoder codec file does not match its encoder: "
+            f"unexpected={list(unexpected)[:5]} missing={not_replaced[:5]}"
+        )
+    decoder = LFMDecoder(**payload["decoder"]["config"])
+    decoder.load_state_dict(payload["decoder"]["state_dict"])
+    frame_rate = model.sample_rate / model.hop_length
+    if decoder.sample_rate / decoder.samples_per_frame != frame_rate:
+        raise ValueError(
+            "Fast-decoder codec file: the decoder's frame rate differs from the encoder's."
+        )
+    # The LFM decoder reads the latent itself.
+    model.quantizer.out_proj = torch.nn.Identity()
+    model.decoder = decoder
+    return model
+
+
 @dataclass
 class DACVAECodec:
     """A loaded DACVAE model with the settings to encode and decode with it.
 
-    Audio is mono at ``sample_rate`` Hz; a latent has ``latent_dim`` values per frame and
-    one frame per ``model.hop_length`` samples.
+    Audio is mono; a latent has ``latent_dim`` values per frame. The encoder reads audio at
+    ``sample_rate`` Hz, one frame per ``model.hop_length`` samples. The decoder writes audio
+    at ``decode_sample_rate`` Hz, ``decode_hop_length`` samples per frame; these are the
+    encoder's values unless the codec has a decoder with a rate of its own.
     """
 
     model: torch.nn.Module
@@ -54,6 +109,14 @@ class DACVAECodec:
     deterministic_encode: bool
     deterministic_decode: bool
     normalize_db: float | None
+    decode_sample_rate: int | None = None
+    decode_hop_length: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.decode_sample_rate is None:
+            self.decode_sample_rate = int(self.sample_rate)
+        if self.decode_hop_length is None:
+            self.decode_hop_length = int(self.model.hop_length)
 
     def park_weights(self) -> None:
         """Keep execution settings intact while returning the idle codec weights to RAM."""
@@ -94,9 +157,21 @@ class DACVAECodec:
                 # Let DACVAE.load surface a clearer error if this is not a valid path/repo.
                 pass
 
-        model = DACVAE.load(location).eval().to(device)
+        fast_decoder = _read_fast_decoder_file(location)
+        if fast_decoder is None:
+            model = DACVAE.load(location)
+        else:
+            model = _build_fast_decoder_model(DACVAE, fast_decoder)
+        model = model.eval().to(device)
         if dtype is not None:
+            # Reduced precision costs the LFM decoder far more accuracy than the DACVAE
+            # decoder, and it is small: it stays in float32.
+            float32_decoder = model.decoder if fast_decoder is not None else None
+            if float32_decoder is not None:
+                model.decoder = torch.nn.Identity()
             model = model.to(dtype=dtype)
+            if float32_decoder is not None:
+                model.decoder = float32_decoder
 
         decoder = getattr(model, "decoder", None)
         if decoder is not None and hasattr(decoder, "alpha"):
@@ -125,6 +200,8 @@ class DACVAECodec:
         return cls(
             model=model,
             sample_rate=int(model.sample_rate),
+            decode_sample_rate=int(getattr(model.decoder, "sample_rate", model.sample_rate)),
+            decode_hop_length=int(getattr(model.decoder, "samples_per_frame", model.hop_length)),
             latent_dim=int(z.shape[1]),
             device=torch.device(device),
             dtype=model_dtype,
@@ -282,7 +359,9 @@ class DACVAECodec:
         """
         if latent.ndim != 3:
             raise ValueError(f"Expected latent ndim=3, got shape={tuple(latent.shape)}")
-        z = latent.transpose(1, 2).contiguous().to(self.device, dtype=self.dtype)  # (B, D, T)
+        # The decoder's precision: a fast decoder stays in float32 in a bf16 codec.
+        dtype = next(self.model.decoder.parameters()).dtype
+        z = latent.transpose(1, 2).contiguous().to(self.device, dtype=dtype)  # (B, D, T)
         return self.model.decode(z)
 
     def encode_file(self, path: str | Path) -> torch.Tensor:
