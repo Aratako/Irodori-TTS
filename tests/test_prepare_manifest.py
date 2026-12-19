@@ -1,14 +1,16 @@
 """prepare_manifest.py: overlong clips are skipped whole, captions are optional but must be
-well formed, tags are kept.
+well formed, tags are kept, and row failures are reported with their exception.
 """
 
+import io
 import unittest
+from contextlib import redirect_stderr
 from types import SimpleNamespace
 
 import torch
 
 from irodori_tts.text_normalization import normalize_text
-from prepare_manifest import _INVALID_CAPTIONS, _prepare_example
+from prepare_manifest import _INVALID_CAPTIONS, _ErrorReporter, _format_exception, _prepare_example
 
 
 class PrepareManifestTests(unittest.TestCase):
@@ -118,3 +120,41 @@ class PrepareManifestTests(unittest.TestCase):
                 self.assertEqual(result.status, "ok", result.error)
                 expected = normalize_text(text, preserve_tags=True) if enabled else text
                 self.assertEqual(result.text, expected)
+
+    def test_row_failures_name_the_exception(self):
+        self.assertEqual(_format_exception(ValueError("bad audio")), "ValueError: bad audio")
+        # An exception with no message is still identified by its type.
+        self.assertEqual(_format_exception(RuntimeError()), "RuntimeError")
+        args = SimpleNamespace(
+            text_column="text",
+            audio_column="audio",
+            text_normalize=False,
+            voice_caption_column=None,
+            style_caption_column=None,
+            speaker_columns=[],
+            min_sample_rate=0,
+            max_seconds=None,
+        )
+        result = _prepare_example(3, {"text": "hi", "audio": {}}, args)
+        self.assertEqual((result.status, result.skip_reason), ("skip", "audio_decode"))
+        self.assertIn("ValueError", result.error)
+
+    def test_error_reporter_prints_first_failures_of_each_kind_only(self):
+        reporter = _ErrorReporter("[rank 0/2] ")
+        out = io.StringIO()
+        with redirect_stderr(out):
+            for idx in range(_ErrorReporter._MAX_PER_REASON + 3):
+                reporter.report(idx, "audio_decode", "RuntimeError: no FFmpeg")
+            reporter.report(-1, "dataset_iter_error", "OSError: gone")
+            reporter.report(9, "empty_text", None)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[0], "[rank 0/2] row 0: audio_decode: RuntimeError: no FFmpeg")
+        # The cap applies per reason: later audio_decode failures are not printed, the
+        # suppression is announced once, and another kind still gets through.
+        self.assertEqual(
+            sum("audio_decode: RuntimeError" in line for line in lines),
+            _ErrorReporter._MAX_PER_REASON,
+        )
+        self.assertEqual(sum("counted but not printed" in line for line in lines), 1)
+        self.assertIn("[rank 0/2] dataset: dataset_iter_error: OSError: gone", lines)
+        self.assertFalse(any("empty_text" in line for line in lines))

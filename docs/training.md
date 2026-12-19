@@ -79,9 +79,12 @@ A caption value that is present must be a list of non-empty strings. A single st
 list that holds an empty string or a non-string, stops the script with an error that names
 the row and the column; wrap single captions in a one-element list before running the
 script. Rows whose audio cannot be decoded or encoded, whose text is empty, or which a filter option
-excludes are skipped and counted. The script ends with a line of counters (`seen`,
-`written`, `skipped_*`) and a `skip breakdown` by reason. Check that `written` is what you
-expect.
+excludes are skipped and counted. The first few failures of each kind are printed to stderr
+with the row number and the exception (for example a missing FFmpeg shared library behind an
+`audio_decode` skip); later failures of the same kind are only counted, so a decoder that
+fails on every row does not flood the terminal. The script ends with a line of counters
+(`seen`, `written`, `skipped_*`) and a `skip breakdown` by reason. Check that `written` is
+what you expect.
 
 ### Manifest row format
 
