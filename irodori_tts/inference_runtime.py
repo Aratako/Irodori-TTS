@@ -632,6 +632,18 @@ class InferenceRuntime:
 
     # --------------------------------------------------------------------- 2. preparing
 
+    def _encode_conditions(
+        self, batch: dict[str, torch.Tensor], req: SamplingRequest
+    ) -> Conditions:
+        # The batch compatibility key requires identical condition availability across rows.
+        return self.model.encode_conditions(
+            batch,
+            include_prefix=False,
+            has_reference=req.speaker_kind == "reference",
+            has_voice=bool((req.voice_caption or "").strip()),
+            has_style=bool((req.style_caption or "").strip()),
+        )
+
     def _prepare_requests(
         self, plans: Sequence[RequestPlan], *, include_untagged_text: bool, log_fn: LogFn
     ) -> Conditions | None:
@@ -661,7 +673,7 @@ class InferenceRuntime:
             batch = plan.condition_batch
             if new_text is not None:
                 batch = {**batch, "text_ids": new_text[0], "text_mask": new_text[1]}
-            conditions = self.model.encode_conditions(batch, include_prefix=False)
+            conditions = self._encode_conditions(batch, plan.req)
             log_frames = self.model.duration_log_frames(conditions, batch["text_ids"])
             predicted_frames = torch.expm1(log_frames).float().mean().item()
             plan.target_frames, plan.target_samples = self._predicted_target_length(
@@ -926,11 +938,14 @@ class InferenceRuntime:
             for key in first.condition_batch
         }
         self._use_weights("model")
+        if conditions is None:
+            conditions = self._encode_conditions(batch, first.req)
         latents = generate_latents(
             self.model,
             batch,
             [plan.target_frames for plan in plans for _ in range(plan.num_candidates)],
             conditions=conditions,
+            has_history=any(len(plan.history_latent) for plan in plans),
             max_prefix_frames=self.defaults.max_prefix_frames,
             max_clip_frames=self.defaults.max_clip_frames,
             num_steps=first.num_steps,

@@ -47,6 +47,7 @@ def generate_latents(
     total_frames: int | Sequence[int],
     *,
     conditions: Conditions | None = None,
+    has_history: bool = True,
     seed: int | Sequence[int] = 0,
     num_steps: int = 40,
     max_prefix_frames: int = SamplingConfig.max_prefix_frames,
@@ -74,7 +75,8 @@ def generate_latents(
     whose text is dropped gets no tag branch.
 
     When supplied, ``conditions`` holds the same batch encoded without the prefix,
-    before condition dropout. The sampler still crops the prefix to fit each target.
+    before condition dropout. The runtime sets ``has_history=False`` only for batches
+    without continuation audio, which already have a masked placeholder prefix.
 
     Returns latents (B, max(total_frames), latent_dim), zero beyond each row's length.
     """
@@ -116,20 +118,21 @@ def generate_latents(
             text[tag_rows], text_mask[tag_rows] = state, mask
             untagged = (text, text_mask)
 
-        histories = _crop_histories(
-            batch, lengths, max_prefix_frames=max_prefix_frames, max_clip_frames=max_clip_frames
-        )
-        history, history_mask = pad_latents(histories)
-        prefix, prefix_mask, prefix_positions, target_start = model.encode_prefix(
-            history.to(device), history_mask.to(device)
-        )
-        conditions = replace(
-            conditions,
-            prefix=prefix,
-            prefix_mask=prefix_mask,
-            prefix_positions=prefix_positions,
-            target_start=target_start,
-        )
+        if has_history:
+            histories = _crop_histories(
+                batch, lengths, max_prefix_frames=max_prefix_frames, max_clip_frames=max_clip_frames
+            )
+            history, history_mask = pad_latents(histories)
+            prefix, prefix_mask, prefix_positions, target_start = model.encode_prefix(
+                history.to(device), history_mask.to(device)
+            )
+            conditions = replace(
+                conditions,
+                prefix=prefix,
+                prefix_mask=prefix_mask,
+                prefix_positions=prefix_positions,
+                target_start=target_start,
+            )
 
         width = max(lengths)
         latent_mask = (

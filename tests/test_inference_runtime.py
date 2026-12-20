@@ -317,6 +317,41 @@ class RuntimeTests(unittest.TestCase):
                 fixed = runtime.synthesize(replace(req, seconds=seconds))
                 torch.testing.assert_close(automatic.audio, fixed.audio, rtol=0, atol=0)
 
+    def test_absent_conditions_keep_their_masked_shape_without_running_encoders(self):
+        runtime = self._runtime()
+        req = SamplingRequest(
+            text="plain speech", seconds=0.8, num_steps=1, seed=11, trim_tail=False
+        )
+        model = runtime.model
+        with (
+            patch.object(model, "encode_prefix", wraps=model.encode_prefix) as prefix,
+            patch.object(
+                model.speaker_encoder, "forward", wraps=model.speaker_encoder.forward
+            ) as speaker,
+            patch.object(
+                model.pretrained_caption_backbone,
+                "forward",
+                wraps=model.pretrained_caption_backbone.forward,
+            ) as caption,
+            patch(
+                "irodori_tts.inference_runtime.generate_latents", wraps=generate_latents
+            ) as sample,
+        ):
+            out = runtime.synthesize(req)
+        prefix.assert_not_called()
+        speaker.assert_not_called()
+        caption.assert_not_called()
+        self.assertEqual(out.audio.shape, (1, 40))
+        inputs = sample.call_args.args[1]
+        actual = sample.call_args.kwargs["conditions"]
+        with torch.inference_mode():
+            expected = model.encode_conditions(inputs)
+        for name in ("voice", "style", "speaker", "prefix"):
+            torch.testing.assert_close(getattr(actual, name), getattr(expected, name))
+            self.assertTrue(
+                torch.equal(getattr(actual, name + "_mask"), getattr(expected, name + "_mask"))
+            )
+
     def test_continuation_and_duration_inputs_of_a_request(self):
         runtime = self._runtime()
         # Force 25 frames; inspect that the predictor is called on the additional
