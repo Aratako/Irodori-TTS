@@ -438,7 +438,7 @@ reports that in the result's `messages`.
 | `context_kv_cache` | `--context-kv-cache` / `--no-context-kv-cache` | `True` | Project the condition keys and values once and reuse them at every step. |
 | `rf_cuda_graph` | `--rf-cuda-graph` / `--no-rf-cuda-graph` | `True` | Reuse [CUDA graphs](inference.md#cuda-graphs) for RF inference on supported NVIDIA GPUs. |
 | `mf_cuda_graph` | `--mf-cuda-graph` / `--no-mf-cuda-graph` | `True` | Reuse [CUDA graphs](inference.md#cuda-graphs) for MeanFlow inference on supported NVIDIA GPUs. |
-| `t_schedule_mode` | `--t-schedule-mode` | `linear` | RF time schedule: `linear`, or `sway` (Sway Sampling). |
+| `t_schedule_mode` | `--t-schedule-mode` | `linear` | RF time schedule. Choose `linear`, `nonuniform` (requires 24 steps), or `sway` (Sway Sampling). |
 | `sway_coeff` | `--sway-coeff` | `-1.0` | Sway Sampling coefficient; negative values spend more steps near the noise end. |
 | `truncation_factor` | `--truncation-factor` | `None` | Multiply the initial noise by this factor. `None` leaves it unscaled. |
 | `rescale_k` | `--rescale-k` | `None` | Temporal score rescaling, parameter k. Set together with `rescale_sigma`. |

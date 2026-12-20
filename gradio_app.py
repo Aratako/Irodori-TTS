@@ -932,7 +932,10 @@ def _build_rf_section(c: dict[str, Any], w: dict[str, Any]) -> None:
             c["cfg_min_t_tag"] = flow_time("cfg_min_t_tag", "Tag guidance from t")
         with gr.Row():
             c["t_schedule_mode"] = gr.Dropdown(
-                label="Time schedule", choices=["linear", "sway"], value=d["t_schedule_mode"]
+                label="Time schedule",
+                info="Set Sampling steps to 24 for nonuniform.",
+                choices=["linear", "nonuniform", "sway"],
+                value=d["t_schedule_mode"],
             )
             c["sway_coeff"] = gr.Slider(
                 label="Sway coefficient",

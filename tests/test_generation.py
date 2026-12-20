@@ -13,7 +13,7 @@ from irodori_tts.generation import generate_latents
 from irodori_tts.guidance import DEFAULT_TAG_SCALE, CfgGuidance
 from irodori_tts.layers import half_rotary
 from irodori_tts.model import JointAttention, TextToLatentRFDiT
-from irodori_tts.rf import sample_euler_rf_cfg
+from irodori_tts.rf import _time_schedule, sample_euler_rf_cfg
 from irodori_tts.velocity_graphs import VelocityGraphs
 from tests.support import batch, make_nonzero, tiny_config, tiny_model
 from tests.test_codec import tiny_decoder
@@ -31,6 +31,17 @@ class GuidanceTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(2)
         torch.manual_seed(17)
+
+    def test_nonuniform_rf_schedule_preserves_the_guidance_boundaries(self):
+        device = torch.device("cpu")
+        full = _time_schedule(40, "linear", -1.0, device)
+        fast = _time_schedule(24, "nonuniform", -1.0, device)
+        indices = [*range(15), 17, 20, 23, 26, 29, 32, 35, 38, 39, 40]
+        torch.testing.assert_close(fast, full[indices], atol=0, rtol=0)
+        self.assertEqual(int((fast >= 0.7).sum()), 12)
+        self.assertEqual(int((fast >= 0.5).sum()), 16)
+        with self.assertRaisesRegex(ValueError, "num_steps=24"):
+            _time_schedule(40, "nonuniform", -1.0, device)
 
     @requires_graphs
     @torch.inference_mode()

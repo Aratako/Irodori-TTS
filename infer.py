@@ -297,8 +297,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add(
         sampling,
         "t_schedule_mode",
-        choices=["linear", "sway"],
-        help="Timestep schedule for RF Euler sampling.",
+        choices=["linear", "nonuniform", "sway"],
+        help="RF Euler time schedule. Use nonuniform with --num-steps 24.",
     )
     _add(
         sampling,

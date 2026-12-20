@@ -143,6 +143,13 @@ def _time_schedule(
         raise ValueError(f"sway_coeff must be finite, got {sway_coeff!r}.")
     if mode_norm == "linear":
         u = torch.linspace(0.0, 1.0, num_steps + 1, device=device)
+    elif mode_norm == "nonuniform":
+        if num_steps != 24:
+            raise ValueError("t_schedule_mode='nonuniform' requires num_steps=24.")
+        # Keep the first 14 and last two intervals of the 40-step grid. Combining
+        # triples in between still lands on the default CFG boundary at index 20.
+        grid = torch.linspace(0.0, 1.0, 41, device=device)
+        u = torch.cat((grid[:14], grid[14:38:3], grid[38:]))
     elif mode_norm == "sway":
         # F5-TTS-style Sway Sampling. Negative sway_coeff densifies the noise
         # side of the schedule (early steps); positive densifies the data side.
@@ -150,7 +157,9 @@ def _time_schedule(
         u = u + sway_coeff_value * (torch.cos(0.5 * math.pi * u) + u - 1.0)
         u = u.clamp(0.0, 1.0)
     else:
-        raise ValueError(f"Unsupported t_schedule_mode={mode!r}. Expected 'linear' or 'sway'.")
+        raise ValueError(
+            f"Unsupported t_schedule_mode={mode!r}. Expected 'linear', 'nonuniform' or 'sway'."
+        )
     t_schedule = (1.0 - u) * _INITIAL_T
     if not bool(torch.all(t_schedule[:-1] > t_schedule[1:]).item()):
         raise ValueError("t_schedule must be strictly decreasing; adjust num_steps or sway_coeff.")

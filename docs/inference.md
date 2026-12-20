@@ -429,6 +429,13 @@ other.
 `--num-steps` (default 40) trades speed for quality. Fewer steps are faster; more steps
 rarely help beyond the default.
 
+For RF, use `--num-steps 24 --t-schedule-mode nonuniform` to try the 24 Euler updates
+used by SGLang-Omni on NVIDIA GPUs. This keeps the first 14 and last two intervals
+of the 40-step grid and covers the middle 24 intervals in eight larger steps. It spends
+more updates on early guidance than `--num-steps 24` alone, which uses uniform spacing.
+The voice and pronunciation can change even with the same seed. To return to the
+default, omit both options. MeanFlow uses its own schedule.
+
 ## Length and speed
 
 - By default the Duration Predictor sets the output length from the text, the tags, the
