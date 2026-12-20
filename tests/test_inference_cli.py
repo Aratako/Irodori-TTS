@@ -64,6 +64,7 @@ class InferCliTests(unittest.TestCase):
         key, request = self.run_cli()
         self.assertTrue(request.rf_cuda_graph)
         self.assertTrue(request.mf_cuda_graph)
+        self.assertTrue(request.split_long_text)
         self.assertIs(key.split_rare_tokens, False)
         defaults = SamplingRequest(text="hi")
         for name in (
@@ -146,6 +147,7 @@ class InferCliTests(unittest.TestCase):
     def test_options_reach_the_field_of_the_same_name(self):
         key, request = self.run_cli(
             "--rf-cuda-graph",
+            "--no-split-long-text",
             "--voice-caption",
             "low",
             "--max-seconds",
@@ -162,6 +164,7 @@ class InferCliTests(unittest.TestCase):
         self.assertEqual(request.text, "hi")
         self.assertEqual(request.voice_caption, "low")
         self.assertTrue(request.rf_cuda_graph)
+        self.assertFalse(request.split_long_text)
         self.assertEqual(request.max_seconds, 12.5)
         self.assertIsNone(request.ref_normalize_db)
         self.assertIs(request.ref_ensure_max, False)

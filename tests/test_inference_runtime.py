@@ -301,6 +301,111 @@ class RuntimeTests(unittest.TestCase):
         )
         return runtime
 
+    def test_long_reference_text_matches_joined_batches_and_preserves_short_rows(self):
+        for flow in ("rf_velocity", "meanflow"):
+            runtime = self._runtime(flow_parameterization=flow)
+            runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+                c.text_mask.sum(1).float() * 4
+            )
+            sentences = ["one " * 29 + word + "." for word in ("red", "tan", "end")]
+            req = SamplingRequest(
+                text=" ".join(sentences), ref_wav="ref", seed=7, num_steps=1, trim_tail=False
+            )
+            short = replace(req, text="short", seconds=0.5)
+            calls = []
+            a, long, b = runtime.synthesize_batch(
+                [short, req, short], step_callback=lambda i, n, calls=calls: calls.append((i, n))
+            )
+            torch.testing.assert_close(a.audio, b.audio)
+            self.assertEqual(a.audio.shape[-1], 25)
+            self.assertEqual(calls, [(0, 1), (1, 1)] * 2)
+            pieces = runtime.synthesize_batch(
+                [replace(req, text=t, seed=7 + i) for i, t in enumerate(sentences)]
+            )
+            pause = torch.zeros(1, 15)
+            expected = torch.cat(
+                [pieces[0].audio, pause, pieces[1].audio, pause, pieces[2].audio], 1
+            )
+            torch.testing.assert_close(long.audio, expected, rtol=0, atol=0)
+            self.assertEqual(runtime.predict_seconds(req), expected.shape[-1] / 50)
+            self.assertEqual(long.used_seed, 7)
+            self.assertTrue(any("3 chunks" in m for m in long.messages))
+            for options in ({"split_long_text": False}, {"seconds": 12}, {"max_seconds": 8}):
+                self.assertEqual(runtime.synthesize(replace(req, **options)).audio.shape[-1], 400)
+
+    def test_long_voice_uses_first_latents_per_candidate_and_keeps_style(self):
+        runtime = self._runtime()
+        runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+            c.text_mask.sum(1).float() * 4
+        )
+        req = SamplingRequest(
+            text=("one " * 29 + "end. ") * 3,
+            voice_caption="bright",
+            style_caption="warm",
+            num_candidates=2,
+            num_steps=1,
+            seed=3,
+            trim_tail=False,
+        )
+        calls = []
+
+        def generate(model, inputs, lengths, **options):
+            result = generate_latents(model, inputs, lengths, **options)
+            calls.append((inputs, options, result))
+            return result
+
+        with patch("irodori_tts.inference_runtime.generate_latents", side_effect=generate):
+            result = runtime.synthesize(req)
+        self.assertEqual(len(result.audios), 2)
+        self.assertEqual([r.shape[-1] for r in result.audios], [750, 750])
+        self.assertEqual(len(calls), 2)
+        first, rest = calls
+        self.assertEqual(rest[1]["seed"], [4, 100004, 5, 100005])
+        self.assertTrue(first[0]["voice_mask"].any())
+        self.assertFalse(rest[0]["voice_mask"].any())
+        self.assertTrue(rest[0]["style_mask"].any())
+        self.assertTrue(rest[0]["ref_mask"].any(1).all())
+        self.assertGreater(rest[1]["guidance"].scale_speaker, 0)
+        torch.testing.assert_close(rest[0]["ref_latent"], first[2].repeat(2, 1, 1))
+
+    def test_overflow_retries_smaller_chunks_without_relaxing_caption_limits(self):
+        runtime = self._runtime()
+        runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+            c.text_mask.sum(1).float() * 15
+        )
+        req = SamplingRequest(
+            text="one two three four five six seven eight",
+            max_text_len=2,
+            num_steps=1,
+            seed=2,
+            trim_tail=False,
+        )
+        short = replace(req, text="one")
+        a, b = runtime.synthesize_batch([req, short])
+        self.assertGreater(a.audio.shape[-1], 8 * 15 * 2)
+        self.assertEqual(b.audio.shape[-1], 30)
+        with self.assertRaisesRegex(ValueError, "tokens outside"):
+            runtime.synthesize(replace(req, split_long_text=False))
+        with self.assertRaisesRegex(ValueError, "style"):
+            runtime.synthesize(replace(req, style_caption="many words", max_style_len=1))
+        with self.assertRaisesRegex(ValueError, "tag"):
+            runtime.synthesize(replace(req, text="<slow>one two three</slow>"))
+        with patch("irodori_tts.inference_runtime.MAX_TEXT_CHUNKS", 2):
+            with self.assertRaisesRegex(ValueError, "2 chunks"):
+                runtime.synthesize(req)
+
+    def test_automatic_split_checks_scaled_frames_and_never_generates_for_prediction(self):
+        runtime = self._runtime()
+        runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+            c.text_mask.sum(1).float() * 25
+        )
+        req = SamplingRequest(text="one two three four five six seven eight", seed=2, num_steps=1)
+        with patch("irodori_tts.inference_runtime.generate_latents") as sample:
+            self.assertEqual(runtime.predict_seconds(req), 8.0)
+            self.assertGreater(runtime.predict_seconds(replace(req, duration_scale=1.1)), 8.0)
+            self.assertEqual(runtime.predict_seconds(replace(req, seconds=9.0)), 8.0)
+            sample.assert_not_called()
+
     def test_automatic_duration_reuses_the_transcript_and_encoded_conditions(self):
         for flow in ("rf_velocity", "meanflow"):
             with self.subTest(flow=flow):

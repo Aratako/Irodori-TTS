@@ -127,6 +127,9 @@ class SamplingRequest:
     rf_cuda_graph: bool = True
     mf_cuda_graph: bool = True
 
+    # Split only automatic, unbounded utterances that exceed a single pass.
+    split_long_text: bool = True
+
     @property
     def speaker_kind(self) -> str:
         """Where the speaker condition comes from: ``"embed"`` (a Speaker Inversion
@@ -336,6 +339,17 @@ class RequestPlan:
     history_latent: torch.Tensor | None = None
     target_frames: int = 0
     target_samples: int = 0
+    chunks: list[str] | None = None
+    reference: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    @property
+    def can_split(self) -> bool:
+        return (
+            self.req.split_long_text
+            and self.manual_seconds is None
+            and self.req.max_seconds is None
+            and not self.req.original_text
+        )
 
 
 def check_condition_inputs(req: SamplingRequest) -> None:
@@ -391,8 +405,8 @@ def resolve_duration_bounds(
 ) -> tuple[float | None, float, float, float]:
     """``(manual_seconds, duration_scale, min_seconds, max_seconds)`` of a request.
 
-    Generation is one pass, so ``max_seconds`` never exceeds ``clip_seconds``, the length
-    of a training clip.
+    These bounds apply to one pass. The runtime checks whether automatic speech
+    needs several passes before applying the clip limit.
     """
     manual_seconds = None if req.seconds is None else float(req.seconds)
     if manual_seconds is not None and (not math.isfinite(manual_seconds) or manual_seconds <= 0):

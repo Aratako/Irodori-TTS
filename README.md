@@ -36,7 +36,7 @@ For continuous batching on NVIDIA GPUs, see [Serving with SGLang-Omni](#serving-
   recording and its transcript.
 - **Automatic duration**: a Duration Predictor estimates the length of the output from the
   text and the conditions; it can be scaled or overridden.
-- **Up to 60 seconds per generation**, in a single pass.
+- **Long text** — synthesize up to 60 seconds per pass and automatically join longer readings.
 - **MeanFlow**: a distilled variant of the model generates in a few sampling steps.
 - **Fine-tuning**: full fine-tuning, LoRA adapters (PEFT), and Speaker Inversion, which
   learns a reusable speaker embedding for one voice.
@@ -109,9 +109,8 @@ that the environment is not re-synced without the selected backend.
 
 For [CUDA graph inference](docs/inference.md#cuda-graphs) on Windows x64 with an
 Ampere or newer GPU, choose `cu132` with a compatible NVIDIA driver. It installs
-PyTorch 2.15, TorchAudio 2.11.1 and the community [Triton for Windows](https://github.com/woct0rdho/triton-windows)
-package. The PyTorch wheel includes the FlashAttention 2 kernels. No separate
-`flash-attn` build is required. The `cu128` extra keeps PyTorch 2.10.
+PyTorch 2.15 and TorchAudio 2.11.1. PyTorch includes FlashAttention 2, so you do
+not need to build `flash-attn` separately. The `cu128` extra keeps PyTorch 2.10.
 
 The `rocm` extra includes `pytorch-triton-rocm` because `triton-rocm` alone does not provide
 `triton.language` for the `transformers` to `torch._dynamo` import path.
@@ -261,12 +260,12 @@ only the most recent part of the existing audio is given to the model, while
 
 ### Output length
 
-Without `--seconds`, the Duration Predictor sets the length; `--duration-scale` multiplies
-its estimate (above 1 for slower speech). `--seconds` sets the length directly. One
-generation is at most as long as a training clip, 60 seconds for the released
-configuration; `--max-seconds` can lower that bound. `--predict-seconds` prints the length
-that would be generated for the given inputs and exits without generating, which helps to
-fit a text to a target length.
+In automatic mode, pass the entire text as usual. If it exceeds the text token limit
+or the predicted duration exceeds one pass (60 seconds for the released models),
+the runtime [splits the text and joins the audio](docs/inference.md#long-text).
+Use `--duration-scale` to change the pace and `--predict-seconds` to estimate the length.
+To keep a single pass, use `--no-split-long-text`. A manual duration (`--seconds`),
+an explicit cap (`--max-seconds`) or a continuation also keeps the single-pass limit.
 
 ### Agent skill
 

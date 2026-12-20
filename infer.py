@@ -253,6 +253,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add(continuation, "continuation_latent")
 
     length = parser.add_argument_group("length")
+    _add_flag(
+        length,
+        "split_long_text",
+        help="Automatically split text that exceeds one pass in automatic duration mode.",
+    )
     _add(
         length,
         "seconds",
@@ -266,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
         length,
         "max_seconds",
         type=float,
-        help="Upper bound for generated audio (default and maximum: the training clip length).",
+        help="Bound the output to one pass of at most this many seconds.",
     )
     _add(
         length,

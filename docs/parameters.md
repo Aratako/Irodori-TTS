@@ -190,7 +190,7 @@ is not given leaves the config value unchanged. Boolean options come in pairs (`
 
 | Key | Option | Default | Description |
 | --- | --- | --- | --- |
-| `max_text_len` | `--max-text-len` | `1024` | Token limit of a text. A longer text is an error in training and at inference; nothing is truncated. The limit is stored in the checkpoint and is the default at inference. |
+| `max_text_len` | `--max-text-len` | `1024` | Text token limit stored in the checkpoint. Longer training texts are errors. At inference the limit applies to each pass. |
 | `max_voice_len` | - | `256` | Token limit of a Voice caption, including its `Voice: ` prefix. |
 | `max_style_len` | - | `256` | Token limit of a Style caption, including its `Style: ` prefix. |
 | `special_token_init` | - | `null` | For RF training that appends control tokens the starting weights do not have: for each new token, the existing vocabulary tokens whose embedding rows are averaged to initialize it. Tokens without an entry start at the mean of all rows. Every listed name must be a single token of the base vocabulary. |
@@ -393,7 +393,7 @@ reports that in the result's `messages`.
 | `text` | `--text` | (required) | Required. The text to speak, with optional tags. For a continuation it is only the new part. |
 | `voice_caption` | `--voice-caption` | `None` | Voice caption: a description of the speaker. It is a speaker source and cannot be combined with reference audio or a Speaker Inversion embedding. An exported MeanFlow checkpoint (`.safetensors`) does not accept it; a MeanFlow training checkpoint (`.pt`) accepts it only if it was distilled with `voice_condition_dropout` below 1. |
 | `style_caption` | `--style-caption` | `None` | Style caption: a description of the delivery. It can be combined with any speaker source. |
-| `max_text_len` | `--max-text-len` | `None` | Token limit of the text (for a continuation: original plus new text). `None` uses the limit stored in the checkpoint. A longer text is an error. |
+| `max_text_len` | `--max-text-len` | `None` | Text tokens per pass, including the original transcript for a continuation. Defaults to the checkpoint limit. Longer input must be split. |
 | `max_voice_len` | `--max-voice-len` | `None` | Token limit of the Voice caption; `None` uses the checkpoint's. |
 | `max_style_len` | `--max-style-len` | `None` | Token limit of the Style caption; `None` uses the checkpoint's. |
 | `lora_adapter` | `--lora-adapter` | `None` | A LoRA adapter directory to apply at run time, without merging. `None` (or `none`, `off`, `base`, ...) runs the base model. |
@@ -426,7 +426,8 @@ reports that in the result's `messages`.
 | `seconds` | `--seconds` | `None` | Length of the generated audio. `None` lets the Duration Predictor decide; a checkpoint without one requires it. |
 | `duration_scale` | `--duration-scale` | `1.0` | Multiplier of the predicted length (above 1 is slower speech). Not applied to a manual `seconds`. |
 | `min_seconds` | - | `0.5` | Lower bound of the generated length. It has no command-line option. |
-| `max_seconds` | `--max-seconds` | `None` | Upper bound of the generated length. `None`, and the maximum, is the training clip length (60 s in the provided recipe). A continuation is limited further so that some preceding audio fits (59 s with the default `sampling` section). |
+| `max_seconds` | `--max-seconds` | `None` | An explicit bound keeps generation within one pass (up to 60 s for v5). A continuation reserves room for history (59 s by default). |
+| `split_long_text` | `--split-long-text` / `--no-split-long-text` | `True` | [Split overlong transcripts](inference.md#long-text) and return one waveform per candidate. Applies to automatic length without an explicit cap or continuation. |
 
 ### `SamplingRequest`: sampling
 
@@ -434,7 +435,7 @@ reports that in the result's `messages`.
 | --- | --- | --- | --- |
 | `num_steps` | `--num-steps` | `None` | With the default schedule, RF uses 24 steps on NVIDIA and 40 elsewhere. MeanFlow uses 4. |
 | `seed` | `--seed` | `None` | Seed of the initial noise; `None` draws a random one (reported as `used_seed`). Candidate `i` uses `seed + 100000 * i`. |
-| `num_candidates` | `--num-candidates` | `1` | Number of candidates generated in one batched pass. |
+| `num_candidates` | `--num-candidates` | `1` | Number of complete recordings to generate. |
 | `context_kv_cache` | `--context-kv-cache` / `--no-context-kv-cache` | `True` | Project the condition keys and values once and reuse them at every step. |
 | `rf_cuda_graph` | `--rf-cuda-graph` / `--no-rf-cuda-graph` | `True` | Reuse [CUDA graphs](inference.md#cuda-graphs) for RF inference on supported NVIDIA GPUs. |
 | `mf_cuda_graph` | `--mf-cuda-graph` / `--no-mf-cuda-graph` | `True` | Reuse [CUDA graphs](inference.md#cuda-graphs) for MeanFlow inference on supported NVIDIA GPUs. |
@@ -491,7 +492,8 @@ per request.
 
 ### Batching several requests
 
-`synthesize_batch` runs several requests through one sampler pass. Requests can share a
+`synthesize_batch` batches the requests that fit one pass and schedules longer readings
+in separate groups of chunks. Results preserve request order. Requests can share a
 batch when `batch_compatibility_key(request)` returns equal keys: they must agree on the
 adapter, the step count, all guidance and sampler settings, the kind of speaker source and
 on whether a Voice caption and a Style caption are present. Text, captions, reference,

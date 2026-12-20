@@ -275,6 +275,7 @@ class GradioAppTests(unittest.TestCase):
 
     def test_sampling_controls_reach_the_request(self):
         changed = {
+            "split_long_text": False,
             "rf_cuda_graph": False,
             "num_steps": 12,
             "num_candidates": 3,

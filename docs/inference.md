@@ -32,6 +32,7 @@ The examples use `infer.py`. The Gradio web UI (`gradio_app.py`) and the Python 
 - [Reference audio](#reference-audio)
 - [Guidance: how strongly each input acts](#guidance-how-strongly-each-input-acts)
 - [Length and speed](#length-and-speed)
+  - [Long text](#long-text)
 - [Fast decoder](#fast-decoder)
 - [MeanFlow model](#meanflow-model)
 - [When the result is not what you wanted](#when-the-result-is-not-what-you-wanted)
@@ -461,11 +462,35 @@ Disabling graph replay does not change the schedule. MeanFlow keeps its four ste
   `seconds`. Batch composition can affect rounding, especially in BF16. A difference of
   one frame changes the duration by 40 ms and can also change the generated voice.
   Set `seconds` when you need a fixed duration.
-- One generation is at most as long as a training clip, 60 seconds for the released model.
-  Split longer texts at sentence boundaries, and
-  use [continuation](#continuation) to keep the pieces coherent.
-- `--num-candidates N` generates several candidates in one pass; `--seed` reproduces a
-  result.
+- `--num-candidates N` generates several candidates. Use `--seed` to reproduce a result.
+
+### Long text
+
+Pass the whole text to `--text`, `SamplingRequest(text=...)` or Gradio with automatic
+length. RF and MeanFlow keep the text together when it fits. If the transcript exceeds
+the token limit or the scaled prediction exceeds the checkpoint window (60 seconds
+for v5), the runtime returns one joined waveform per candidate.
+
+The runtime prefers sentence boundaries outside quotes, then shorter phrases and
+word boundaries. It targets 100 spoken characters per chunk, fewer for slower speech.
+It keeps bracketed annotations and scoped tags together. A chunk that still exceeds
+the window is split again. Shorten a tagged span that cannot fit on its own.
+The limit is 512 chunks per request.
+
+Chunks share the supplied voice reference and Style caption. Without a reference,
+the first chunk establishes each candidate's voice, including a voice designed with
+a Voice caption. The remaining chunks use that candidate's first audio latents as
+their reference. Each chunk advances the seed by one. Tail trimming applies per
+chunk when enabled. A 300 ms pause separates adjacent chunks. The runtime returns
+the complete recording at once.
+
+`--predict-seconds` sums the chunk estimates and the pauses without generating audio.
+It cannot account for the first chunk's generated voice or for tail trimming.
+
+To keep the single-pass behavior, use `--no-split-long-text`,
+`SamplingRequest(..., split_long_text=False)` or uncheck **Split long text automatically**.
+Manual duration, an explicit `--max-seconds` and [continuation](#continuation) always
+use one pass. Caption token limits still apply in both modes.
 
 ### CUDA graphs
 

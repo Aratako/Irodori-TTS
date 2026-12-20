@@ -110,6 +110,7 @@ COMMON_FIELDS = (
     "style_caption",
     "lora_adapter",
     "duration_scale",
+    "split_long_text",
     "max_seconds",
     "num_steps",
     "num_candidates",
@@ -346,7 +347,7 @@ def describe_runtime(runtime: InferenceRuntime, *, loaded_now: bool) -> str:
         "Loaded." if loaded_now else "Already loaded.",
         f"checkpoint: {key.checkpoint}",
         f"model: {traits.kind}, default steps {traits.default_steps}, "
-        f"up to {traits.max_seconds:g} s per generation",
+        f"up to {traits.max_seconds:g} s per pass",
         f"devices: model {key.model_device} ({key.model_precision}), "
         f"codec {key.codec_device} ({key.codec_precision})",
         "length: "
@@ -873,6 +874,11 @@ def _build_length_section(c: dict[str, Any]) -> None:
         inputs=[c["duration_mode"]],
         outputs=[c["seconds"], c["duration_scale"]],
         api_visibility="private",
+    )
+    c["split_long_text"] = gr.Checkbox(
+        label="Split long text automatically",
+        value=REQUEST_DEFAULTS["split_long_text"],
+        info="Use automatic length and leave Max seconds blank. Continuations stay in one pass.",
     )
 
 
