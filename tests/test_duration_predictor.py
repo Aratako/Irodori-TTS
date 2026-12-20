@@ -113,6 +113,12 @@ class BracketCodeTests(unittest.TestCase):
 
 
 class LayoutTests(unittest.TestCase):
+    def test_independent_scopes_in_padded_rows(self):
+        out = layout([["<soft>", "a", "</soft>"], ["<slow>", "<soft>", "b", "</soft>", "c"]])
+        self.assertEqual(out.scope_source[1].tolist(), [-1, 0])
+        self.assertEqual(out.scope_source[5].tolist(), [3, 4])
+        self.assertEqual(out.scope_source[7].tolist(), [3, -1])
+
     def test_bracket_span_is_one_unit_and_scope_tags_are_silent(self):
         row = ["<bos>", "a", "[", "x", "x", "]", "b", "<slow>", "a", "b", "</slow>", "c"]
         out = layout([row])
