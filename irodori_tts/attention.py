@@ -2,10 +2,8 @@
 
 Boolean key-padding masks make ``F.scaled_dot_product_attention`` ineligible for
 the FlashAttention backend, so masked attention silently falls back to slower
-kernels. This module routes masked attention to FlashAttention-3 varlen kernels
-when available (Ampere+, fp16/bf16) and otherwise to SDPA with a cuDNN-first
-backend priority. BF16 diffusion graphs on Ampere, Ada and Hopper also use
-this check before building page tables for masks with holes.
+kernels. Use FA3 on Ampere through Hopper and optional FA4 on Blackwell.
+BF16 diffusion graphs also use these checks before building page tables.
 
 All helpers take tensors in (B, S, H, D) layout.
 
@@ -13,13 +11,14 @@ Invariant: key-padding masks passed here are prefix-contiguous (right padding).
 The FA3 ``seqused`` path relies on that invariant; callers must not pass masks
 with holes.
 
-Set ``IRODORI_ATTENTION_BACKEND=sdpa`` to disable the FA3 path at runtime.
+Set ``IRODORI_ATTENTION_BACKEND=sdpa`` to disable external FlashAttention kernels.
 Set ``IRODORI_SDPA_CUDNN=0`` to drop cuDNN from the SDPA priority.
 """
 
 from __future__ import annotations
 
 import os
+from functools import cache
 
 import torch
 import torch.nn.functional as F
@@ -38,13 +37,12 @@ _SDPA_PRIORITY = [
     SDPBackend.MATH,
 ]
 
-_FA3_MIN_COMPUTE_CAPABILITY = 8
-_FA3_DTYPES = (torch.float16, torch.bfloat16)
+_FLASH_DTYPES = (torch.float16, torch.bfloat16)
 
 _fa3_device_ok_cache: dict[int, bool] = {}
 
 
-def _fa3_disabled() -> bool:
+def _flash_disabled() -> bool:
     return os.environ.get("IRODORI_ATTENTION_BACKEND", "").strip().lower() == "sdpa"
 
 
@@ -77,7 +75,7 @@ def _fa3_device_ok(device: torch.device) -> bool:
     ok = _fa3_device_ok_cache.get(index)
     if ok is None:
         major, _ = torch.cuda.get_device_capability(index)
-        ok = major >= _FA3_MIN_COMPUTE_CAPABILITY and _fa3_probe(torch.device("cuda", index))
+        ok = major in (8, 9) and _fa3_probe(torch.device("cuda", index))
         _fa3_device_ok_cache[index] = ok
     return ok
 
@@ -86,10 +84,58 @@ def fa3_usable(device: torch.device, dtype: torch.dtype) -> bool:
     """Whether the FlashAttention-3 varlen kernel can run for this device and dtype."""
     return (
         _fa3_varlen_func is not None
-        and not _fa3_disabled()
-        and dtype in _FA3_DTYPES
+        and not _flash_disabled()
+        and dtype in _FLASH_DTYPES
         and _fa3_device_ok(device)
     )
+
+
+@cache
+def _load_fa4():
+    try:
+        from flash_attn.cute import flash_attn_varlen_func
+    except (ImportError, OSError, RuntimeError):
+        return None
+    return flash_attn_varlen_func
+
+
+def is_blackwell(device: torch.device) -> bool:
+    return (
+        device.type == "cuda"
+        and torch.version.cuda is not None
+        and torch.cuda.get_device_capability(device)[0] in (10, 11, 12)
+    )
+
+
+def fa2(*args, **kwargs):
+    from torch.nn.attention.varlen import varlen_attn
+
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+        return varlen_attn(*args, **kwargs)
+
+
+def fa4_usable(device: torch.device, dtype: torch.dtype) -> bool:
+    return (
+        dtype in _FLASH_DTYPES
+        and is_blackwell(device)
+        and not _flash_disabled()
+        and _load_fa4() is not None
+    )
+
+
+def fa4(q, k, v, cu_q=None, cu_k=None, max_q=None, max_k=None, **kwargs):
+    out, _ = _load_fa4()(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_k,
+        num_splits=1,
+        **kwargs,
+    )
+    return out
 
 
 def _fa3(q, k, v, cu_q, cu_k, max_q, max_k, *, seqused_q=None, seqused_k=None):
@@ -160,13 +206,36 @@ def prefix_key_mask_attention(
     q, k, v: (B, S, H, D); key_mask: (B, S) bool or None.
 
     Output matches SDPA-with-bool-mask semantics on valid rows. Padding rows
-    are zeroed on the FA3 path (SDPA leaves finite garbage there); rows whose
+    are zeroed on the FlashAttention paths (SDPA leaves finite garbage there). Rows whose
     mask is entirely False yield zeros on both paths, provided their inputs are
     zero, which the callers guarantee.
     """
     if key_mask is None:
         # No mask: the default dispatch already picks FlashAttention.
         return _sdpa(q, k, v, None)
+    if (
+        not torch.is_grad_enabled()
+        and q.shape[-1] == 64
+        and q.dtype == k.dtype == v.dtype
+        and q.dtype in _FLASH_DTYPES
+        and is_blackwell(q.device)
+        and not _flash_disabled()
+    ):
+        lengths = key_mask.sum(dim=1, dtype=torch.int32)
+        padding = ~key_mask[:, :, None, None]
+        if _load_fa4() is not None:
+            used = lengths.clamp_min(1)
+            return fa4(q, k, v, seqused_q=used, seqused_k=used).masked_fill(padding, 0)
+        if (
+            torch.backends.cuda.is_flash_attention_available()
+            and torch.backends.cuda.flash_sdp_enabled()
+        ):
+            # Split each row into two sequences in place so padding cannot affect valid keys.
+            width = q.shape[1]
+            parts = torch.stack((lengths, width - lengths), dim=1)
+            cu = F.pad(parts.flatten().cumsum(0, dtype=torch.int32), (1, 0))
+            out = fa2(q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1), cu, cu, width, width)
+            return out.view_as(q).masked_fill_(padding, 0)
     if (
         q.shape[-1] % 8 == 0
         and q.shape[-1] <= 256

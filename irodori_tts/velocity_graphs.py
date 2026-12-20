@@ -8,9 +8,8 @@ from inspect import signature
 
 import torch
 import torch.nn.functional as F
-from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from .attention import fa3_usable
+from .attention import fa2, fa3_usable, fa4, fa4_usable, is_blackwell
 from .conditions import CONDITION_NAMES, Conditions
 from .duration_units import DurationTokenLayout, build_duration_token_layout
 from .layers import half_rotary, masked_mean
@@ -54,12 +53,14 @@ def _capture(graph: torch.cuda.CUDAGraph, pool, fn, *args):
         graph.capture_end()
 
 
-def _modernbert(backbone, ids, mask, *, fa3):
+def _modernbert(backbone, ids, mask, *, paged):
     """Evaluate the resident ModernBERT layers over right-padded inference rows."""
     from .cuda_norm import bert_rope
 
     rows, width = mask.shape
-    if fa3:
+    if paged and is_blackwell(ids.device):
+        attend = fa4
+    elif paged:
         from flash_attn_interface import flash_attn_varlen_func as attend
     else:
         from torch.nn.attention.varlen import varlen_attn as attend
@@ -73,6 +74,8 @@ def _modernbert(backbone, ids, mask, *, fa3):
                 input_ids=ids, attention_mask=mask, return_dict=True
             ).last_hidden_state
             return hidden.masked_fill(~mask[..., None], 0)
+        if is_blackwell(ids.device):
+            attend = fa2
     tokens = rows * width
     take = torch.nonzero_static(mask.flatten(), size=tokens, fill_value=0).flatten()
     restore = mask.flatten().long().cumsum(0) - 1
@@ -98,7 +101,7 @@ def _modernbert(backbone, ids, mask, *, fa3):
         window = (
             backbone.config.sliding_window if layer.attention_type == "sliding_attention" else -1
         )
-        options = {"window_size": (window, window)} if fa3 or 0 <= window < width - 1 else {}
+        options = {"window_size": (window, window)} if paged or 0 <= window < width - 1 else {}
         y = attend(*qkv.unbind(1), offsets, offsets, max_length, max_length, **options)
         x = x + attn.Wo(y.flatten(1))
         x = x + layer.mlp(layer.mlp_norm(x))
@@ -150,8 +153,6 @@ class _PackedFrames:
         self.max_k = max(valid.shape[1], 64 + rows * context)
 
     def prepare_pages(self, keys, values):
-        from flash_attn_interface import get_scheduler_metadata
-
         heads, dim = keys.shape[-2:]
         n = self.take.numel()
         shape = (n + keys.numel() // (heads * dim), 1, heads, dim)
@@ -159,6 +160,11 @@ class _PackedFrames:
         self.values = values.new_empty(shape)
         self.keys[n:].copy_(keys.view(-1, 1, heads, dim))
         self.values[n:].copy_(values.view(-1, 1, heads, dim))
+        self.use_fa4 = is_blackwell(keys.device)
+        if self.use_fa4:
+            return
+        from flash_attn_interface import get_scheduler_metadata
+
         self.metadata = get_scheduler_metadata(
             len(self.counts),
             self.max_q,
@@ -173,6 +179,17 @@ class _PackedFrames:
         )
 
     def paged_attention(self, q, layer):
+        if self.use_fa4:
+            return fa4(
+                q[0],
+                self.keys,
+                self.values,
+                cu_q=self.cu_q,
+                seqused_k=self.counts,
+                page_table=self.pages[layer],
+                max_q=self.max_q,
+                max_k=self.pages.shape[-1],
+            )
         from flash_attn_interface import flash_attn_with_kvcache
 
         return flash_attn_with_kvcache(
@@ -188,13 +205,10 @@ class _PackedFrames:
         )
 
     def attend(self, q, k, v, key, value):
-        from torch.nn.attention.varlen import varlen_attn
-
         from .cuda_norm import pack_kv
 
         keys, values = pack_kv(k, v, key, value, self.kv)
-        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            return varlen_attn(q[0], keys, values, self.cu_q, self.cu_k, self.max_q, self.max_k)
+        return fa2(q[0], keys, values, self.cu_q, self.cu_k, self.max_q, self.max_k)
 
 
 class _Velocity:
@@ -346,10 +360,12 @@ class VelocityGraphs:
 
     def __init__(self, model: TextToLatentRFDiT):
         self.model = model
-        self.paged = (
-            model.dtype == torch.bfloat16
-            and torch.cuda.get_device_capability(model.device)[0] in (8, 9)
-            and fa3_usable(model.device, model.dtype)
+        self.paged = model.dtype == torch.bfloat16 and (
+            fa3_usable(model.device, model.dtype)
+            or (
+                model.cfg.model_dim // model.cfg.num_heads == 64
+                and fa4_usable(model.device, model.dtype)
+            )
         )
         self.packed = self.paged or (
             model.dtype == torch.bfloat16
@@ -507,7 +523,7 @@ class VelocityGraphs:
             m.pretrained_text_backbone.backbone,
             inputs["text_ids"],
             inputs["text_mask"],
-            fa3=self.paged,
+            paged=self.paged,
         )
         text = m.text_norm(m.text_encoder.project(text, inputs["text_mask"]))
         names = [k for k, enabled in (("voice", has_voice), ("style", has_style)) if enabled]
@@ -524,7 +540,7 @@ class VelocityGraphs:
                 m.pretrained_caption_backbone.backbone,
                 combine("_ids"),
                 combine("_mask"),
-                fa3=self.paged,
+                paged=self.paged,
             )
             captions = dict(zip(names, states.chunk(len(names)), strict=True))
 
@@ -631,11 +647,13 @@ class VelocityGraphs:
         graph.replay()
         output, log_frames = output
         # The duration predictor needs placeholders, but sampling only needs actual conditions.
-        speaker = (
-            output.speaker.shape[1]
-            if has_reference or getattr(self.model, "speaker_inversion", None) is not None
-            else 0
-        )
+        speaker = 0
+        if getattr(self.model, "speaker_inversion", None) is not None:
+            speaker = output.speaker.shape[1]
+        elif has_reference:
+            # Keep the original statistics for RF's noise guidance, including the CLS token.
+            patch = self.model.cfg.speaker_patch_size
+            speaker = 1 + (batch["ref_mask"].shape[1] + patch - 1) // patch
         voice = batch["voice_mask"].shape[1] if has_voice else 0
         style = batch["style_mask"].shape[1] if has_style else 0
         return Conditions(

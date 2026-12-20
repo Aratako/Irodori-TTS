@@ -50,34 +50,55 @@ class GuidanceTests(unittest.TestCase):
             ((8, 9), True, True),
             ((8, 6), False, False),
             ((9, 0), True, True),
+            ((10, 0), True, False),
+            ((12, 0), True, False),
         ):
             with (
                 self.subTest(capability=capability, working=working),
                 patch.dict(attention._fa3_device_ok_cache, clear=True),
                 patch.object(torch.cuda, "get_device_capability", return_value=capability),
-                patch.object(attention, "_fa3_probe", return_value=working),
+                patch.object(attention, "_fa3_probe", return_value=working) as probe,
             ):
                 usable = attention.fa3_usable(torch.device("cuda:0"), torch.bfloat16)
                 self.assertEqual(usable, expected)
+                if capability[0] not in (8, 9):
+                    probe.assert_not_called()
+
+    @requires_graphs
+    @unittest.skipUnless(torch.backends.cuda.is_flash_attention_available(), "requires FA2")
+    @torch.inference_mode()
+    def test_blackwell_sampling_uses_optional_fa4_or_torch(self):
+        model = tiny_model(model_dim=128, num_heads=2).cuda().bfloat16().eval()
+        for major in (10, 12):
+            for installed in (True, False):
+                with (
+                    self.subTest(major=major, installed=installed),
+                    patch.object(torch.cuda, "get_device_capability", return_value=(major, 0)),
+                    patch.dict(attention._fa3_device_ok_cache, clear=True),
+                    patch.object(attention, "_fa3_probe") as probe,
+                    patch.object(
+                        attention, "_load_fa4", return_value=object() if installed else None
+                    ),
+                ):
+                    graphs = VelocityGraphs(model)
+                    self.assertEqual(graphs.paged, installed)
+                    self.assertTrue(graphs.packed)
+                    probe.assert_not_called()
 
     @requires_graphs
     @torch.inference_mode()
-    def test_fa3_sampling_dispatch_on_ampere_ada_and_hopper(self):
-        model = tiny_model().cuda().bfloat16().eval()
-        for capability, usable, expected in (
-            ((8, 0), True, True),
-            ((8, 9), True, True),
-            ((8, 6), False, False),
-            ((9, 0), True, True),
-            ((10, 0), True, False),
-            ((12, 0), True, False),
-        ):
-            with (
-                self.subTest(capability=capability, usable=usable),
-                patch.object(torch.cuda, "get_device_capability", return_value=capability),
-                patch("irodori_tts.velocity_graphs.fa3_usable", return_value=usable),
-            ):
-                self.assertEqual(VelocityGraphs(model).paged, expected)
+    def test_reference_padding_does_not_change_noise_scale(self):
+        model = tiny_model().cuda().eval()
+        graphs = VelocityGraphs(model)
+        inputs = batch("cuda")
+        for width in (7, 3, 8):
+            inputs["ref_latent"] = torch.randn(2, width, model.cfg.latent_dim, device="cuda")
+            inputs["ref_mask"] = torch.ones(2, width, dtype=torch.bool, device="cuda")
+            expected = model.encode_conditions(inputs)
+            actual, _ = graphs.encode(inputs, has_reference=True, has_voice=True, has_style=True)
+            torch.testing.assert_close(actual.speaker_mask, expected.speaker_mask)
+            torch.testing.assert_close(actual.speaker.std(), expected.speaker.std())
+        self.assertEqual(len(graphs.encoders), 1)
 
     def test_nonuniform_rf_schedule_preserves_the_guidance_boundaries(self):
         device = torch.device("cpu")
@@ -192,9 +213,15 @@ class GuidanceTests(unittest.TestCase):
             changed = graphs.decode(decoder, clips, lengths)
             torch.testing.assert_close(changed[1], actual[1], atol=0, rtol=0)
 
-    @requires_fa3
+    @requires_graphs
     @torch.inference_mode()
-    def test_fa3_pages_share_context_and_keep_each_branch_mask(self):
+    def test_pages_share_context_and_keep_each_branch_mask(self):
+        device = torch.device("cuda")
+        if not (
+            attention.fa3_usable(device, torch.bfloat16)
+            or attention.fa4_usable(device, torch.bfloat16)
+        ):
+            self.skipTest("requires paged attention")
         lengths = torch.tensor([2, 11, 2, 11], device="cuda")
         mask = torch.arange(12, device="cuda")[None] < lengths[:, None]
         context = torch.rand(4, 7, device="cuda") > 0.4
@@ -225,7 +252,7 @@ class GuidanceTests(unittest.TestCase):
         with patch(
             "flash_attn_interface.flash_attn_varlen_func", wraps=attention._fa3_varlen_func
         ) as attend:
-            self._check_modernbert(fa3=True)
+            self._check_modernbert(paged=True)
         calls = {call.args[0].shape[0]: call.args for call in attend.call_args_list}
         # Short batches pay for at most one extra sequence.
         short_offsets = calls[12 * 64][3]
@@ -236,12 +263,27 @@ class GuidanceTests(unittest.TestCase):
         self.assertEqual((max_q, max_k), (512, 512))
 
     @requires_graphs
+    @torch.inference_mode()
+    def test_blackwell_prefix_and_window_attention(self):
+        device = torch.device("cuda")
+        if torch.cuda.get_device_capability()[0] not in (10, 11, 12):
+            self.skipTest("requires Blackwell")
+        if attention.fa4_usable(device, torch.bfloat16):
+            self._check_modernbert(paged=True)
+        q, k, v = torch.randn(3, 3, 64, 2, 64, device=device, dtype=torch.bfloat16)
+        mask = torch.arange(64, device=device) < torch.tensor([64, 21, 0], device=device)[:, None]
+        actual = attention.prefix_key_mask_attention(q, k, v, mask)
+        expected = attention.masked_sdpa(q.float(), k.float(), v.float(), mask[:, None, None, :])
+        torch.testing.assert_close(actual[mask].float(), expected[mask], atol=0.015, rtol=0.015)
+        self.assertTrue((actual[~mask] == 0).all())
+
+    @requires_graphs
     @unittest.skipUnless(torch.backends.cuda.is_flash_attention_available(), "requires FA2")
     @torch.inference_mode()
     def test_torch_modernbert_observes_short_and_sliding_windows(self):
-        self._check_modernbert(fa3=False)
+        self._check_modernbert(paged=False)
 
-    def _check_modernbert(self, *, fa3):
+    def _check_modernbert(self, *, paged):
         from transformers import ModernBertConfig, ModernBertModel
 
         cfg = ModernBertConfig(
@@ -268,7 +310,7 @@ class GuidanceTests(unittest.TestCase):
             valid = (
                 torch.arange(width, device="cuda") < torch.tensor(lengths, device="cuda")[:, None]
             )
-            actual = _modernbert(model, tokens, valid, fa3=fa3)
+            actual = _modernbert(model, tokens, valid, paged=paged)
             expected = model(input_ids=tokens, attention_mask=valid).last_hidden_state
             torch.testing.assert_close(actual[valid], expected[valid], atol=0.04, rtol=0.02)
             self.assertEqual(int(actual[~valid].count_nonzero()), 0)

@@ -518,6 +518,14 @@ On **Windows x64**, use `cu132` for FlashAttention 2. [PyTorch's Windows wheel f
 FlashAttention 3.0.1](https://download.pytorch.org/whl/cu128/flash-attn-3/) targets
 `sm_90a` even for its SM8x kernels, so it cannot run on Ampere or Ada GPUs.
 
+### FlashAttention 4 on Blackwell
+
+Blackwell skips FA3 and uses PyTorch FA2 by default. To try FA4 on Linux, run
+`uv pip install flash-attn-4==4.0.0b44` after syncing `cu128`, or
+`uv pip install 'flash-attn-4[cu13]==4.0.0b44'` for `cu132`. Use `uv run --no-sync`
+to keep the optional package installed. The first request can take several extra
+seconds to compile kernels.
+
 ## Fast decoder
 
 The codec turns the generated latents into a waveform. `--codec-repo` selects it, and
