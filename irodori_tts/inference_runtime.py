@@ -26,11 +26,12 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from importlib.util import find_spec
+from itertools import groupby
 from pathlib import Path
 
 import torch
 
-from .audio_io import find_flattening_point, save_wav
+from .audio_io import find_flattening_points, save_wav
 from .checkpoint import (
     InferenceDefaults,
     build_model,
@@ -770,7 +771,8 @@ class InferenceRuntime:
         """The speaker condition of every candidate: a Speaker Inversion embedding
         (``speaker_state`` / ``speaker_mask``) or a reference latent (``ref_latent`` /
         ``ref_mask``, fully masked without a speaker)."""
-        start = start_timer(self.model_device, self.codec_device)
+        devices = (self.model_device, self.codec_device) if plan.uses_speaker else ()
+        start = start_timer(*devices)
         first_new_message = len(plan.messages)
         speaker_state, speaker_mask = self._load_speaker_embedding_condition(
             req=plan.req, batch_size=plan.num_candidates, messages=plan.messages
@@ -783,7 +785,7 @@ class InferenceRuntime:
                 messages=plan.messages,
                 uses_speaker=plan.uses_speaker,
             )
-        seconds = elapsed_seconds(start, self.model_device, self.codec_device)
+        seconds = elapsed_seconds(start, *devices)
         plan.stage_timings.append(("prepare_reference", seconds))
         for msg in plan.messages[first_new_message:]:
             log_fn(msg)
@@ -825,17 +827,16 @@ class InferenceRuntime:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The request's reference audio as ``(latent (batch_size, frames, latent_dim),
         mask (batch_size, frames))`` on the model device, cut to the reference cap. Without
-        a speaker it is one masked placeholder patch."""
+        a speaker it is one masked placeholder patch collated on the CPU."""
         wav_paths, latent_paths = reference_paths(req)
         if not uses_speaker:
             frames = max(1, int(self.model_cfg.speaker_patch_size))
             return (
                 torch.zeros(
                     (batch_size, frames, self.model_cfg.latent_dim),
-                    device=self.model_device,
                     dtype=self._model_dtype,
                 ),
-                torch.zeros((batch_size, frames), dtype=torch.bool, device=self.model_device),
+                torch.zeros((batch_size, frames), dtype=torch.bool),
             )
 
         max_ref_seconds = (
@@ -901,7 +902,7 @@ class InferenceRuntime:
         self, plan: RequestPlan, include_untagged_text: bool, log_fn: LogFn
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Build the generation inputs and tokenize a continuation's new text separately."""
-        start = start_timer(self.model_device)
+        start = start_timer()
         req = plan.req
         rows = plan.num_candidates
         batch = encode_text_conditions(
@@ -920,7 +921,7 @@ class InferenceRuntime:
             new_text = encode_strict(
                 self.tokenizer, [plan.normalized_text.strip()] * rows, plan.max_text_len, "text"
             )
-        _record_stage([plan], "tokenize_text", elapsed_seconds(start, self.model_device), log_fn)
+        _record_stage([plan], "tokenize_text", elapsed_seconds(start), log_fn)
         speaker = self._load_speaker(plan, log_fn=log_fn)
         plan.history_latent, elapsed_frames = self._load_history(plan)
         if speaker["speaker_state"] is not None:
@@ -1083,10 +1084,8 @@ class InferenceRuntime:
                     z = clips.transpose(1, 2).contiguous().to(self.codec_device)
                     counts = torch.tensor(lengths, device=self.codec_device)
                     decoded = decoder.decode_frames(z, lengths=counts).cpu()
-                audios = [
-                    audio[:, : self._kept_samples(plan, clip[: plan.target_frames])]
-                    for plan, clip, audio in zip(group, clips, decoded, strict=True)
-                ]
+                keep = self._kept_samples(group, clips)
+                audios = [audio[:, :n] for audio, n in zip(decoded, keep, strict=True)]
                 _record_stage(
                     group,
                     "decode_latent",
@@ -1152,10 +1151,8 @@ class InferenceRuntime:
             decoded = iter(self._decode(plan, latents))
         else:
             decoded = (self._decode(plan, latents[i : i + 1])[0] for i in range(len(latents)))
-        return [
-            audio[:, : self._kept_samples(plan, latent)]
-            for audio, latent in zip(decoded, latents, strict=True)
-        ]
+        keep = self._kept_samples([plan] * len(latents), latents)
+        return [audio[:, :n] for audio, n in zip(decoded, keep, strict=True)]
 
     def _decode(self, plan: RequestPlan, latents: torch.Tensor) -> torch.Tensor:
         """Decode latents (B, frames, latent_dim) to audio (B, 1, samples) on the CPU."""
@@ -1180,22 +1177,30 @@ class InferenceRuntime:
         decoded = self.codec.decode_latent(torch.cat((context, latents), 1)).cpu()
         return decoded[:, :, context.shape[1] * self._hop_length :]
 
-    def _kept_samples(self, plan: RequestPlan, latent: torch.Tensor) -> int:
-        """How many samples of a candidate to keep: its target length, or less if its
-        latent (frames, latent_dim) goes flat before that."""
-        req = plan.req
-        if not bool(req.trim_tail):
-            return plan.target_samples
-        flattening_frame = find_flattening_point(
-            latent,
-            window_size=max(1, int(req.tail_window_size)),
-            std_threshold=float(req.tail_std_threshold),
-            mean_threshold=float(req.tail_mean_threshold),
-        )
-        flattening_samples = int(flattening_frame * self._hop_length)
-        if flattening_samples > 0:
-            return min(plan.target_samples, flattening_samples)
-        return plan.target_samples
+    def _kept_samples(self, plans: Sequence[RequestPlan], latents: torch.Tensor) -> list[int]:
+        """Read back the trim points once for adjacent rows with the same settings."""
+
+        def settings(plan):
+            req = plan.req
+            if req.trim_tail:
+                return (
+                    max(1, int(req.tail_window_size)),
+                    float(req.tail_std_threshold),
+                    float(req.tail_mean_threshold),
+                )
+            return None
+
+        keep = [plan.target_samples for plan in plans]
+        start = 0
+        for options, group in groupby(plans, settings):
+            stop = start + len(list(group))
+            if options is not None:
+                frames = find_flattening_points(latents[start:stop], *options)
+                for i, frame in enumerate(frames.tolist(), start):
+                    if frame > 0:
+                        keep[i] = min(keep[i], frame * self._hop_length)
+            start = stop
+        return keep
 
 
 # One runtime shared by a process, for callers that serve one model at a time.

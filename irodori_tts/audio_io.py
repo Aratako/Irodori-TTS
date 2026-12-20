@@ -64,10 +64,25 @@ def find_flattening_point(
     if total_frames <= 0 or window_size <= 0:
         return total_frames
 
-    # Read back only the first matching index, rather than synchronizing on each window.
-    padded = torch.nn.functional.pad(latent, (0, 0, 0, window_size - 1))
-    windows = padded.unfold(0, window_size, 1)
-    std, mean = torch.std_mean(windows, dim=(1, 2), correction=0)
+    return int(
+        find_flattening_points(
+            latent[None], window_size, std_threshold, mean_threshold, target_value
+        )[0]
+    )
+
+
+def find_flattening_points(
+    latents: torch.Tensor,
+    window_size: int,
+    std_threshold: float,
+    mean_threshold: float,
+    target_value: float = 0.0,
+) -> torch.Tensor:
+    """First flat window in each zero-padded row, bounded by the batch width."""
+    total_frames = latents.shape[1]
+    padded = torch.nn.functional.pad(latents, (0, 0, 0, window_size - 1))
+    windows = padded.unfold(1, window_size, 1)
+    std, mean = torch.std_mean(windows, dim=(2, 3), correction=0)
     flat = (std < std_threshold) & ((mean - target_value).abs() < mean_threshold)
-    starts = torch.arange(total_frames, device=latent.device)
-    return int(torch.where(flat, starts, total_frames).amin())
+    starts = torch.arange(total_frames, device=latents.device)
+    return torch.where(flat, starts, total_frames).amin(1)

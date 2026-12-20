@@ -153,14 +153,15 @@ def generate_latents(
             # sampler draws both, from the first row's seed.
             common["seed"] = seeds[0]
         else:
-            common["initial_noise"] = pad_latents(
+            common["initial_noise"] = torch.nn.utils.rnn.pad_sequence(
                 [
                     draw_initial_noise(
                         seeds[i], (1, n, model.cfg.latent_dim), device=device, dtype=model.dtype
                     )[0][0]
                     for i, n in enumerate(lengths)
-                ]
-            )[0]
+                ],
+                batch_first=True,
+            )
         if meanflow:
             x = sample_euler_meanflow(model, conditions, latent_mask, **common)
         else:
@@ -174,7 +175,4 @@ def generate_latents(
                 **common,
                 **dict(rf_options or {}),
             )
-        result = x.new_zeros(bsz, width, model.cfg.latent_dim)
-        for i, n in enumerate(lengths):
-            result[i, :n] = x[i, :n]
-        return result
+        return x.masked_fill(~latent_mask[..., None], 0)

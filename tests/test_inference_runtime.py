@@ -353,6 +353,24 @@ class RuntimeTests(unittest.TestCase):
                 torch.equal(getattr(actual, name + "_mask"), getattr(expected, name + "_mask"))
             )
 
+    def test_tail_trimming_groups_only_matching_requests_and_respects_row_lengths(self):
+        runtime = self._runtime()
+        req = SamplingRequest(text="one", tail_window_size=2)
+        requests = [req, req, replace(req, trim_tail=False), replace(req, tail_window_size=3), req]
+        plans = [
+            SimpleNamespace(req=r, target_samples=n)
+            for r, n in zip(requests, (12, 5, 12, 12, 9), strict=True)
+        ]
+        latents = torch.ones(5, 6, 4, dtype=torch.bfloat16)
+        latents[0, 2:4] = 0
+        latents[1, 3:] = 0
+        latents[2, 1:] = 0
+        latents[3, 1:3] = 0
+        latents[3, 4:] = 0
+        latents[4] = 0
+        for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+            self.assertEqual(runtime._kept_samples(plans, latents.to(device)), [4, 5, 12, 8, 9])
+
     def test_duration_batch_preserves_candidate_groups_and_per_request_limits(self):
         runtime = self._runtime()
         first = SamplingRequest(
