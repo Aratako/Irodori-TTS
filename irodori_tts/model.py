@@ -607,6 +607,21 @@ class TextToLatentRFDiT(nn.Module):
             style = self.style_norm(style)
         else:
             style = text.new_zeros(*batch["style_mask"].shape, self.cfg.caption_dim)
+        return self.assemble_conditions(
+            batch, text, voice, style, has_reference=has_reference, include_prefix=include_prefix
+        )
+
+    def assemble_conditions(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        text: torch.Tensor,
+        voice: torch.Tensor,
+        style: torch.Tensor,
+        *,
+        has_reference: bool,
+        include_prefix: bool,
+    ) -> Conditions:
+        """Combine the projected token states with the reference and history."""
         speaker, speaker_mask = self._encode_speaker(batch, text, has_reference=has_reference)
         if include_prefix:
             prefix, prefix_mask, prefix_positions, target_start = self.encode_prefix(

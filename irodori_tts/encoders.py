@@ -322,7 +322,10 @@ class PretrainedConditionProjector(nn.Module):
         input_ids: torch.Tensor,
         mask: torch.Tensor,
     ) -> torch.Tensor:
-        state = backbone(input_ids, mask)
+        return self.project(backbone(input_ids, mask), mask)
+
+    def project(self, state: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Project encoded tokens, including rows from a joint caption pass."""
         if (
             not torch.is_autocast_enabled(state.device.type)
             and state.dtype != self.projector.weight.dtype

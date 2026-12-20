@@ -620,5 +620,5 @@ Layers outside the selected profile are stored in bfloat16.
 
 | Variable | Effect |
 | --- | --- |
-| `IRODORI_ATTENTION_BACKEND=sdpa` | Do not use the FlashAttention-3 kernels in the two latent encoders even when the `flash_attn_interface` module is installed. |
+| `IRODORI_ATTENTION_BACKEND=sdpa` | Disable FlashAttention 3 for latent encoders and inference graphs. Set before runtime creation. |
 | `IRODORI_SDPA_CUDNN=0` | Remove cuDNN from the attention backends tried for masked attention in the latent encoders. |

@@ -14,7 +14,7 @@ from irodori_tts.guidance import DEFAULT_TAG_SCALE, CfgGuidance
 from irodori_tts.layers import half_rotary
 from irodori_tts.model import JointAttention, TextToLatentRFDiT
 from irodori_tts.rf import _time_schedule, sample_euler_rf_cfg
-from irodori_tts.velocity_graphs import VelocityGraphs
+from irodori_tts.velocity_graphs import VelocityGraphs, _modernbert, _PackedFrames
 from tests.support import batch, make_nonzero, tiny_config, tiny_model
 from tests.test_codec import tiny_decoder
 
@@ -24,6 +24,15 @@ requires_graphs = unittest.skipUnless(
     and find_spec("triton")
     and torch.cuda.get_device_capability()[0] >= 8,
     "requires NVIDIA Ampere or newer and Triton",
+)
+
+requires_fa3 = unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.version.cuda
+    and torch.cuda.get_device_capability()[0] == 9
+    and find_spec("flash_attn_3")
+    and find_spec("triton"),
+    "requires a Hopper GPU and flash-attn-3",
 )
 
 
@@ -133,6 +142,59 @@ class GuidanceTests(unittest.TestCase):
             changed = graphs.decode(decoder, clips, lengths)
             torch.testing.assert_close(changed[1], actual[1], atol=0, rtol=0)
 
+    @requires_fa3
+    @torch.inference_mode()
+    def test_fa3_pages_share_context_and_keep_each_branch_mask(self):
+        lengths = torch.tensor([2, 11, 2, 11], device="cuda")
+        mask = torch.arange(12, device="cuda")[None] < lengths[:, None]
+        context = torch.rand(4, 7, device="cuda") > 0.4
+        context[-1] = False
+        valid = torch.cat((mask, context), dim=1)
+        layout = _PackedFrames(mask, valid, 64, 2, paged_layers=2)
+        opts = {"device": "cuda", "dtype": torch.bfloat16}
+        keys, values = torch.randn(2, 2, 7, 2, 3, 64, **opts)
+        layout.prepare_pages(keys, values)
+        for layer in range(2):
+            q, k, v = torch.randn(3, 4, 12, 3, 64, **opts)
+            layout.keys[:64, 0].copy_(k.flatten(0, 1)[layout.take])
+            layout.values[:64, 0].copy_(v.flatten(0, 1)[layout.take])
+            actual = layout.paged_attention(q.flatten(0, 1)[layout.take][None], layer)
+            expected = torch.nn.functional.scaled_dot_product_attention(
+                q.float().transpose(1, 2),
+                torch.cat((k, keys[:, :, layer].repeat(2, 1, 1, 1)), 1).float().transpose(1, 2),
+                torch.cat((v, values[:, :, layer].repeat(2, 1, 1, 1)), 1).float().transpose(1, 2),
+                attn_mask=valid[:, None, None, :],
+            ).transpose(1, 2)
+            torch.testing.assert_close(
+                actual[layout.restore][mask].float(), expected[mask], atol=0.015, rtol=0.015
+            )
+
+    @requires_fa3
+    @torch.inference_mode()
+    def test_packed_modernbert_matches_padded_attention(self):
+        from transformers import ModernBertConfig, ModernBertModel
+
+        cfg = ModernBertConfig(
+            vocab_size=64,
+            hidden_size=128,
+            intermediate_size=160,
+            num_attention_heads=2,
+            num_hidden_layers=2,
+            pad_token_id=0,
+            bos_token_id=1,
+            eos_token_id=2,
+            cls_token_id=1,
+            sep_token_id=2,
+            sliding_window=8,
+        )
+        model = ModernBertModel(cfg).eval().cuda().bfloat16()
+        ids = torch.randint(1, 64, (3, 32), device="cuda")
+        mask = torch.arange(32, device="cuda") < torch.tensor([31, 12, 3], device="cuda")[:, None]
+        actual = _modernbert(model, ids, mask)
+        expected = model(input_ids=ids, attention_mask=mask).last_hidden_state
+        torch.testing.assert_close(actual[mask], expected[mask], atol=0.04, rtol=0.02)
+        self.assertEqual(int(actual[~mask].count_nonzero()), 0)
+
     @requires_graphs
     @torch.inference_mode()
     def test_bf16_graph_norms_with_partial_rotary_heads(self):
@@ -153,6 +215,13 @@ class GuidanceTests(unittest.TestCase):
         norm_rope(q, k, attn, angle.cos(), angle.sin())
         torch.testing.assert_close(q, expected_q.flatten(-2), atol=0.016, rtol=0.016)
         torch.testing.assert_close(k, expected_k.flatten(-2), atol=0.016, rtol=0.016)
+        update = torch.randn_like(x)
+        gate = torch.randn_like(shift)
+        residual = x + update * gate
+        expected = modulated_rms(residual, shift, scale, 1e-6)
+        actual = modulated_rms(x, shift, scale, 1e-6, update, gate)
+        torch.testing.assert_close(x, residual, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected)
 
     @requires_graphs
     @torch.inference_mode()

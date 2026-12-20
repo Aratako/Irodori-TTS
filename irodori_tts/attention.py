@@ -4,9 +4,8 @@ Boolean key-padding masks make ``F.scaled_dot_product_attention`` ineligible for
 the FlashAttention backend, so masked attention silently falls back to slower
 kernels. This module routes masked attention to FlashAttention-3 varlen kernels
 when available (Hopper+, fp16/bf16) and otherwise to SDPA with a cuDNN-first
-backend priority, which is markedly faster than the default dispatch for
-bool-masked inputs. The diffusion blocks do not use it: condition dropout leaves
-holes in their key masks.
+backend priority. Diffusion graphs use the same availability check and build
+separate page tables for masks with holes.
 
 All helpers take tensors in (B, S, H, D) layout.
 
@@ -168,7 +167,13 @@ def prefix_key_mask_attention(
     if key_mask is None:
         # No mask: the default dispatch already picks FlashAttention.
         return _sdpa(q, k, v, None)
-    if fa3_usable(q.device, q.dtype) and k.dtype == q.dtype and v.dtype == q.dtype:
+    if (
+        q.shape[-1] % 8 == 0
+        and q.shape[-1] <= 256
+        and fa3_usable(q.device, q.dtype)
+        and k.dtype == q.dtype
+        and v.dtype == q.dtype
+    ):
         bsz, seq_len, heads, head_dim = q.shape
         # Fully masked rows attend to position 0 instead; combined with the
         # input masking below their keys/values are zero, so the result stays

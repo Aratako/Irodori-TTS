@@ -8,6 +8,7 @@ from dataclasses import fields
 import torch
 import torch.nn.functional as F
 
+from .attention import fa3_usable
 from .conditions import CONDITION_NAMES, Conditions
 from .duration_units import DurationTokenLayout, build_duration_token_layout
 from .layers import half_rotary, masked_mean
@@ -15,7 +16,7 @@ from .lfm_decoder import DECODER_BLOCK, LFMDecoder
 from .model import TextToLatentRFDiT
 
 _CACHE_ENTRIES = 16
-_RF_CACHE_ENTRIES = 32
+_SAMPLER_CACHE_ENTRIES = 32
 
 
 def _width(size: int) -> int:
@@ -48,10 +49,47 @@ def _capture(graph: torch.cuda.CUDAGraph, pool, fn, *args):
         graph.capture_end()
 
 
+def _modernbert(backbone, ids, mask):
+    """Evaluate the resident ModernBERT layers over right-padded inference rows."""
+    from flash_attn_interface import flash_attn_varlen_func
+
+    from .cuda_norm import bert_rope
+
+    rows, width = mask.shape
+    tokens = rows * width
+    take = torch.nonzero_static(mask.flatten(), size=tokens, fill_value=0).flatten()
+    restore = mask.flatten().long().cumsum(0) - 1
+    x = backbone.embeddings(input_ids=ids.flatten()[take][None])[0]
+    offsets = F.pad(mask.sum(1).cumsum(0, dtype=torch.int32), (1, 1))
+    offsets[-1].fill_(tokens)
+    positions = (take % width)[None]
+    rotary = {
+        kind: backbone.rotary_emb(x, positions, kind) for kind in set(backbone.config.layer_types)
+    }
+    for layer in backbone.layers:
+        attn = layer.attn
+        qkv = attn.Wqkv(layer.attn_norm(x)).view(len(x), 3, -1, attn.head_dim)
+        bert_rope(qkv, *rotary[layer.attention_type])
+        window = (
+            backbone.config.sliding_window if layer.attention_type == "sliding_attention" else -1
+        )
+        y = flash_attn_varlen_func(
+            *qkv.unbind(1),
+            offsets,
+            offsets,
+            tokens,
+            tokens,
+            window_size=(window, window),
+        )
+        x = x + attn.Wo(y.flatten(1))
+        x = x + layer.mlp(layer.mlp_norm(x))
+    return backbone.final_norm(x)[restore].view(rows, width, -1).masked_fill_(~mask[..., None], 0)
+
+
 class _PackedFrames:
     """Pack valid queries and their joint keys, keeping graph tensor sizes constant."""
 
-    def __init__(self, mask, valid, tokens, context_rows):
+    def __init__(self, mask, valid, tokens, context_rows, *, paged_layers=0, tag_rows=0):
         rows, width = mask.shape
         context = valid.shape[1] - width
         device = mask.device
@@ -61,18 +99,74 @@ class _PackedFrames:
         context_ids = torch.arange(context_rows * context, device=device).view(
             context_rows, context
         )
-        context_ids = context_ids.repeat(rows // context_rows, 1) + tokens
-        source = torch.cat((self.restore, context_ids), 1).flatten()
-        keys = tokens + rows * context
-        take_keys = torch.nonzero_static(valid.flatten(), size=keys, fill_value=0).flatten()
-        self.kv = source[take_keys]
+        context_ids = context_ids.repeat((rows - tag_rows) // context_rows, 1)
+        if tag_rows:
+            extra = torch.arange(
+                context_rows * context, (context_rows + tag_rows) * context, device=device
+            )
+            context_ids = torch.cat((context_ids, extra.view(tag_rows, context)))
+        context_ids += tokens
         # Put unused slots in a final, independent sequence. They cannot affect a real row.
         self.cu_q = F.pad(mask.sum(1).cumsum(0, dtype=torch.int32), (1, 1))
-        self.cu_k = F.pad(valid.sum(1).cumsum(0, dtype=torch.int32), (1, 1))
         self.cu_q[-1].fill_(tokens)
-        self.cu_k[-1].fill_(keys)
         self.max_q = max(width, 64)
+        source = torch.cat((self.restore, context_ids), 1)
+        if paged_layers:
+            # Frames share one scratch region. Each condition token owns one
+            # consecutive page per layer, shared by its mask-only CFG branches.
+            order = (~valid).int().argsort(dim=1, stable=True)
+            pages = source.gather(1, order).int()
+            pages = F.pad(pages, (0, 0, 0, 1))
+            layer = torch.arange(paged_layers, device=device, dtype=torch.int32)[:, None, None]
+            self.pages = torch.where(
+                pages < tokens, pages, tokens + (pages - tokens) * paged_layers + layer
+            )
+            self.counts = F.pad(valid.sum(1, dtype=torch.int32), (0, 1), value=1)
+            return
+        keys = tokens + rows * context
+        take_keys = torch.nonzero_static(valid.flatten(), size=keys, fill_value=0).flatten()
+        self.kv = source.flatten()[take_keys]
+        self.cu_k = F.pad(valid.sum(1).cumsum(0, dtype=torch.int32), (1, 1))
+        self.cu_k[-1].fill_(keys)
         self.max_k = max(valid.shape[1], 64 + rows * context)
+
+    def prepare_pages(self, keys, values):
+        from flash_attn_interface import get_scheduler_metadata
+
+        heads, dim = keys.shape[-2:]
+        n = self.take.numel()
+        shape = (n + keys.numel() // (heads * dim), 1, heads, dim)
+        self.keys = keys.new_empty(shape)
+        self.values = values.new_empty(shape)
+        self.keys[n:].copy_(keys.view(-1, 1, heads, dim))
+        self.values[n:].copy_(values.view(-1, 1, heads, dim))
+        self.metadata = get_scheduler_metadata(
+            len(self.counts),
+            self.max_q,
+            self.pages.shape[-1],
+            heads,
+            heads,
+            dim,
+            self.counts,
+            cu_seqlens_q=self.cu_q,
+            page_size=1,
+            num_splits=1,
+        )
+
+    def paged_attention(self, q, layer):
+        from flash_attn_interface import flash_attn_with_kvcache
+
+        return flash_attn_with_kvcache(
+            q[0],
+            self.keys,
+            self.values,
+            cache_seqlens=self.counts,
+            page_table=self.pages[layer],
+            cu_seqlens_q=self.cu_q,
+            max_seqlen_q=self.max_q,
+            scheduler_metadata=self.metadata,
+            num_splits=1,
+        )
 
     def attend(self, q, k, v, key, value):
         from torch.nn.attention.varlen import varlen_attn
@@ -113,6 +207,8 @@ class _Velocity:
         *,
         tokens: int,
         context_rows: int,
+        tag_rows: int,
+        paged: bool,
         project_context,
         warmup: bool,
     ) -> None:
@@ -134,7 +230,14 @@ class _Velocity:
                 self.mask.shape[1], device=self.mask.device
             )
             if tokens:
-                layout = _PackedFrames(self.mask, valid, tokens, context_rows)
+                layout = _PackedFrames(
+                    self.mask,
+                    valid,
+                    tokens,
+                    context_rows,
+                    paged_layers=len(model.blocks) if paged else 0,
+                    tag_rows=tag_rows,
+                )
                 pos = pos.flatten()[layout.take][None]
             else:
                 layout = self.x.new_zeros(valid.shape).masked_fill_(~valid, -torch.inf)[
@@ -142,23 +245,42 @@ class _Velocity:
                 ]
             inv = 10000.0 ** (-torch.arange(0, head_dim, 2, device=pos.device).float() / head_dim)
             angle = pos.float()[:, :, None] * inv
-            pairs = project_context(c, context_rows)
+            if tag_rows:
+                # Only the original rows and the final tag-drop rows have distinct states.
+                rows = torch.arange(len(self.mask), device=self.mask.device)
+                c = c.index(torch.cat((rows[:context_rows], rows[-tag_rows:])))
+            keys, values = project_context(c, context_rows + tag_rows)
+            if paged:
+                layout.prepare_pages(keys, values)
+                pairs = None
+            else:
+                pairs = list(zip(keys.unbind(2), values.unbind(2), strict=True))
             return pairs, layout, angle.cos(), angle.sin()
 
         def velocity(kv):
             pairs, layout, cos, sin = kv
             x = self.x.flatten(0, 1)[layout.take][None] if tokens else self.x
             x = model.in_proj(x)
+            update = update_gate = None
             for i, block in enumerate(model.blocks):
                 shift, scale, gate, ff_shift, ff_scale, ff_gate = self.modulation[i].unbind()
-                h = modulated_rms(x, shift, scale, block.attention_adaln.eps)
+                h = modulated_rms(x, shift, scale, block.attention_adaln.eps, update, update_gate)
                 attn = block.attention
                 shape = (*x.shape[:2], attn.heads, attn.head_dim)
-                q, k = attn.wq(h), attn.wk(h)
+                q = attn.wq(h)
+                if paged:
+                    k = layout.keys[:tokens].view_as(q)
+                    v = layout.values[:tokens].view_as(q)
+                    torch.mm(h[0], attn.wk.weight.T, out=k[0])
+                    torch.mm(h[0], attn.wv.weight.T, out=v[0])
+                else:
+                    k, v = attn.wk(h), attn.wv(h)
+                    key, value = pairs[i]
                 norm_rope(q, k, attn, cos, sin)
-                key, value = pairs[i]
-                q, k, v = q.view(shape), k.view(shape), attn.wv(h).view(shape)
-                if tokens:
+                q, k, v = q.view(shape), k.view(shape), v.view(shape)
+                if paged:
+                    y = layout.paged_attention(q, i)
+                elif tokens:
                     y = layout.attend(q, k, v, key, value)
                 else:
                     y = F.scaled_dot_product_attention(
@@ -168,9 +290,9 @@ class _Velocity:
                         attn_mask=layout,
                     ).transpose(1, 2)
                 y = y.reshape_as(x) * torch.sigmoid(attn.gate(h))
-                x = x + gate * attn.wo(y)
-                h = modulated_rms(x, ff_shift, ff_scale, block.mlp_adaln.eps)
-                x = x + ff_gate * block.mlp(h)
+                h = modulated_rms(x, ff_shift, ff_scale, block.mlp_adaln.eps, attn.wo(y), gate)
+                update, update_gate = block.mlp(h), ff_gate
+            x = x + update_gate * update
             out = model.out_proj(model.out_norm(x))
             if tokens:
                 out = out[0][layout.restore]
@@ -199,6 +321,11 @@ class VelocityGraphs:
 
     def __init__(self, model: TextToLatentRFDiT):
         self.model = model
+        self.paged = (
+            model.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(model.device)[0] == 9
+            and fa3_usable(model.device, model.dtype)
+        )
         self.stream = torch.cuda.Stream(device=model.device)
         self.pool = torch.cuda.graph_pool_handle()
         # Encoded conditions must survive until the last CFG phase, while step
@@ -235,7 +362,7 @@ class VelocityGraphs:
                 k = k.view(rows, layers, -1, heads, dim).transpose(1, 2)
             keys.append(k)
             values.append(F.linear(state, wv).view(shape))
-        return list(zip(torch.cat(keys, 1).unbind(2), torch.cat(values, 1).unbind(2), strict=True))
+        return torch.cat(keys, 1), torch.cat(values, 1)
 
     def _duration_layout(self, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor | None:
         """Build compact tag indices on the host while token IDs still reside there."""
@@ -333,6 +460,42 @@ class VelocityGraphs:
         audio = output[0, :, : total * hop].cpu()
         return [audio[:, i * hop : (i + n) * hop] for i, n in zip(starts, lengths, strict=True)]
 
+    def _encode_fa3(self, inputs, has_reference, has_voice, has_style):
+        m = self.model
+        text = _modernbert(
+            m.pretrained_text_backbone.backbone, inputs["text_ids"], inputs["text_mask"]
+        )
+        text = m.text_norm(m.text_encoder.project(text, inputs["text_mask"]))
+        names = [k for k, enabled in (("voice", has_voice), ("style", has_style)) if enabled]
+        captions = {}
+        if names:
+            # Voice and style share their backbone, but have separate projectors.
+            width = max(inputs[name + "_ids"].shape[1] for name in names)
+
+            def combine(suffix):
+                fields = [inputs[name + suffix] for name in names]
+                return torch.cat([F.pad(v, (0, width - v.shape[1])) for v in fields])
+
+            states = _modernbert(
+                m.pretrained_caption_backbone.backbone, combine("_ids"), combine("_mask")
+            )
+            captions = dict(zip(names, states.chunk(len(names)), strict=True))
+
+        def project(name, encoder, norm):
+            mask = inputs[name + "_mask"]
+            if name not in captions:
+                return text.new_zeros(*mask.shape, m.cfg.caption_dim)
+            return norm(encoder.project(captions[name][:, : mask.shape[1]], mask))
+
+        return m.assemble_conditions(
+            inputs,
+            text,
+            project("voice", m.caption_encoder, m.caption_norm),
+            project("style", m.style_encoder, m.style_norm),
+            has_reference=has_reference,
+            include_prefix=False,
+        )
+
     def encode(
         self,
         batch: dict[str, torch.Tensor],
@@ -386,13 +549,21 @@ class VelocityGraphs:
             inputs["prefix_mask"] = batch["prefix_mask"].new_zeros(len(batch["text_ids"]), 1)
 
             def run():
-                states = self.model.encode_conditions(
-                    inputs,
-                    include_prefix=False,
-                    has_reference=has_reference,
-                    has_voice=has_voice,
-                    has_style=has_style,
-                )
+                cfg = self.model.pretrained_text_backbone.backbone.config
+                if (
+                    self.paged
+                    and cfg.model_type == "modernbert"
+                    and cfg.hidden_size // cfg.num_attention_heads == 64
+                ):
+                    states = self._encode_fa3(inputs, has_reference, has_voice, has_style)
+                else:
+                    states = self.model.encode_conditions(
+                        inputs,
+                        include_prefix=False,
+                        has_reference=has_reference,
+                        has_voice=has_voice,
+                        has_style=has_style,
+                    )
                 frames = (
                     self._duration(states, inputs.get("layout"))
                     if duration_text is not None
@@ -449,29 +620,33 @@ class VelocityGraphs:
         return self.table
 
     def bind(
-        self, conditions: Conditions, mask: torch.Tensor, *, shared_rows: int | None = None
+        self,
+        conditions: Conditions,
+        mask: torch.Tensor,
+        *,
+        shared_rows: int | None = None,
+        tag_rows: int = 0,
     ) -> _Velocity:
         tokens = 0
-        if (
+        if self.paged and mask.shape[0] == 1:
+            tokens = _width(mask.shape[1])
+        elif (
             self.model.dtype == torch.bfloat16
             and mask.shape[0] > 1
-            and torch.backends.cuda.is_flash_attention_available()
+            and (self.paged or torch.backends.cuda.is_flash_attention_available())
         ):
             tokens = (int(mask.sum()) + 63) // 64 * 64
         context_rows = shared_rows if tokens and shared_rows else mask.shape[0]
-        key = (mask.shape[0], _width(mask.shape[1]), tokens, context_rows) + tuple(
+        if not tokens or not shared_rows:
+            tag_rows = 0
+        key = (mask.shape[0], _width(mask.shape[1]), tokens, context_rows, tag_rows) + tuple(
             _width(getattr(conditions, f.name).shape[1])
             for f in fields(conditions)
             if f.name.endswith("_mask")
         )
         entry = self.entries.get(key)
         if entry is None:
-            limit = (
-                _CACHE_ENTRIES
-                if self.model.cfg.flow_parameterization == "meanflow"
-                else _RF_CACHE_ENTRIES
-            )
-            if len(self.entries) == limit:
+            if len(self.entries) == _SAMPLER_CACHE_ENTRIES:
                 self.entries.popitem(last=False)
             entry = _Velocity(self.model, conditions, mask)
             entry.load(conditions, mask)
@@ -483,6 +658,8 @@ class VelocityGraphs:
                     self.pool,
                     tokens=tokens,
                     context_rows=context_rows,
+                    tag_rows=tag_rows,
+                    paged=self.paged,
                     project_context=self._project_context,
                     warmup=not self.entries,
                 )
