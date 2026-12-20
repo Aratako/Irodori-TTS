@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import fields
+from inspect import signature
 
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .attention import fa3_usable
 from .conditions import CONDITION_NAMES, Conditions
@@ -49,13 +51,25 @@ def _capture(graph: torch.cuda.CUDAGraph, pool, fn, *args):
         graph.capture_end()
 
 
-def _modernbert(backbone, ids, mask):
+def _modernbert(backbone, ids, mask, *, fa3):
     """Evaluate the resident ModernBERT layers over right-padded inference rows."""
-    from flash_attn_interface import flash_attn_varlen_func
-
     from .cuda_norm import bert_rope
 
     rows, width = mask.shape
+    if fa3:
+        from flash_attn_interface import flash_attn_varlen_func as attend
+    else:
+        from torch.nn.attention.varlen import varlen_attn as attend
+
+        # PyTorch 2.10 has full varlen attention only. Keep the local mask on longer rows.
+        if (
+            width > backbone.config.sliding_window + 1
+            and "window_size" not in signature(attend).parameters
+        ):
+            hidden = backbone(
+                input_ids=ids, attention_mask=mask, return_dict=True
+            ).last_hidden_state
+            return hidden.masked_fill(~mask[..., None], 0)
     tokens = rows * width
     take = torch.nonzero_static(mask.flatten(), size=tokens, fill_value=0).flatten()
     restore = mask.flatten().long().cumsum(0) - 1
@@ -73,14 +87,8 @@ def _modernbert(backbone, ids, mask):
         window = (
             backbone.config.sliding_window if layer.attention_type == "sliding_attention" else -1
         )
-        y = flash_attn_varlen_func(
-            *qkv.unbind(1),
-            offsets,
-            offsets,
-            tokens,
-            tokens,
-            window_size=(window, window),
-        )
+        options = {"window_size": (window, window)} if fa3 or 0 <= window < width - 1 else {}
+        y = attend(*qkv.unbind(1), offsets, offsets, tokens, tokens, **options)
         x = x + attn.Wo(y.flatten(1))
         x = x + layer.mlp(layer.mlp_norm(x))
     return backbone.final_norm(x)[restore].view(rows, width, -1).masked_fill_(~mask[..., None], 0)
@@ -171,12 +179,11 @@ class _PackedFrames:
     def attend(self, q, k, v, key, value):
         from torch.nn.attention.varlen import varlen_attn
 
-        def join(frames, state):
-            return torch.cat((frames[0], state.flatten(0, 1)), 0).index_select(0, self.kv)
+        from .cuda_norm import pack_kv
 
-        return varlen_attn(
-            q[0], join(k, key), join(v, value), self.cu_q, self.cu_k, self.max_q, self.max_k
-        )
+        keys, values = pack_kv(k, v, key, value, self.kv)
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            return varlen_attn(q[0], keys, values, self.cu_q, self.cu_k, self.max_q, self.max_k)
 
 
 class _Velocity:
@@ -209,10 +216,11 @@ class _Velocity:
         context_rows: int,
         tag_rows: int,
         paged: bool,
+        projections,
         project_context,
         warmup: bool,
     ) -> None:
-        from .cuda_norm import modulated_rms, norm_rope
+        from .cuda_norm import gated_product, modulated_rms, norm_rope
 
         def project():
             c = self.conditions
@@ -267,16 +275,16 @@ class _Velocity:
                 h = modulated_rms(x, shift, scale, block.attention_adaln.eps, update, update_gate)
                 attn = block.attention
                 shape = (*x.shape[:2], attn.heads, attn.head_dim)
-                q = attn.wq(h)
-                if paged:
-                    k = layout.keys[:tokens].view_as(q)
-                    v = layout.values[:tokens].view_as(q)
-                    torch.mm(h[0], attn.wk.weight.T, out=k[0])
-                    torch.mm(h[0], attn.wv.weight.T, out=v[0])
+                if tokens:
+                    qkvg, up = projections[i]
+                    q, k, v, gating = F.linear(h, qkvg).chunk(4, dim=-1)
                 else:
-                    k, v = attn.wk(h), attn.wv(h)
+                    q, k, v, gating = attn.wq(h), attn.wk(h), attn.wv(h), attn.gate(h)
+                if paged:
+                    norm_rope(q, k, attn, cos, sin, v, layout.keys, layout.values)
+                else:
+                    norm_rope(q, k, attn, cos, sin)
                     key, value = pairs[i]
-                norm_rope(q, k, attn, cos, sin)
                 q, k, v = q.view(shape), k.view(shape), v.view(shape)
                 if paged:
                     y = layout.paged_attention(q, i)
@@ -289,9 +297,15 @@ class _Velocity:
                         torch.cat((v, value), 1).transpose(1, 2),
                         attn_mask=layout,
                     ).transpose(1, 2)
-                y = y.reshape_as(x) * torch.sigmoid(attn.gate(h))
+                y = y.reshape_as(x)
+                y = gated_product(gating, y) if tokens else y * torch.sigmoid(gating)
                 h = modulated_rms(x, ff_shift, ff_scale, block.mlp_adaln.eps, attn.wo(y), gate)
-                update, update_gate = block.mlp(h), ff_gate
+                if tokens:
+                    left, right = F.linear(h, up).chunk(2, dim=-1)
+                    update = block.mlp.w2(gated_product(left, right, silu=True))
+                else:
+                    update = block.mlp(h)
+                update_gate = ff_gate
             x = x + update_gate * update
             out = model.out_proj(model.out_norm(x))
             if tokens:
@@ -326,6 +340,11 @@ class VelocityGraphs:
             and torch.cuda.get_device_capability(model.device)[0] == 9
             and fa3_usable(model.device, model.dtype)
         )
+        self.packed = self.paged or (
+            model.dtype == torch.bfloat16
+            and torch.backends.cuda.is_flash_attention_available()
+            and torch.backends.cuda.flash_sdp_enabled()
+        )
         self.stream = torch.cuda.Stream(device=model.device)
         self.pool = torch.cuda.graph_pool_handle()
         # Encoded conditions must survive until the last CFG phase, while step
@@ -337,6 +356,12 @@ class VelocityGraphs:
         self.decoders = OrderedDict()
         self.tag_tables = None
         layers = [b.attention for b in model.blocks]
+        self.projections = []
+        if self.packed:
+            for a, block in zip(layers, model.blocks, strict=True):
+                qkvg = torch.cat([p.weight for p in (a.wq, a.wk, a.wv, a.gate)])
+                up = torch.cat((block.mlp.w1.weight, block.mlp.w3.weight))
+                self.projections.append((qkvg, up))
         self.context_norm = torch.stack([a.k_norm.weight for a in layers])
         self.context_weights = {
             name: tuple(
@@ -353,6 +378,8 @@ class VelocityGraphs:
         eps = self.model.cfg.norm_eps
         for name, (wk, wv) in self.context_weights.items():
             state = (c.prefix if name == "latent" else getattr(c, name))[:rows]
+            if state.shape[1] == 0:
+                continue
             shape = (rows, state.shape[1], layers, heads, dim)
             k = F.linear(state, wk).view(shape).float()
             k = (F.rms_norm(k, (dim,), eps=eps) * self.context_norm).to(state.dtype)
@@ -460,10 +487,13 @@ class VelocityGraphs:
         audio = output[0, :, : total * hop].cpu()
         return [audio[:, i * hop : (i + n) * hop] for i, n in zip(starts, lengths, strict=True)]
 
-    def _encode_fa3(self, inputs, has_reference, has_voice, has_style):
+    def _encode_packed(self, inputs, has_reference, has_voice, has_style):
         m = self.model
         text = _modernbert(
-            m.pretrained_text_backbone.backbone, inputs["text_ids"], inputs["text_mask"]
+            m.pretrained_text_backbone.backbone,
+            inputs["text_ids"],
+            inputs["text_mask"],
+            fa3=self.paged,
         )
         text = m.text_norm(m.text_encoder.project(text, inputs["text_mask"]))
         names = [k for k, enabled in (("voice", has_voice), ("style", has_style)) if enabled]
@@ -477,7 +507,10 @@ class VelocityGraphs:
                 return torch.cat([F.pad(v, (0, width - v.shape[1])) for v in fields])
 
             states = _modernbert(
-                m.pretrained_caption_backbone.backbone, combine("_ids"), combine("_mask")
+                m.pretrained_caption_backbone.backbone,
+                combine("_ids"),
+                combine("_mask"),
+                fa3=self.paged,
             )
             captions = dict(zip(names, states.chunk(len(names)), strict=True))
 
@@ -551,11 +584,11 @@ class VelocityGraphs:
             def run():
                 cfg = self.model.pretrained_text_backbone.backbone.config
                 if (
-                    self.paged
+                    self.packed
                     and cfg.model_type == "modernbert"
                     and cfg.hidden_size // cfg.num_attention_heads == 64
                 ):
-                    states = self._encode_fa3(inputs, has_reference, has_voice, has_style)
+                    states = self._encode_packed(inputs, has_reference, has_voice, has_style)
                 else:
                     states = self.model.encode_conditions(
                         inputs,
@@ -583,18 +616,26 @@ class VelocityGraphs:
             self.encoders[key] = inputs, graph, output, self.model.speaker_encoder._freqs_cis_cache
         graph.replay()
         output, log_frames = output
+        # The duration predictor needs placeholders, but sampling only needs actual conditions.
+        speaker = (
+            output.speaker.shape[1]
+            if has_reference or getattr(self.model, "speaker_inversion", None) is not None
+            else 0
+        )
+        voice = batch["voice_mask"].shape[1] if has_voice else 0
+        style = batch["style_mask"].shape[1] if has_style else 0
         return Conditions(
             output.text[:, : batch["text_ids"].shape[1]],
             batch["text_mask"],
-            output.speaker,
-            output.speaker_mask,
-            output.voice[:, : batch["voice_ids"].shape[1]],
-            batch["voice_mask"],
-            output.style[:, : batch["style_ids"].shape[1]],
-            batch["style_mask"],
-            output.prefix,
-            output.prefix_mask,
-            output.prefix_positions,
+            output.speaker[:, :speaker],
+            output.speaker_mask[:, :speaker],
+            output.voice[:, :voice],
+            batch["voice_mask"][:, :voice],
+            output.style[:, :style],
+            batch["style_mask"][:, :style],
+            output.prefix[:, :0],
+            output.prefix_mask[:, :0],
+            output.prefix_positions[:, :0],
             output.target_start,
         ), log_frames
 
@@ -628,13 +669,9 @@ class VelocityGraphs:
         tag_rows: int = 0,
     ) -> _Velocity:
         tokens = 0
-        if self.paged and mask.shape[0] == 1:
+        if self.packed and mask.shape[0] == 1:
             tokens = _width(mask.shape[1])
-        elif (
-            self.model.dtype == torch.bfloat16
-            and mask.shape[0] > 1
-            and (self.paged or torch.backends.cuda.is_flash_attention_available())
-        ):
+        elif self.packed:
             tokens = (int(mask.sum()) + 63) // 64 * 64
         context_rows = shared_rows if tokens and shared_rows else mask.shape[0]
         if not tokens or not shared_rows:
@@ -660,6 +697,7 @@ class VelocityGraphs:
                     context_rows=context_rows,
                     tag_rows=tag_rows,
                     paged=self.paged,
+                    projections=self.projections,
                     project_context=self._project_context,
                     warmup=not self.entries,
                 )

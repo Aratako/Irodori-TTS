@@ -172,6 +172,15 @@ class GuidanceTests(unittest.TestCase):
     @requires_fa3
     @torch.inference_mode()
     def test_packed_modernbert_matches_padded_attention(self):
+        self._check_modernbert(fa3=True)
+
+    @requires_graphs
+    @unittest.skipUnless(torch.backends.cuda.is_flash_attention_available(), "requires FA2")
+    @torch.inference_mode()
+    def test_torch_modernbert_observes_short_and_sliding_windows(self):
+        self._check_modernbert(fa3=False)
+
+    def _check_modernbert(self, *, fa3):
         from transformers import ModernBertConfig, ModernBertModel
 
         cfg = ModernBertConfig(
@@ -190,10 +199,58 @@ class GuidanceTests(unittest.TestCase):
         model = ModernBertModel(cfg).eval().cuda().bfloat16()
         ids = torch.randint(1, 64, (3, 32), device="cuda")
         mask = torch.arange(32, device="cuda") < torch.tensor([31, 12, 3], device="cuda")[:, None]
-        actual = _modernbert(model, ids, mask)
-        expected = model(input_ids=ids, attention_mask=mask).last_hidden_state
-        torch.testing.assert_close(actual[mask], expected[mask], atol=0.04, rtol=0.02)
-        self.assertEqual(int(actual[~mask].count_nonzero()), 0)
+        for width in (8, 32):
+            valid = mask[:, :width].contiguous()
+            tokens = ids[:, :width].contiguous()
+            actual = _modernbert(model, tokens, valid, fa3=fa3)
+            expected = model(input_ids=tokens, attention_mask=valid).last_hidden_state
+            torch.testing.assert_close(actual[valid], expected[valid], atol=0.04, rtol=0.02)
+            self.assertEqual(int(actual[~valid].count_nonzero()), 0)
+
+    @requires_graphs
+    @unittest.skipUnless(torch.backends.cuda.is_flash_attention_available(), "requires FA2")
+    @torch.inference_mode()
+    def test_torch_packed_kv_keeps_cfg_masks_and_distinct_tag_rows(self):
+        opts = {"device": "cuda", "dtype": torch.bfloat16}
+        lengths = torch.tensor([160, 273, 160, 273, 160], device="cuda")
+        mask = torch.arange(288, device="cuda") < lengths[:, None]
+        context = torch.rand(5, 192, device="cuda") > 0.5
+        context[2] = False
+        valid = torch.cat((mask, context), 1)
+        tokens = 1088
+        layout = _PackedFrames(mask, valid, tokens, 2, tag_rows=1)
+        q, k, v, _ = torch.randn(1, tokens, 4, 3, 64, **opts).unbind(2)
+        keys, values = torch.randn(2, 3, 192, 2, 3, 64, **opts)
+        rows = [0, 1, 0, 1, 2]
+        for layer in range(2):
+            key, value = keys[:, :, layer], values[:, :, layer]
+            actual = layout.attend(q, k, v, key, value)
+            start = 0
+            for i, length in enumerate(lengths.tolist()):
+                stop = start + length
+                query = q[0, start:stop].float().transpose(0, 1)
+                joint = [
+                    torch.cat((frames[0, start:stop], state[rows[i], context[i]]))
+                    .float()
+                    .transpose(0, 1)
+                    for frames, state in ((k, key), (v, value))
+                ]
+                expected = torch.nn.functional.scaled_dot_product_attention(query, *joint)
+                torch.testing.assert_close(
+                    actual[start:stop].float(), expected.transpose(0, 1), atol=0.015, rtol=0.015
+                )
+                start = stop
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_packed_gates_round_the_activation_before_multiplication(self):
+        from irodori_tts.cuda_norm import gated_product
+
+        left, right = torch.randn(1, 73, 7360, device="cuda", dtype=torch.bfloat16).chunk(2, -1)
+        for silu, activation in ((False, torch.sigmoid), (True, torch.nn.functional.silu)):
+            expected = activation(left) * right
+            actual = gated_product(left, right, silu=silu)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     @requires_graphs
     @torch.inference_mode()

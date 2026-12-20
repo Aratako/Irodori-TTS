@@ -620,5 +620,5 @@ Layers outside the selected profile are stored in bfloat16.
 
 | Variable | Effect |
 | --- | --- |
-| `IRODORI_ATTENTION_BACKEND=sdpa` | Disable FlashAttention 3 for latent encoders and inference graphs. Set before runtime creation. |
+| `IRODORI_ATTENTION_BACKEND=sdpa` | Disable FlashAttention 3 before runtime creation. BF16 sampling graphs can still use [PyTorch FlashAttention 2](inference.md#pytorch-flashattention-2). Use the model's graph switch to disable replay. |
 | `IRODORI_SDPA_CUDNN=0` | Remove cuDNN from the attention backends tried for masked attention in the latent encoders. |

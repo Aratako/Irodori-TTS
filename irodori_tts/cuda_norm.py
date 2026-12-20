@@ -6,6 +6,79 @@ import triton.language as tl
 
 
 @triton.jit
+def _gated_product(X, Y, Out, SX, SY, D: tl.constexpr, SILU: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + row * SX + col, col < D, 0.0).to(tl.float32)
+    y = tl.load(Y + row * SY + col, col < D, 0.0)
+    a = tl.sigmoid(x)
+    if SILU:
+        a = x * a
+    tl.store(Out + row * D + col, a.to(y.dtype) * y, col < D)
+
+
+def gated_product(x, y, *, silu=False):
+    """Round the activation to the projection dtype before the gate product."""
+    width = x.shape[-1]
+    out = x.new_empty(x.shape)
+    _gated_product[(x.numel() // width, triton.cdiv(width, 1024))](
+        x, y, out, x.stride(-2), y.stride(-2), width, silu, 1024
+    )
+    return out
+
+
+@triton.jit
+def _pack_kv(
+    K,
+    V,
+    CK,
+    CV,
+    Index,
+    OutK,
+    OutV,
+    Tokens,
+    FrameStride,
+    ContextStride,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    source = tl.load(Index + row)
+    col = tl.arange(0, BLOCK)
+    if source < Tokens:
+        k = tl.load(K + source * FrameStride + col, col < D, 0.0)
+        v = tl.load(V + source * FrameStride + col, col < D, 0.0)
+    else:
+        offset = (source - Tokens) * ContextStride + col
+        k = tl.load(CK + offset, col < D, 0.0)
+        v = tl.load(CV + offset, col < D, 0.0)
+    tl.store(OutK + row * D + col, k, col < D)
+    tl.store(OutV + row * D + col, v, col < D)
+
+
+def pack_kv(k, v, key, value, index):
+    """Gather frame and condition rows directly into the two FlashAttention inputs."""
+    dim = k.shape[-2] * k.shape[-1]
+    keys = k.new_empty(len(index), *k.shape[-2:])
+    values = torch.empty_like(keys)
+    _pack_kv[(len(index),)](
+        k,
+        v,
+        key,
+        value,
+        index,
+        keys,
+        values,
+        k.shape[1],
+        k.stride(1),
+        key.stride(1),
+        dim,
+        triton.next_power_of_2(dim),
+    )
+    return keys, values
+
+
+@triton.jit
 def _bert_rope(QKV, Cos, Sin, WIDTH, HEADS: tl.constexpr, D: tl.constexpr, BLOCK: tl.constexpr):
     # ModernBERT pairs the two halves of each head, unlike the DiT's even/odd pairs.
     row = tl.program_id(0)
@@ -72,6 +145,10 @@ def modulated_rms(x, shift, scale, eps, update=None, gate=None):
 def _norm_rope(
     Q,
     K,
+    V,
+    Keys,
+    Values,
+    STRIDE: tl.constexpr,
     Wq,
     Wk,
     Cos,
@@ -81,14 +158,14 @@ def _norm_rope(
     D: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    # Q and K are fresh contiguous projections. Each program owns one frame.
+    # One row may contain the entire QKVG projection.
     row = tl.program_id(0)
     if tl.program_id(1) == 0:
         X, W = Q, Wq
     else:
         X, W = K, Wk
     col = tl.arange(0, BLOCK)
-    offset = row * HEADS * D + col
+    offset = row * STRIDE + col
     valid = col < HEADS * D
     x = tl.load(X + offset, valid, 0.0).to(tl.float32)
     weight = tl.load(W + col, valid, 0.0).to(tl.float32)
@@ -103,14 +180,23 @@ def _norm_rope(
     c = tl.load(Cos + angle, rotate, 1.0)
     s = tl.load(Sin + angle, rotate, 0.0)
     result = tl.join(even * c - odd * s, even * s + odd * c)
-    tl.store(X + offset, tl.reshape(result, (BLOCK,)), valid)
+    if Keys is not None and tl.program_id(1) == 1:
+        slot = row * HEADS * D + col
+        tl.store(Keys + slot, tl.reshape(result, (BLOCK,)), valid)
+        tl.store(Values + slot, tl.load(V + offset, valid, 0.0), valid)
+    else:
+        tl.store(X + offset, tl.reshape(result, (BLOCK,)), valid)
 
 
-def norm_rope(q, k, attention, cos, sin):
+def norm_rope(q, k, attention, cos, sin, v=None, keys=None, values=None):
     heads, d = attention.heads, attention.head_dim
     _norm_rope[(q.shape[0] * q.shape[1], 2)](
         q,
         k,
+        v,
+        keys,
+        values,
+        q.stride(1),
         attention.q_norm.weight,
         attention.k_norm.weight,
         cos,

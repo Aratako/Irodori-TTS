@@ -482,9 +482,11 @@ pass `--no-rf-cuda-graph` for RF or `--no-mf-cuda-graph` for MeanFlow, or unchec
 
 With the v5 ModernBERT backbone, automatic duration prediction runs in the encoder
 graph. The runtime parses bracket and scope tags on the CPU before replay. With BF16
-and PyTorch Flash Attention, multi-row sampling packs valid frames together, including
+and FlashAttention, single and batched requests pack valid frames together, including
 the guidance branches of a single RF request. Each row attends only to its own frames
 and conditions. Mask-only guidance branches share the projected condition keys and values.
+The runtime keeps packed projection weights for the lifetime of these graphs, about
+366 MiB for v5 Small. The model parameters and the checkpoint format stay unchanged.
 
 The cache uses additional GPU memory and holds up to 16 encoder shapes and 32 sampling
 shapes per runtime. The fast decoder caches up to 16 shapes on the same GPU, including
@@ -492,6 +494,26 @@ single clips of at most 512 frames and groups of clips without continuation audi
 Graph replay requires the context K/V cache and resident weights. Low-VRAM mode, torchao
 quantization and loading a LoRA adapter disable it. Alternating guidance and speaker K/V
 scaling keep RF velocity graphs local to each call.
+
+### PyTorch FlashAttention 2
+
+The BF16 sampler gathers the valid frame and condition keys and values into contiguous
+sequences. This works with PyTorch's variable-length FlashAttention 2 forward pass and
+does not require a separate attention package. ModernBERT also uses variable-length
+attention, with PyTorch selecting the encoder backend. On PyTorch 2.10, inputs wider
+than the local attention window use the original masked encoder.
+
+On Linux, both `uv sync --extra cu128` and `uv sync --extra cu132` support this path.
+On Windows x64, use `uv sync --extra cu132` to install the PyTorch 2.15 CUDA wheel and
+`triton-windows`. Check the active build and the GPU before starting inference.
+
+```bash
+uv run --no-sync python -c "import torch, triton; print(torch.__version__, torch.cuda.get_device_capability(), torch.backends.cuda.is_flash_attention_available())"
+```
+
+The capability should be at least `(8, 0)` and the last value should be `True`.
+The check reports build support. Actual dispatch also depends on the precision,
+model and graph settings above.
 
 ### FlashAttention 3 on Hopper
 
@@ -506,7 +528,7 @@ uv pip install https://download.pytorch.org/whl/cu128/flash_attn_3-3.0.1-cp310-a
 
 With the wheel installed, the runtime writes each layer's frame keys and values
 into shared scratch space. A page table selects individual frames and condition
-tokens for each guidance branch. The ModernBERT graph also batches Voice and Style
+tokens for each guidance branch. Both packed encoder paths batch Voice and Style
 captions together. With no FA3 wheel, sampling uses PyTorch attention. Set
 `IRODORI_ATTENTION_BACKEND=sdpa` before creating the runtime to disable FA3.
 
