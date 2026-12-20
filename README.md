@@ -86,6 +86,9 @@ Select the PyTorch backend with one of the extras:
 # NVIDIA CUDA 12.8 on Linux/Windows
 uv sync --extra cu128
 
+# NVIDIA CUDA 13.2 on Linux/Windows, including PyTorch FlashAttention 2 on Windows
+uv sync --extra cu132
+
 # AMD ROCm on Linux/WSL
 uv sync --extra rocm
 
@@ -96,13 +99,19 @@ uv sync --extra xpu
 uv sync --extra cpu
 ```
 
-The backend extras are mutually exclusive. `cu128` uses the PyTorch CUDA 12.8 index, `rocm`
+The backend extras are mutually exclusive. `cu128` and `cu132` use the matching PyTorch CUDA indexes, `rocm`
 the PyTorch ROCm index on Linux, and `xpu` the PyTorch XPU index on Linux/Windows. `cpu`
 uses the CPU PyTorch index on Linux/Windows and falls back to the standard PyPI wheels on
 macOS. Add `--extra dev` to install `ruff`.
 
 After syncing with a backend extra, run the commands below with `uv run --no-sync ...`, so
 that the environment is not re-synced without the selected backend.
+
+For [CUDA graph inference](docs/inference.md#cuda-graphs) on Windows x64 with an
+Ampere or newer GPU, choose `cu132` with a compatible NVIDIA driver. It installs
+PyTorch 2.15, TorchAudio 2.11.1 and the community [Triton for Windows](https://github.com/woct0rdho/triton-windows)
+package. The PyTorch wheel includes the FlashAttention 2 kernels. No separate
+`flash-attn` build is required. The `cu128` extra keeps PyTorch 2.10.
 
 The `rocm` extra includes `pytorch-triton-rocm` because `triton-rocm` alone does not provide
 `triton.language` for the `transformers` to `torch._dynamo` import path.

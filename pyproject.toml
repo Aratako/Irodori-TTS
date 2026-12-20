@@ -20,7 +20,7 @@ dependencies = [
     "silentcipher @ git+https://github.com/SesameAILabs/silentcipher.git@d46d7d0893a583d8968ab3a6626e2289faec9152",
     "torch>=2.10.0",
     "torchaudio>=2.10.0",
-    "torchcodec>=0.10.0,<0.11.0",
+    "torchcodec>=0.10.0",
     "transformers>=5.12.1,<6",
     "tqdm>=4.67.3",
     "wandb>=0.17.0",
@@ -39,6 +39,13 @@ cu128 = [
     "torchao>=0.16.0,<0.17.0",
     "torchaudio>=2.10.0,<2.11.0",
     "torchcodec>=0.10.0,<0.11.0",
+]
+cu132 = [
+    "torch>=2.15.0,<2.16.0",
+    "torchao>=0.18.0,<0.19.0",
+    "torchaudio>=2.11.1,<2.12.0",
+    "torchcodec>=0.17.0,<0.18.0",
+    "triton-windows>=3.9.0,<3.10.0; sys_platform == 'win32' and platform_machine == 'AMD64'",
 ]
 rocm = [
     "torch>=2.10.0,<2.11.0",
@@ -64,6 +71,7 @@ conflicts = [
     [
         { extra = "cpu" },
         { extra = "cu128" },
+        { extra = "cu132" },
         { extra = "rocm" },
         { extra = "xpu" },
     ],
@@ -73,12 +81,14 @@ conflicts = [
 torch = [
     { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { index = "pytorch-cu128", extra = "cu128", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { index = "pytorch-cu132", extra = "cu132", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { index = "pytorch-rocm", extra = "rocm", marker = "sys_platform == 'linux'" },
     { index = "pytorch-xpu", extra = "xpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 torchaudio = [
     { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { index = "pytorch-cu128", extra = "cu128", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { index = "pytorch-cu132", extra = "cu132", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { index = "pytorch-rocm", extra = "rocm", marker = "sys_platform == 'linux'" },
     { index = "pytorch-xpu", extra = "xpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
@@ -101,6 +111,11 @@ explicit = true
 [[tool.uv.index]]
 name = "pytorch-cu128"
 url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [[tool.uv.index]]
