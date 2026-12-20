@@ -58,7 +58,7 @@ from .devices import (
 from .generation import generate_latents
 from .guidance import DEFAULT_TAG_SCALE
 from .lfm_decoder import LFMDecoder
-from .lora import is_lora_adapter_dir, load_lora_adapter
+from .lora import apply_lora_in_place, is_lora_adapter_dir, load_lora_adapter
 from .model import TextToLatentRFDiT
 from .quantization import is_torchao_quantized_state_dict
 from .reference import (
@@ -236,6 +236,9 @@ class InferenceRuntime:
         self._model_dtype = next(self.model.parameters()).dtype
         # Adapter directory -> name of the adapter once it is loaded into the model.
         self._lora_adapter_names: dict[str, str] = {}
+        self._graph_adapter: str | None = None
+        self._base_weights: dict[torch.Tensor, torch.Tensor] = {}
+        self._adapters_disabled = False
         self._reference_wavs = ReferenceWavCache()
         self._velocity_graphs: VelocityGraphs | None = None
         self._can_replay = (
@@ -310,6 +313,7 @@ class InferenceRuntime:
         """Drop the model, tokenizer and codec and release their device memory. The runtime
         cannot be used afterwards."""
         self._velocity_graphs = None
+        self._base_weights.clear()
         del self.model
         del self.tokenizer
         del self.caption_tokenizer
@@ -419,17 +423,45 @@ class InferenceRuntime:
     ) -> AbstractContextManager:
         """Make the model run with the adapter that ``req`` names, or without one.
 
-        Adapters stay loaded once used, and a later request switches between them. The
-        result is a context manager to hold while sampling: it suspends the loaded adapters
-        for a request that wants the base model.
+        Graph replay reads the same weight storage for all adapters. Eager requests
+        use PEFT's forward path and suspend it for the base model.
         """
         timed = req.lora_adapter is not None and str(req.lora_adapter).strip() != ""
         start = start_timer(self.model_device) if timed else None
         try:
             resolved_path = self._resolve_lora_adapter_path(req.lora_adapter_dir)
+            if self._graph_adapter is not None:
+                if resolved_path == self._graph_adapter and self._replay_enabled(req):
+                    return nullcontext()
+                self._restore_base_weights()
             if resolved_path is None:
                 return self._without_lora_adapter(messages=messages, log_fn=log_fn)
-            self._activate_lora_adapter(resolved_path, messages=messages, log_fn=log_fn)
+            # With PEFT's forward branches off, we can read a cached delta by name.
+            cached = (
+                self._adapters_disabled
+                and resolved_path in self._lora_adapter_names
+                and self._replay_enabled(req)
+            )
+            if not cached:
+                if self._adapters_disabled:
+                    self.model.base_model.enable_adapter_layers()
+                    self._adapters_disabled = False
+                self._activate_lora_adapter(resolved_path, messages=messages, log_fn=log_fn)
+                if not self._replay_enabled(req):
+                    return nullcontext()
+                # New shapes must also record the base forward, without a second LoRA update.
+                self.model.base_model.disable_adapter_layers()
+                self._adapters_disabled = True
+            try:
+                apply_lora_in_place(
+                    self.model, self._lora_adapter_names[resolved_path], self._base_weights
+                )
+            except Exception:
+                self._restore_base_weights()
+                raise
+            self._graph_adapter = resolved_path
+            if self._velocity_graphs is not None:
+                self._velocity_graphs.weights_changed()
             return nullcontext()
         finally:
             if start is not None:
@@ -437,12 +469,22 @@ class InferenceRuntime:
                 stage_timings.append(("prepare_lora", seconds))
                 log_fn(f"[runtime] prepare_lora: {seconds * 1000.0:.1f} ms")
 
+    @torch.inference_mode()
+    def _restore_base_weights(self) -> None:
+        # Subtracting the delta would accumulate rounding errors on every BF16 switch.
+        for weight, original in self._base_weights.items():
+            weight.copy_(original)
+        self._base_weights.clear()
+        self._graph_adapter = None
+        if self._velocity_graphs is not None:
+            self._velocity_graphs.weights_changed()
+
     def _without_lora_adapter(
         self, *, messages: list[str], log_fn: LogFn
     ) -> AbstractContextManager:
         # Only a model that an adapter was loaded into has something to switch off.
         disable_adapter = getattr(self.model, "disable_adapter", None)
-        if not callable(disable_adapter):
+        if self._adapters_disabled or not callable(disable_adapter):
             return nullcontext()
         msg = "info: dynamic LoRA disabled for this request; using base model."
         messages.append(msg)
@@ -452,8 +494,6 @@ class InferenceRuntime:
     def _activate_lora_adapter(
         self, resolved_path: str, *, messages: list[str], log_fn: LogFn
     ) -> None:
-        self._velocity_graphs = None
-        self._can_replay = False
         self._use_weights("model")
         if self.key.low_vram:
             # Adapter loading may replace or mutate parameters. Park the resulting
@@ -479,6 +519,18 @@ class InferenceRuntime:
         # Bring the weights of a newly loaded adapter to the model's device and dtype.
         self.model = move_module(self.model, device=self.model_device, dtype=self._model_dtype)
         self.model.eval()
+        cfg = self.model.active_peft_config
+        if (
+            cfg.bias != "none"
+            or cfg.use_dora
+            or cfg.lora_bias
+            or cfg.target_parameters
+            or cfg.alora_invocation_tokens
+            or cfg.trainable_token_indices
+        ):
+            # These adapters modify more than the additive projection weights.
+            self._velocity_graphs = None
+            self._can_replay = False
 
     # ----------------------------------------------------------------------- synthesis
 
@@ -693,15 +745,18 @@ class InferenceRuntime:
 
     # --------------------------------------------------------------------- 2. preparing
 
-    def _graphs_for(self, req: SamplingRequest) -> VelocityGraphs | None:
+    def _replay_enabled(self, req: SamplingRequest) -> bool:
         enabled = req.mf_cuda_graph if self.is_meanflow else req.rf_cuda_graph
-        if (
-            self.model_device.type != "cuda"
-            or not self._can_replay
-            or not enabled
-            or not req.context_kv_cache
-            or torch.is_autocast_enabled("cuda")
-        ):
+        return (
+            self.model_device.type == "cuda"
+            and self._can_replay
+            and enabled
+            and req.context_kv_cache
+            and not torch.is_autocast_enabled("cuda")
+        )
+
+    def _graphs_for(self, req: SamplingRequest) -> VelocityGraphs | None:
+        if not self._replay_enabled(req):
             return None
         if self._velocity_graphs is None:
             self._velocity_graphs = VelocityGraphs(self.model)

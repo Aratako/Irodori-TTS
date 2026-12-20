@@ -352,7 +352,7 @@ class _Velocity:
 
 
 class VelocityGraphs:
-    """Owned by a locked InferenceRuntime with resident, fixed weights.
+    """Owned by a locked InferenceRuntime with resident weights at fixed addresses.
 
     Only one phase runs at a time. The graphs share temporary storage and every result
     is copied out before the next replay.
@@ -378,28 +378,38 @@ class VelocityGraphs:
         # scratch space is overwritten at every phase change.
         self.encoder_pool = torch.cuda.graph_pool_handle()
         self.entries: OrderedDict[tuple[int, ...], _Velocity] = OrderedDict()
-        self.schedule = None
+        self.projections = [(None, None)] * len(model.blocks)
+        self.context_norm = None
+        self.context_weights = {}
         self.encoders = OrderedDict()
         self.decoders = OrderedDict()
+        self.weights_changed()
+
+    def weights_changed(self) -> None:
+        """Refresh the copies read by captured kernels after an in-place LoRA switch."""
+        self.schedule = None
         self.tag_tables = None
+        self._pack_needed = True
 
     def _pack_sampler_weights(self) -> None:
         model = self.model
         layers = [b.attention for b in model.blocks]
-        self.projections = []
+        # Graphs retain the addresses of these tensors across adapter changes.
         if self.packed:
-            for a, block in zip(layers, model.blocks, strict=True):
-                qkvg = torch.cat([p.weight for p in (a.wq, a.wk, a.wv, a.gate)])
-                up = torch.cat((block.mlp.w1.weight, block.mlp.w3.weight))
-                self.projections.append((qkvg, up))
-        self.context_norm = torch.stack([a.k_norm.weight for a in layers])
-        self.context_weights = {
-            name: tuple(
-                torch.cat([getattr(a, prefix + name).weight for a in layers])
-                for prefix in ("wk_", "wv_")
+            for i, block in enumerate(model.blocks):
+                a = block.attention
+                qkvg, up = self.projections[i]
+                self.projections[i] = (
+                    torch.cat([p.weight for p in (a.wq, a.wk, a.wv, a.gate)], out=qkvg),
+                    torch.cat((block.mlp.w1.weight, block.mlp.w3.weight), out=up),
+                )
+        self.context_norm = torch.stack([a.k_norm.weight for a in layers], out=self.context_norm)
+        for name in (*CONDITION_NAMES, "latent"):
+            wk, wv = self.context_weights.get(name, (None, None))
+            self.context_weights[name] = (
+                torch.cat([getattr(a, "wk_" + name).weight for a in layers], out=wk),
+                torch.cat([getattr(a, "wv_" + name).weight for a in layers], out=wv),
             )
-            for name in (*CONDITION_NAMES, "latent")
-        }
 
     def _project_context(self, c: Conditions, rows: int):
         """Project a condition for all layers together and use it for every CFG mask."""
@@ -713,11 +723,12 @@ class VelocityGraphs:
             for f in fields(conditions)
             if f.name.endswith("_mask")
         )
+        # Duration prediction and decoder replay never need the sampler weights.
+        if self._pack_needed:
+            self._pack_sampler_weights()
+            self._pack_needed = False
         entry = self.entries.get(key)
         if entry is None:
-            # Duration prediction and decoder replay never need the sampler weights.
-            if not self.entries:
-                self._pack_sampler_weights()
             if len(self.entries) == _SAMPLER_CACHE_ENTRIES:
                 self.entries.popitem(last=False)
             entry = _Velocity(self.model, conditions, mask)

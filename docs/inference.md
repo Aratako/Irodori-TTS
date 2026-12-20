@@ -492,6 +492,12 @@ Padding can change the predicted duration or voice even with the same seed. To d
 replay, pass `--no-rf-cuda-graph` for RF or `--no-mf-cuda-graph` for MeanFlow, or
 uncheck **CUDA Graph replay** in Gradio.
 
+Standard LoRA adapters reuse the same graphs as the base model for matching input
+shapes. Switching adapters updates the weights in place and keeps a copy of the
+affected base weights on the GPU. BF16 rounding can differ from unmerged inference.
+Loading adapters with trained biases, DoRA or other unsupported targets disables
+replay for the rest of the runtime, even after switching back to the base model.
+
 ### PyTorch FlashAttention 2
 
 BF16 sampling can use PyTorch's built-in FlashAttention 2 on NVIDIA Ampere and newer GPUs.
