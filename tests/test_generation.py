@@ -92,6 +92,18 @@ class GuidanceTests(unittest.TestCase):
 
     @requires_graphs
     @torch.inference_mode()
+    def test_graph_setup_keeps_no_sampler_copies_before_first_bind(self):
+        for dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                model = tiny_model().to(device="cuda", dtype=dtype).eval()
+                before = torch.cuda.memory_allocated()
+                graphs = VelocityGraphs(model)
+                allocated = torch.cuda.memory_allocated() - before
+                del graphs
+                self.assertEqual(allocated, 0)
+
+    @requires_graphs
+    @torch.inference_mode()
     def test_duration_graph_refreshes_brackets_scopes_and_padding(self):
         model = tiny_model(use_duration_predictor=True).cuda().eval()
         predictor = model.duration_predictor

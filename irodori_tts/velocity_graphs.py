@@ -355,6 +355,9 @@ class VelocityGraphs:
         self.encoders = OrderedDict()
         self.decoders = OrderedDict()
         self.tag_tables = None
+
+    def _pack_sampler_weights(self) -> None:
+        model = self.model
         layers = [b.attention for b in model.blocks]
         self.projections = []
         if self.packed:
@@ -683,6 +686,9 @@ class VelocityGraphs:
         )
         entry = self.entries.get(key)
         if entry is None:
+            # Duration prediction and decoder replay never need the sampler weights.
+            if not self.entries:
+                self._pack_sampler_weights()
             if len(self.entries) == _SAMPLER_CACHE_ENTRIES:
                 self.entries.popitem(last=False)
             entry = _Velocity(self.model, conditions, mask)
