@@ -3,9 +3,9 @@
 Boolean key-padding masks make ``F.scaled_dot_product_attention`` ineligible for
 the FlashAttention backend, so masked attention silently falls back to slower
 kernels. This module routes masked attention to FlashAttention-3 varlen kernels
-when available (Hopper+, fp16/bf16) and otherwise to SDPA with a cuDNN-first
-backend priority. Diffusion graphs use the same availability check and build
-separate page tables for masks with holes.
+when available (Ampere+, fp16/bf16) and otherwise to SDPA with a cuDNN-first
+backend priority. On Hopper, diffusion graphs also use this check before
+building page tables for masks with holes.
 
 All helpers take tensors in (B, S, H, D) layout.
 
@@ -38,7 +38,7 @@ _SDPA_PRIORITY = [
     SDPBackend.MATH,
 ]
 
-_FA3_MIN_COMPUTE_CAPABILITY = 9
+_FA3_MIN_COMPUTE_CAPABILITY = 8
 _FA3_DTYPES = (torch.float16, torch.bfloat16)
 
 _fa3_device_ok_cache: dict[int, bool] = {}

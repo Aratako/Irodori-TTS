@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import torch
 
-from irodori_tts import generation
+from irodori_tts import attention, generation
 from irodori_tts.config import TrainConfig
 from irodori_tts.generation import generate_latents
 from irodori_tts.guidance import DEFAULT_TAG_SCALE, CfgGuidance
@@ -40,6 +40,25 @@ class GuidanceTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(2)
         torch.manual_seed(17)
+
+    @patch.dict("os.environ", IRODORI_ATTENTION_BACKEND="")
+    @patch.object(attention, "_fa3_varlen_func", object())
+    def test_fa3_varlen_dispatch_requires_ampere_and_a_working_kernel(self):
+        for capability, working, expected in (
+            ((7, 5), True, False),
+            ((8, 0), True, True),
+            ((8, 9), True, True),
+            ((8, 6), False, False),
+            ((9, 0), True, True),
+        ):
+            with (
+                self.subTest(capability=capability, working=working),
+                patch.dict(attention._fa3_device_ok_cache, clear=True),
+                patch.object(torch.cuda, "get_device_capability", return_value=capability),
+                patch.object(attention, "_fa3_probe", return_value=working),
+            ):
+                usable = attention.fa3_usable(torch.device("cuda:0"), torch.bfloat16)
+                self.assertEqual(usable, expected)
 
     def test_nonuniform_rf_schedule_preserves_the_guidance_boundaries(self):
         device = torch.device("cpu")
