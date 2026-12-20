@@ -12,6 +12,7 @@ from weakref import WeakValueDictionary
 
 import torch
 
+from irodori_tts.audio_io import find_flattening_point
 from irodori_tts.checkpoint import InferenceDefaults, LoadedCheckpoint, build_model
 from irodori_tts.codec import DACVAECodec
 from irodori_tts.generation import generate_latents
@@ -26,6 +27,34 @@ from irodori_tts.quantization import quantize_model
 from irodori_tts.reference import ReferenceWavCache
 from irodori_tts.request import check_condition_inputs, resolve_token_limits
 from tests.support import tiny_model
+
+
+class TailTrimmingTests(unittest.TestCase):
+    def test_first_flat_window_including_zero_padded_tail(self):
+        for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(device=device, dtype=dtype):
+                    latent = torch.tensor(
+                        [[1, -1], [1, 1], [0, 0], [0, 0], [1, 1], [0, 0]],
+                        device=device,
+                        dtype=dtype,
+                    )
+                    self.assertEqual(find_flattening_point(latent, window_size=2), 2)
+                    self.assertEqual(find_flattening_point(latent, window_size=8), 5)
+                    self.assertEqual(find_flattening_point(latent[:2], window_size=1), 2)
+                    self.assertEqual(find_flattening_point(latent[2:4]), 0)
+                    self.assertEqual(find_flattening_point(latent[:0]), 0)
+                    self.assertEqual(find_flattening_point(latent, window_size=0), 6)
+
+    def test_flat_window_uses_population_std_and_strict_thresholds(self):
+        latent = torch.tensor([[0.0, 1.0], [1.0, 1.0], [0.5, 0.5]])
+        for std, expected in [(0.5, 2), (0.6, 0)]:
+            self.assertEqual(
+                find_flattening_point(
+                    latent, target_value=0.5, window_size=1, std_threshold=std, mean_threshold=0.5
+                ),
+                expected,
+            )
 
 
 class RuntimeTests(unittest.TestCase):

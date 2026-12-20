@@ -51,7 +51,7 @@ def find_flattening_point(
     result is the start of the first window of ``window_size`` frames whose standard
     deviation is below ``std_threshold`` and whose mean is within ``mean_threshold`` of
     ``target_value`` (the sequence is treated as followed by zeros), or the number of frames
-    if there is no such window. What follows that window is not examined.
+    if there is no such window.
 
     Args:
       latent: (frames, latent_dim).
@@ -64,12 +64,10 @@ def find_flattening_point(
     if total_frames <= 0 or window_size <= 0:
         return total_frames
 
-    pad = torch.zeros((window_size, latent.shape[1]), device=latent.device, dtype=latent.dtype)
-    padded = torch.cat([latent, pad], dim=0)
-    for i in range(padded.shape[0] - window_size):
-        window = padded[i : i + window_size]
-        window_std = window.std(unbiased=False)
-        window_mean = window.mean()
-        if window_std < std_threshold and torch.abs(window_mean - target_value) < mean_threshold:
-            return int(i)
-    return total_frames
+    # Read back only the first matching index, rather than synchronizing on each window.
+    padded = torch.nn.functional.pad(latent, (0, 0, 0, window_size - 1))
+    windows = padded.unfold(0, window_size, 1)
+    std, mean = torch.std_mean(windows, dim=(1, 2), correction=0)
+    flat = (std < std_threshold) & ((mean - target_value).abs() < mean_threshold)
+    starts = torch.arange(total_frames, device=latent.device)
+    return int(torch.where(flat, starts, total_frames).amin())
