@@ -122,8 +122,7 @@ class RuntimeKey:
     codec_precision: str = "fp32"
     codec_deterministic_encode: bool = True
     codec_deterministic_decode: bool = True
-    # Encode reading text without rare long tokens (see token_split.py). The rule was tuned
-    # on v4.1 Small and is not evaluated on v5 yet.
+    # Split the listed single-token words that v5 misreads in reading text (see token_split.py).
     split_rare_tokens: bool = False
     low_vram: bool = False
     pin_memory: bool = True
@@ -179,7 +178,7 @@ class InferenceRuntime:
         self.model_cfg = model_cfg
         self.train_cfg = train_cfg
         self.model = model
-        # Captions always use the tokenizer as trained; reading text can avoid rare tokens.
+        # Captions always use the tokenizer as trained; reading text can split listed tokens.
         self.caption_tokenizer = tokenizer
         self.tokenizer = tokenizer
         if key.split_rare_tokens:

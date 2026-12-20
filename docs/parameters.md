@@ -384,7 +384,7 @@ reports that in the result's `messages`.
 | `codec_precision` | `--codec-precision` | `fp32` | `fp32` or `bf16`. The decoder of a fast-decoder codec runs in `fp32` either way. |
 | `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |
 | `codec_deterministic_decode` | `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Decode with the deterministic path of the codec. |
-| `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `False` | Encode the text without rare long tokens of the `sbintuitions/modernbert-ja-310m` tokenizer (an error for a checkpoint with another tokenizer). Captions and tags are not affected. Off by default: the rule has not been evaluated on v5. |
+| `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `False` | Split the single-token words listed in `irodori_tts/token_split.py` (`V5_TOKEN_SPLITS`, words that v5 garbles as one token and reads correctly from shorter tokens) into their listed tokens; every other token is unchanged. On those words, v5 Small read 7.9% of the test clips correctly without splitting and 98.5% with it. Captions and tags are not affected. An error for a checkpoint with a tokenizer other than `sbintuitions/modernbert-ja-310m`. |
 
 ### `SamplingRequest`: text, captions and adapter
 

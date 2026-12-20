@@ -454,7 +454,7 @@ The `irodori_tts` package:
 | `dataset.py` | Manifest index, dataset with window sampling, collator |
 | `tokenizer.py` | Tokenizer wrapper, strict length checks, control tokens |
 | `text_normalization.py` | Text normalization and tag handling |
-| `token_split.py` | Optional rare-token splitting of the text at inference |
+| `token_split.py` | Optional splitting of the listed single-token words that v5 misreads, at inference |
 | `lora.py` | LoRA presets and adapter loading |
 | `speaker_inversion.py` | Speaker Inversion embedding and its file format |
 | `quantization.py` | Quantization with torchao and the quantized checkpoint layout |

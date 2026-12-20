@@ -60,7 +60,7 @@ class PretrainedTextTokenizer:
         self.rare_token_splitter = None
 
     def with_rare_token_split(self) -> "PretrainedTextTokenizer":
-        """This tokenizer for reading text at inference, without rare long tokens.
+        """This tokenizer for reading text at inference, with the listed v5 tokens split.
 
         See token_split.py. The result shares the Hugging Face tokenizer; this object keeps
         encoding as before (captions, and everything in training).
@@ -182,7 +182,7 @@ def encode_text_conditions(
     checked strictly against the ``max_*_len`` token limits (see :func:`encode_strict`).
 
     ``caption_tokenizer`` encodes the captions when it is not ``tokenizer`` (inference
-    with rare-token splitting, which applies to reading text only).
+    with token splitting, which applies to reading text only).
 
     ``include_untagged_text`` adds ``untagged_ids`` / ``untagged_mask``: each transcript
     with its annotation tags removed, for the tag-drop branch of guidance. The mask row is
