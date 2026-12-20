@@ -145,6 +145,12 @@ def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
     )
 
 
+def _collate(batches: Sequence[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+    if len(batches) == 1:
+        return batches[0]
+    return {key: _right_pad_cat([batch[key] for batch in batches]) for key in batches[0]}
+
+
 def _record_stage(
     plans: Sequence[RequestPlan], name: str, seconds: float, log_fn: LogFn, *, detail: str = ""
 ) -> None:
@@ -466,6 +472,8 @@ class InferenceRuntime:
         The requests must agree on everything the sampler shares between rows (equal
         :func:`batch_compatibility_key`); text, captions, reference, length, seed and
         candidate count may differ. Each candidate of each request is one row of the batch.
+        Automatic durations are predicted together. Rounding can differ from predicting
+        each request alone, particularly with reduced precision.
 
         ``log_fn`` receives progress lines, ``step_callback(done, total)`` is called before
         the first sampling step and after each step.
@@ -498,11 +506,12 @@ class InferenceRuntime:
             for plan in plans:
                 plan.messages.extend(lora_messages)
                 plan.stage_timings.extend(lora_timings)
-            conditions = self._prepare_requests(
+            batch, conditions = self._prepare_requests(
                 plans, include_untagged_text=tag_scale is not None, log_fn=log
             )
             latents = self._generate(
                 plans,
+                batch=batch,
                 conditions=conditions,
                 tag_scale=tag_scale,
                 step_callback=step_callback,
@@ -646,9 +655,11 @@ class InferenceRuntime:
 
     def _prepare_requests(
         self, plans: Sequence[RequestPlan], *, include_untagged_text: bool, log_fn: LogFn
-    ) -> Conditions | None:
-        """Resolve lengths and return the encoded conditions if they also fit generation."""
-        shared = None
+    ) -> tuple[dict[str, torch.Tensor], Conditions | None]:
+        """Resolve lengths and share the encoded conditions when both passes have the same rows."""
+        automatic = []
+        duration_inputs = []
+        sample_limits = []
         for plan in plans:
             new_text = self._prepare_inputs(plan, include_untagged_text, log_fn)
             max_samples = (
@@ -668,24 +679,37 @@ class InferenceRuntime:
                     "This checkpoint has no Duration Predictor; set seconds (--seconds)."
                 )
 
-            start = start_timer(self.model_device)
-            self._use_weights("model")
-            batch = plan.condition_batch
+            automatic.append(plan)
+            sample_limits.append(max_samples)
+            inputs = plan.condition_batch
             if new_text is not None:
-                batch = {**batch, "text_ids": new_text[0], "text_mask": new_text[1]}
-            conditions = self._encode_conditions(batch, plan.req)
-            log_frames = self.model.duration_log_frames(conditions, batch["text_ids"])
-            predicted_frames = torch.expm1(log_frames).float().mean().item()
+                inputs = {**inputs, "text_ids": new_text[0], "text_mask": new_text[1]}
+            duration_inputs.append(inputs)
+
+        batch = _collate([plan.condition_batch for plan in plans])
+        if not automatic:
+            return batch, None
+
+        # The predictor sees only the new text of a continuation, and no fixed-length rows.
+        share = len(automatic) == len(plans) and not any(p.req.original_text for p in plans)
+        start = start_timer(self.model_device)
+        self._use_weights("model")
+        inputs = batch if share else _collate(duration_inputs)
+        conditions = self._encode_conditions(inputs, automatic[0].req)
+        log_frames = self.model.duration_log_frames(conditions, inputs["text_ids"])
+        frames = torch.expm1(log_frames).float()
+        if frames.numel() != len(automatic):
+            candidates = frames.split([plan.num_candidates for plan in automatic])
+            frames = torch.stack([values.mean() for values in candidates])
+        predictions = frames.tolist()
+        _record_stage(
+            automatic, "predict_duration", elapsed_seconds(start, self.model_device), log_fn
+        )
+        for plan, predicted, limit in zip(automatic, predictions, sample_limits, strict=True):
             plan.target_frames, plan.target_samples = self._predicted_target_length(
-                plan, predicted_frames, max_samples=max_samples, log_fn=log_fn
+                plan, predicted, max_samples=limit, log_fn=log_fn
             )
-            _record_stage(
-                [plan], "predict_duration", elapsed_seconds(start, self.model_device), log_fn
-            )
-            # A continuation conditions the flow on both texts, but predicts only the new one.
-            if len(plans) == 1 and new_text is None:
-                shared = conditions
-        return shared
+        return batch, conditions if share else None
 
     def _load_speaker(self, plan: RequestPlan, *, log_fn: LogFn) -> dict[str, torch.Tensor | None]:
         """The speaker condition of every candidate: a Speaker Inversion embedding
@@ -917,6 +941,7 @@ class InferenceRuntime:
         self,
         plans: Sequence[RequestPlan],
         *,
+        batch: dict[str, torch.Tensor],
         conditions: Conditions | None,
         tag_scale: float | None,
         step_callback: Callable[[int, int], None] | None,
@@ -933,10 +958,6 @@ class InferenceRuntime:
             first.guidance, scale_tag=DEFAULT_TAG_SCALE if tag_scale is None else tag_scale
         )
         start = start_timer(self.model_device)
-        batch = {
-            key: _right_pad_cat([plan.condition_batch[key] for plan in plans])
-            for key in first.condition_batch
-        }
         self._use_weights("model")
         if conditions is None:
             conditions = self._encode_conditions(batch, first.req)

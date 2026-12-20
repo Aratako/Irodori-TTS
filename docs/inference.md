@@ -442,7 +442,11 @@ rarely help beyond the default.
   exits without generating audio. It runs only the Duration Predictor, so it takes a
   fraction of a second once the model is loaded: use it to fit a text to a target length
   before generating. From Python, `InferenceRuntime.predict_seconds(request)` returns the
-  same number.
+  same number for a single request.
+- `InferenceRuntime.synthesize_batch` predicts durations together for requests without
+  `seconds`. Batch composition can affect rounding, especially in BF16. A difference of
+  one frame changes the duration by 40 ms and can also change the generated voice.
+  Set `seconds` when you need a fixed duration.
 - One generation is at most as long as a training clip, 60 seconds for the released model.
   Split longer texts at sentence boundaries, and
   use [continuation](#continuation) to keep the pieces coherent.

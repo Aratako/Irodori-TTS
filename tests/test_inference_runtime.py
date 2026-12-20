@@ -352,6 +352,54 @@ class RuntimeTests(unittest.TestCase):
                 torch.equal(getattr(actual, name + "_mask"), getattr(expected, name + "_mask"))
             )
 
+    def test_duration_batch_preserves_candidate_groups_and_per_request_limits(self):
+        runtime = self._runtime()
+        first = SamplingRequest(
+            text="two words",
+            num_candidates=2,
+            duration_scale=1.2,
+            num_steps=1,
+            trim_tail=False,
+            seed=9,
+        )
+        manual = replace(first, text="fixed", seconds=0.6, num_candidates=1)
+        last = replace(first, text="one", num_candidates=1, max_seconds=1.25)
+        with patch.object(
+            runtime.model,
+            "duration_log_frames",
+            return_value=torch.log1p(torch.tensor([20.0, 30.0, 40.0])),
+        ) as predict:
+            results = runtime.synthesize_batch([first, manual, last])
+        predict.assert_called_once()
+        self.assertEqual(predict.call_args.args[0].text_mask.sum(1).tolist(), [2, 2, 1])
+        self.assertEqual(
+            [[audio.shape[-1] for audio in r.audios] for r in results], [[60, 60], [30], [62]]
+        )
+        self.assertEqual(
+            ["predict_duration" in dict(r.stage_timings) for r in results], [True, False, True]
+        )
+
+    def test_batch_encodes_once_and_keeps_continuation_transcripts_separate(self):
+        runtime = self._runtime()
+        req = SamplingRequest(text="one", num_steps=1, trim_tail=False, seed=2)
+        second = replace(req, text="two words", seed=3)
+        with patch.object(
+            runtime.model, "encode_conditions", wraps=runtime.model.encode_conditions
+        ) as encode:
+            runtime.synthesize_batch([req, second])
+            encode.assert_called_once()
+            with tempfile.TemporaryDirectory() as tmp:
+                history = Path(tmp) / "history.pt"
+                torch.save(torch.randn(4, 4), history)
+                continuation = replace(
+                    second, original_text="three old words ", continuation_latent=str(history)
+                )
+                runtime.synthesize_batch([req, continuation])
+        self.assertEqual(
+            [c.args[0]["text_mask"].sum(1).tolist() for c in encode.call_args_list],
+            [[1, 2], [1, 2], [1, 5]],
+        )
+
     def test_continuation_and_duration_inputs_of_a_request(self):
         runtime = self._runtime()
         # Force 25 frames; inspect that the predictor is called on the additional
