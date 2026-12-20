@@ -466,8 +466,13 @@ can affect another row whose own duration stays the same. To turn off graph repl
 pass `--no-rf-cuda-graph` for RF or `--no-mf-cuda-graph` for MeanFlow, or uncheck
 **CUDA Graph replay** in Gradio.
 
+With the v5 ModernBERT backbone, automatic duration prediction runs in the encoder
+graph. The runtime parses bracket and scope tags on the CPU before replay.
+
 The cache uses additional GPU memory and holds up to 16 encoder shapes and 16 sampling
-shapes. It requires the context K/V cache and resident weights. Low-VRAM mode, torchao
+shapes. The fast decoder caches up to 16 shapes for single clips
+of at most 512 frames without continuation audio, on the same GPU as the model.
+Graph replay requires the context K/V cache and resident weights. Low-VRAM mode, torchao
 quantization and loading a LoRA adapter disable it. Alternating guidance and speaker K/V
 scaling keep RF velocity graphs local to each call.
 

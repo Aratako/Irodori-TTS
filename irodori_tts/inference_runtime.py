@@ -670,8 +670,16 @@ class InferenceRuntime:
         return self._velocity_graphs
 
     def _encode_conditions(
-        self, batch: dict[str, torch.Tensor], req: SamplingRequest
-    ) -> Conditions:
+        self,
+        batch: dict[str, torch.Tensor],
+        req: SamplingRequest,
+        *,
+        predict_duration: bool = False,
+    ) -> tuple[Conditions, torch.Tensor | None]:
+        # Keep the collated transcript on the host for tag parsing before uploading it.
+        text = batch["text_ids"], batch["text_mask"]
+        for name in ("text_ids", "text_mask"):
+            batch[name] = batch[name].to(self.model_device, non_blocking=True)
         # The batch compatibility key requires identical condition availability across rows.
         graphs = self._graphs_for(req)
         flags = {
@@ -684,8 +692,8 @@ class InferenceRuntime:
             and req.speaker_kind != "embed"
             and self.model.pretrained_text_backbone.backbone.config.model_type == "modernbert"
         ):
-            return graphs.encode(batch, **flags)
-        return self.model.encode_conditions(batch, include_prefix=False, **flags)
+            return graphs.encode(batch, duration_text=text if predict_duration else None, **flags)
+        return self.model.encode_conditions(batch, include_prefix=False, **flags), None
 
     def _prepare_requests(
         self, plans: Sequence[RequestPlan], *, include_untagged_text: bool, log_fn: LogFn
@@ -729,8 +737,11 @@ class InferenceRuntime:
         start = start_timer(self.model_device)
         self._use_weights("model")
         inputs = batch if share else _collate(duration_inputs)
-        conditions = self._encode_conditions(inputs, automatic[0].req)
-        log_frames = self.model.duration_log_frames(conditions, inputs["text_ids"])
+        conditions, log_frames = self._encode_conditions(
+            inputs, automatic[0].req, predict_duration=True
+        )
+        if log_frames is None:
+            log_frames = self.model.duration_log_frames(conditions, inputs["text_ids"])
         frames = torch.expm1(log_frames).float()
         if frames.numel() != len(automatic):
             candidates = frames.split([plan.num_candidates for plan in automatic])
@@ -896,10 +907,9 @@ class InferenceRuntime:
         )
         new_text = None
         if req.original_text:
-            ids, mask = encode_strict(
+            new_text = encode_strict(
                 self.tokenizer, [plan.normalized_text.strip()] * rows, plan.max_text_len, "text"
             )
-            new_text = ids.to(self.model_device), mask.to(self.model_device)
         _record_stage([plan], "tokenize_text", elapsed_seconds(start, self.model_device), log_fn)
         speaker = self._load_speaker(plan, log_fn=log_fn)
         plan.history_latent, elapsed_frames = self._load_history(plan)
@@ -916,9 +926,12 @@ class InferenceRuntime:
         batch["prefix_latent"], batch["prefix_mask"] = pad_latents([plan.history_latent] * rows)
         batch["target_start"] = torch.full((rows,), elapsed_frames, dtype=torch.long)
         plan.condition_batch = {
-            key: value.to(
+            key: value
+            if key in ("text_ids", "text_mask")
+            else value.to(
                 device=self.model_device,
                 dtype=self._model_dtype if value.is_floating_point() else value.dtype,
+                non_blocking=True,
             )
             for key, value in batch.items()
         }
@@ -994,7 +1007,7 @@ class InferenceRuntime:
         start = start_timer(self.model_device)
         self._use_weights("model")
         if conditions is None:
-            conditions = self._encode_conditions(batch, first.req)
+            conditions, _ = self._encode_conditions(batch, first.req)
         graphs = self._graphs_for(first.req)
         latents = generate_latents(
             self.model,
@@ -1129,6 +1142,16 @@ class InferenceRuntime:
         """Decode latents (B, frames, latent_dim) to audio (B, 1, samples) on the CPU."""
         history = plan.history_latent
         if len(history) == 0:
+            if (
+                self.codec_device.type == "cuda"
+                and self.model_device == self.codec_device
+                and plan.num_candidates == 1
+                and latents.shape[1] <= 512
+                and isinstance(self.codec.model.decoder, LFMDecoder)
+            ):
+                graphs = self._graphs_for(plan.req)
+                if graphs is not None:
+                    return graphs.decode(self.codec.model.decoder, latents)
             return self.codec.decode_latent(latents).cpu()
         # Decode a continuation with one second of its history as left context,
         # then drop that context from the output.

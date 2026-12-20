@@ -15,7 +15,8 @@ from irodori_tts.layers import half_rotary
 from irodori_tts.model import JointAttention, TextToLatentRFDiT
 from irodori_tts.rf import sample_euler_rf_cfg
 from irodori_tts.velocity_graphs import VelocityGraphs
-from tests.support import batch, make_nonzero, tiny_config
+from tests.support import batch, make_nonzero, tiny_config, tiny_model
+from tests.test_codec import tiny_decoder
 
 requires_graphs = unittest.skipUnless(
     torch.cuda.is_available()
@@ -30,6 +31,50 @@ class GuidanceTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(2)
         torch.manual_seed(17)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_duration_graph_refreshes_brackets_scopes_and_padding(self):
+        model = tiny_model(use_duration_predictor=True).cuda().eval()
+        predictor = model.duration_predictor
+        for head in (
+            predictor.token_out_proj,
+            predictor.unit_out_proj,
+            predictor.scope_rate_out_proj,
+        ):
+            head.weight.normal_(std=0.2)
+        graphs = VelocityGraphs(model)
+        inputs = batch("cuda")
+        for rows in (
+            [[2, 3, 0], [10, 11, 4]],
+            [[32, 34, 2, 35, 33], [5, 10, 6, 3, 0]],
+            [[4, 5, 11, 6], [32, 4, 33, 0]],
+            [[4, 2, 11, 10], [3, 0, 0, 0]],
+        ):
+            ids = torch.tensor(rows)
+            mask = ids != 0
+            inputs.update(text_ids=ids.cuda(), text_mask=mask.cuda())
+            conditions, frames = graphs.encode(
+                inputs,
+                has_reference=True,
+                has_voice=True,
+                has_style=True,
+                duration_text=(ids, mask),
+            )
+            expected = model.duration_log_frames(conditions, inputs["text_ids"])
+            torch.testing.assert_close(frames, expected)
+        self.assertEqual(len(graphs.encoders), 2)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_decoder_graph_reuses_buffers_without_leaking_the_padded_tail(self):
+        graphs = VelocityGraphs(tiny_model().cuda().eval())
+        decoder = tiny_decoder().cuda()
+        for length in (31, 5, 33, 9, 31):
+            clips = torch.randn(1, length, 8, device="cuda")
+            expected = decoder(clips.transpose(1, 2)).cpu()
+            torch.testing.assert_close(graphs.decode(decoder, clips), expected)
+        self.assertEqual(len(graphs.decoders), 2)
 
     @requires_graphs
     @torch.inference_mode()
@@ -72,7 +117,7 @@ class GuidanceTests(unittest.TestCase):
                     args = {"num_steps": steps, "seed": [1, 2], "max_clip_frames": 64}
                     lengths = [frames, frames - 2]
                     expected = generate_latents(model, inputs, lengths, **args)
-                    conditions = graphs.encode(
+                    conditions, _ = graphs.encode(
                         inputs, has_reference=True, has_voice=True, has_style=True
                     )
                     actual = generate_latents(

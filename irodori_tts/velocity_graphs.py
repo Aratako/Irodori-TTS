@@ -1,4 +1,4 @@
-"""CUDA graphs for the repeated condition projection and velocity calls of one runtime."""
+"""CUDA graphs for conditioning, sampling and fast decoding in one inference runtime."""
 
 from __future__ import annotations
 
@@ -9,6 +9,9 @@ import torch
 import torch.nn.functional as F
 
 from .conditions import Conditions
+from .duration_units import DurationTokenLayout, build_duration_token_layout
+from .layers import masked_mean
+from .lfm_decoder import LFMDecoder
 from .model import TextToLatentRFDiT
 
 _CACHE_ENTRIES = 16
@@ -146,6 +149,91 @@ class VelocityGraphs:
         self.entries: OrderedDict[tuple[int, ...], _Velocity] = OrderedDict()
         self.schedule = None
         self.encoders = OrderedDict()
+        self.decoders = OrderedDict()
+        self.tag_tables = None
+
+    def _duration_layout(self, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor | None:
+        """Build compact tag indices on the host while token IDs still reside there."""
+        if self.tag_tables is None:
+            predictor = self.model.duration_predictor
+            codes = predictor.bracket_codes.cpu()
+            if not codes.any():
+                raise RuntimeError(
+                    "Duration bracket code table is empty; set it with set_bracket_codes()."
+                )
+            opens = predictor.scope_open_ids.cpu()
+            closes = predictor.scope_close_ids.cpu()
+            special = codes != 0
+            if opens.numel():
+                special[opens] = True
+                special[closes] = True
+            self.tag_tables = codes, opens, closes, special
+        codes, opens, closes, special = self.tag_tables
+        if not special[ids].any():
+            return None
+        layout = build_duration_token_layout(
+            ids, mask, bracket_codes=codes, scope_open_ids=opens, scope_close_ids=closes
+        )
+        # Each valid token addresses the padded encoder output. The extra entries
+        # are silent and have no bracket unit or enclosing scope.
+        rows, cols = mask.nonzero(as_tuple=True)
+        width = _width(ids.shape[1])
+        size = len(ids) * width
+        indices = F.pad(rows * width + cols, (0, size - len(rows)))
+        layout = layout.padded_to(size)
+        return torch.cat(
+            (indices[:, None], layout.silent[:, None], layout.unit[:, None], layout.scope_source), 1
+        )
+
+    def _duration(self, c: Conditions, meta: torch.Tensor | None) -> torch.Tensor:
+        predictor = self.model.duration_predictor
+        h = predictor.token_states(
+            c.text,
+            c.speaker,
+            c.speaker_mask.any(1),
+            masked_mean(c.voice, c.voice_mask),
+            masked_mean(c.style, c.style_mask),
+        )
+        if meta is None:
+            logits = predictor.token_out_proj(predictor.token_out_norm(h)).squeeze(-1)
+            frames = F.softplus(logits.float()).masked_fill(~c.text_mask, 0).sum(1)
+        else:
+            layout = DurationTokenLayout(meta[:, 1].bool(), meta[:, 2], meta[:, 3:])
+            index = meta[:, 0]
+            frames, _ = predictor.sum_token_frames(
+                h.flatten(0, 1)[index], index // h.shape[1], len(h), layout
+            )
+        return torch.log1p(frames.clamp_min(0))
+
+    def decode(self, decoder: LFMDecoder, clips: torch.Tensor) -> torch.Tensor:
+        """Replay the fast decoder after sampling and copy the waveforms out before reuse."""
+        key = _width(clips.shape[1])
+        cached = self.decoders.get(key)
+        if cached is None:
+            if len(self.decoders) == _CACHE_ENTRIES:
+                self.decoders.popitem(last=False)
+            inputs = _buffer(clips)
+            counts = torch.empty(1, dtype=torch.long, device=clips.device)
+        else:
+            self.decoders.move_to_end(key)
+            inputs, counts, graph, output = cached
+        _load(inputs, clips)
+        counts.fill_(clips.shape[1])
+        if cached is None:
+
+            def run():
+                return decoder.decode_frames(inputs.transpose(1, 2), lengths=counts)
+
+            graph = torch.cuda.CUDAGraph()
+            current = torch.cuda.current_stream(clips.device)
+            self.stream.wait_stream(current)
+            with torch.cuda.stream(self.stream):
+                run()
+                output = _capture(graph, self.pool, run)
+            current.wait_stream(self.stream)
+            self.decoders[key] = inputs, counts, graph, output
+        graph.replay()
+        return output[:, :, : clips.shape[1] * decoder.samples_per_frame].cpu()
 
     def encode(
         self,
@@ -154,7 +242,8 @@ class VelocityGraphs:
         has_reference: bool,
         has_voice: bool,
         has_style: bool,
-    ) -> Conditions:
+        duration_text: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[Conditions, torch.Tensor | None]:
         """Encode on padded inputs and return states valid until the next encoding."""
         keys = (
             "text_ids",
@@ -167,7 +256,10 @@ class VelocityGraphs:
             "ref_mask",
             "target_start",
         )
+        meta = self._duration_layout(*duration_text) if duration_text is not None else None
         key = (
+            duration_text is not None,
+            meta is not None,
             has_reference,
             has_voice,
             has_style,
@@ -182,23 +274,33 @@ class VelocityGraphs:
             if len(self.encoders) == _CACHE_ENTRIES:
                 self.encoders.popitem(last=False)
             inputs = {k: _buffer(batch[k]) for k in keys}
+            if meta is not None:
+                inputs["layout"] = torch.empty_like(meta, device=self.model.device)
         else:
             self.encoders.move_to_end(key)
             inputs, graph, output, _ = cached
         for name in keys:
             _load(inputs[name], batch[name])
+        if meta is not None:
+            inputs["layout"].copy_(meta, non_blocking=True)
         if cached is None:
             # Prefix audio is encoded separately after the target lengths are known.
             inputs["prefix_mask"] = batch["prefix_mask"].new_zeros(len(batch["text_ids"]), 1)
 
             def run():
-                return self.model.encode_conditions(
+                states = self.model.encode_conditions(
                     inputs,
                     include_prefix=False,
                     has_reference=has_reference,
                     has_voice=has_voice,
                     has_style=has_style,
                 )
+                frames = (
+                    self._duration(states, inputs.get("layout"))
+                    if duration_text is not None
+                    else None
+                )
+                return states, frames
 
             graph = torch.cuda.CUDAGraph()
             current = torch.cuda.current_stream(self.model.device)
@@ -211,6 +313,7 @@ class VelocityGraphs:
             # original storage alive while a graph can still read it.
             self.encoders[key] = inputs, graph, output, self.model.speaker_encoder._freqs_cis_cache
         graph.replay()
+        output, log_frames = output
         return Conditions(
             output.text[:, : batch["text_ids"].shape[1]],
             batch["text_mask"],
@@ -224,7 +327,7 @@ class VelocityGraphs:
             output.prefix_mask,
             output.prefix_positions,
             output.target_start,
-        )
+        ), log_frames
 
     def modulations(self, times: torch.Tensor, schedule: tuple) -> torch.Tensor:
         """Time, shift, scale and gate are shared by all rows of every CFG phase."""

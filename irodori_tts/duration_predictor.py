@@ -281,6 +281,27 @@ class DurationPredictor(nn.Module):
         speaker_vec = speaker_state[:, 0].to(device=device, dtype=dtype)
         return torch.where(has_speaker[:, None], speaker_vec, null_vec)
 
+    def token_states(
+        self,
+        text_state: torch.Tensor,
+        speaker_state: torch.Tensor,
+        has_speaker: torch.Tensor,
+        voice_vec: torch.Tensor,
+        style_vec: torch.Tensor,
+    ) -> torch.Tensor:
+        """Predict each token independently before pooling the bracket and scope tags."""
+        speaker_vec = self._speaker_vec(
+            batch_size=text_state.shape[0],
+            device=text_state.device,
+            dtype=text_state.dtype,
+            speaker_state=speaker_state,
+            has_speaker=has_speaker,
+        )
+        h = self.token_input_proj(text_state)
+        for block in self.token_blocks:
+            h = block(h, speaker_vec, voice_vec, style_vec)
+        return h
+
     def _frames(
         self,
         text_state: torch.Tensor,
@@ -302,16 +323,7 @@ class DurationPredictor(nn.Module):
         has_speaker = has_speaker.to(device=text_state.device, dtype=torch.bool)
         if has_speaker.ndim != 1 or has_speaker.shape[0] != text_state.shape[0]:
             raise ValueError(f"has_speaker must have shape (B,), got {tuple(has_speaker.shape)}")
-        speaker_vec = self._speaker_vec(
-            batch_size=text_state.shape[0],
-            device=text_state.device,
-            dtype=text_state.dtype,
-            speaker_state=speaker_state,
-            has_speaker=has_speaker,
-        )
-        h = self.token_input_proj(text_state)
-        for block in self.token_blocks:
-            h = block(h, speaker_vec, voice_vec, style_vec)
+        h = self.token_states(text_state, speaker_state, has_speaker, voice_vec, style_vec)
         batch_size, seq_len = text_mask.shape
         layout = self.token_layout(text_ids, text_mask)
         rows = torch.arange(batch_size, device=h.device)[:, None].expand(batch_size, seq_len)[
