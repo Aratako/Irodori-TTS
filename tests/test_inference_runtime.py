@@ -26,7 +26,7 @@ from irodori_tts.inference_runtime import (
 from irodori_tts.lfm_decoder import LFMDecoder
 from irodori_tts.quantization import quantize_model
 from irodori_tts.reference import ReferenceWavCache
-from irodori_tts.request import check_condition_inputs, resolve_token_limits
+from irodori_tts.request import check_condition_inputs, resolve_schedule, resolve_token_limits
 from tests.support import tiny_model
 
 
@@ -705,6 +705,28 @@ class RuntimeTests(unittest.TestCase):
 
 
 class RequestValidationTests(unittest.TestCase):
+    def test_rf_defaults_follow_the_selected_device_and_explicit_options(self):
+        def schedule(device="cuda", meanflow=False, **kwargs):
+            return resolve_schedule(
+                SamplingRequest(text="test", **kwargs),
+                is_meanflow=meanflow,
+                device=torch.device(device),
+            )
+
+        with patch.object(torch.version, "cuda", "12.8"):
+            self.assertEqual(schedule(), (24, "nonuniform"))
+            self.assertEqual(schedule("cuda:1", rf_cuda_graph=False), (24, "nonuniform"))
+            self.assertEqual(schedule("cpu"), (40, "linear"))
+            self.assertEqual(schedule("mps"), (40, "linear"))
+            self.assertEqual(schedule(num_steps=24), (24, "linear"))
+            self.assertEqual(schedule(num_steps=40), (40, "linear"))
+            self.assertEqual(schedule(t_schedule_mode="linear"), (40, "linear"))
+            self.assertEqual(schedule(t_schedule_mode="sway"), (40, "sway"))
+            self.assertEqual(schedule("cpu", t_schedule_mode="nonuniform"), (24, "nonuniform"))
+            self.assertEqual(schedule(meanflow=True), (4, "linear"))
+        with patch.object(torch.version, "cuda", None):
+            self.assertEqual(schedule(), (40, "linear"))
+
     def test_reference_cap_must_be_finite(self):
         for value in (float("nan"), float("inf"), -float("inf")):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "max_ref_seconds"):

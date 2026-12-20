@@ -53,12 +53,12 @@ class InferCliTests(unittest.TestCase):
         self.seen = seen
         return seen["key"], seen.get("request")
 
-    def test_nonuniform_rf_schedule_is_opt_in(self):
+    def test_explicit_rf_steps_and_schedule_reach_the_runtime(self):
         _, request = self.run_cli("--num-steps", "24", "--t-schedule-mode", "nonuniform")
         self.assertEqual(request.num_steps, 24)
         self.assertEqual(request.t_schedule_mode, "nonuniform")
         _, uniform = self.run_cli("--num-steps", "24")
-        self.assertEqual(uniform.t_schedule_mode, "linear")
+        self.assertEqual(uniform.t_schedule_mode, "auto")
 
     def test_defaults_are_those_of_the_request(self):
         key, request = self.run_cli()

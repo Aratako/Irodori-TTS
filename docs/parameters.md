@@ -432,13 +432,13 @@ reports that in the result's `messages`.
 
 | Field | Option | Default | Description |
 | --- | --- | --- | --- |
-| `num_steps` | `--num-steps` | `None` | Sampling steps. `None`: 40 for an RF checkpoint, 4 for a MeanFlow checkpoint. |
+| `num_steps` | `--num-steps` | `None` | With the default schedule, RF uses 24 steps on NVIDIA and 40 elsewhere. MeanFlow uses 4. |
 | `seed` | `--seed` | `None` | Seed of the initial noise; `None` draws a random one (reported as `used_seed`). Candidate `i` uses `seed + 100000 * i`. |
 | `num_candidates` | `--num-candidates` | `1` | Number of candidates generated in one batched pass. |
 | `context_kv_cache` | `--context-kv-cache` / `--no-context-kv-cache` | `True` | Project the condition keys and values once and reuse them at every step. |
 | `rf_cuda_graph` | `--rf-cuda-graph` / `--no-rf-cuda-graph` | `True` | Reuse [CUDA graphs](inference.md#cuda-graphs) for RF inference on supported NVIDIA GPUs. |
 | `mf_cuda_graph` | `--mf-cuda-graph` / `--no-mf-cuda-graph` | `True` | Reuse [CUDA graphs](inference.md#cuda-graphs) for MeanFlow inference on supported NVIDIA GPUs. |
-| `t_schedule_mode` | `--t-schedule-mode` | `linear` | RF time schedule. Choose `linear`, `nonuniform` (requires 24 steps), or `sway` (Sway Sampling). |
+| `t_schedule_mode` | `--t-schedule-mode` | `auto` | RF time schedule. `auto` uses the device default or uniform spacing for an explicit step count. `linear` and `sway` default to 40 steps. `nonuniform` uses exactly 24. |
 | `sway_coeff` | `--sway-coeff` | `-1.0` | Sway Sampling coefficient; negative values spend more steps near the noise end. |
 | `truncation_factor` | `--truncation-factor` | `None` | Multiply the initial noise by this factor. `None` leaves it unscaled. |
 | `rescale_k` | `--rescale-k` | `None` | Temporal score rescaling, parameter k. Set together with `rescale_sigma`. |

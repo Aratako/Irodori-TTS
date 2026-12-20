@@ -22,6 +22,7 @@ from .guidance import DEFAULT_TAG_SCALE, CfgGuidance
 from .text_normalization import normalize_text, tag_dropout_text
 
 DEFAULT_RF_STEPS = 40
+NONUNIFORM_RF_STEPS = 24
 DEFAULT_MEANFLOW_STEPS = 4
 # Flow time down to which speaker_kv_scale applies when a request sets no speaker_kv_min_t.
 DEFAULT_SPEAKER_KV_MIN_T = 0.9
@@ -82,7 +83,7 @@ class SamplingRequest:
     max_seconds: float | None = None
 
     # --- sampling
-    # None: 40 steps for an RF model, 4 for a MeanFlow model.
+    # An explicit step count uses a linear grid unless a schedule is also supplied.
     num_steps: int | None = None
     # None draws a random seed; candidate i uses seed + 100000 * i.
     seed: int | None = None
@@ -109,7 +110,7 @@ class SamplingRequest:
     speaker_kv_min_t: float | None = None
     speaker_kv_max_layers: int | None = None
     speaker_uncond_mode: str = "mask"
-    t_schedule_mode: str = "linear"
+    t_schedule_mode: str = "auto"
     sway_coeff: float = -1.0
 
     # --- decoding
@@ -359,13 +360,30 @@ def check_condition_inputs(req: SamplingRequest) -> None:
         )
 
 
-def resolve_num_steps(req: SamplingRequest, *, is_meanflow: bool) -> int:
-    """The number of sampling steps: the request's, else the default of the model kind."""
-    default = DEFAULT_MEANFLOW_STEPS if is_meanflow else DEFAULT_RF_STEPS
+def default_rf_steps(device: torch.device) -> int:
+    if device.type == "cuda" and torch.version.cuda is not None:
+        return NONUNIFORM_RF_STEPS
+    return DEFAULT_RF_STEPS
+
+
+def resolve_schedule(
+    req: SamplingRequest, *, is_meanflow: bool, device: torch.device
+) -> tuple[int, str]:
+    """Only an implicit RF schedule on NVIDIA selects the short nonuniform grid."""
+    mode = req.t_schedule_mode.strip().lower()
+    if is_meanflow:
+        default, mode = DEFAULT_MEANFLOW_STEPS, "linear"
+    elif mode == "auto" and req.num_steps is None:
+        default = default_rf_steps(device)
+        mode = "nonuniform" if default == NONUNIFORM_RF_STEPS else "linear"
+    else:
+        if mode == "auto":
+            mode = "linear"
+        default = NONUNIFORM_RF_STEPS if mode == "nonuniform" else DEFAULT_RF_STEPS
     num_steps = default if req.num_steps is None else int(req.num_steps)
     if num_steps <= 0:
         raise ValueError(f"num_steps must be > 0, got {req.num_steps}")
-    return num_steps
+    return num_steps, mode
 
 
 def resolve_duration_bounds(

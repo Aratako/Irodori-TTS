@@ -426,15 +426,22 @@ guiding all of them at every step (tags are guided together with the text). Each
 differs from the default `independent`; scales found for one mode do not carry over to the
 other.
 
-`--num-steps` (default 40) trades speed for quality. Fewer steps are faster; more steps
-rarely help beyond the default.
+For RF, the runtime defaults to 24 nonuniform Euler updates on NVIDIA GPUs and
+40 uniform updates elsewhere. The short schedule keeps the first 14 and last two
+intervals of the 40-step grid and covers the middle 24 intervals in eight larger
+steps. This preserves more early guidance than 24 uniform steps. The voice and
+pronunciation can change even with the same seed.
 
-For RF, use `--num-steps 24 --t-schedule-mode nonuniform` to try the 24 Euler updates
-used by SGLang-Omni on NVIDIA GPUs. This keeps the first 14 and last two intervals
-of the 40-step grid and covers the middle 24 intervals in eight larger steps. It spends
-more updates on early guidance than `--num-steps 24` alone, which uses uniform spacing.
-The voice and pronunciation can change even with the same seed. To return to the
-default, omit both options. MeanFlow uses its own schedule.
+| RF options | Schedule |
+| --- | --- |
+| Omit both options | Nonuniform 24 on NVIDIA, uniform 40 elsewhere |
+| `--num-steps 40` | Original uniform 40 |
+| `--num-steps 24` | Uniform 24 |
+| `--t-schedule-mode nonuniform` | Nonuniform 24 on any device |
+
+The Python request uses `num_steps=None` and `t_schedule_mode="auto"` by default.
+In Gradio, leave Sampling steps blank and select Auto for the device default.
+Disabling graph replay does not change the schedule. MeanFlow keeps its four steps.
 
 ## Length and speed
 
@@ -463,7 +470,7 @@ default, omit both options. MeanFlow uses its own schedule.
 ### CUDA graphs
 
 On NVIDIA Ampere and newer GPUs with Triton, the runtime reuses CUDA graphs by default
-for BF16 and FP32 inference. RF still uses 40 steps and MeanFlow uses 4. Keep the same
+for BF16 and FP32 inference. Keep the same
 runtime alive across requests to reuse the graphs. The first call for a new input shape
 takes extra time to record it. Use `--show-timings` to compare cold and warm calls.
 
@@ -519,8 +526,8 @@ Continuations, requests with multiple candidates and low-VRAM mode keep per-requ
 ## MeanFlow model
 
 [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) is
-a distilled model that generates in 4 steps by default instead of 40 (`--num-steps` changes
-the number). It is used the same way, with these differences:
+a distilled model that generates in 4 steps by default. Use `--num-steps` to change
+the number of steps. The following options apply to MeanFlow.
 
 - **No voice design.** It does not accept a Voice caption. Choose the voice with reference
   audio (or leave it unconstrained).

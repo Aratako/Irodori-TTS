@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import gradio as gr
+import torch
 
 from irodori_tts.checkpoint import meanflow_supports_voice_caption
 from irodori_tts.codec import FRAMES_PER_SECOND
@@ -45,6 +46,7 @@ from irodori_tts.request import (
     DEFAULT_MEANFLOW_STEPS,
     DEFAULT_RF_STEPS,
     DEFAULT_SPEAKER_KV_MIN_T,
+    default_rf_steps,
 )
 
 DEFAULT_HF_CHECKPOINT = "Aratako/Irodori-TTS-v5-Small"
@@ -272,10 +274,12 @@ class CheckpointTraits:
     has_duration_predictor: bool = True
     # Longest audio of one generation, in seconds.
     max_seconds: float = SamplingConfig.max_clip_frames / FRAMES_PER_SECOND
+    rf_steps: int = DEFAULT_RF_STEPS
 
     @classmethod
     def of(cls, runtime: InferenceRuntime) -> CheckpointTraits:
         return cls(
+            rf_steps=default_rf_steps(torch.device(runtime.key.model_device)),
             is_meanflow=runtime.is_meanflow,
             supports_voice_caption=meanflow_supports_voice_caption(
                 runtime.model_cfg, runtime.train_cfg
@@ -286,7 +290,7 @@ class CheckpointTraits:
 
     @property
     def default_steps(self) -> int:
-        return DEFAULT_MEANFLOW_STEPS if self.is_meanflow else DEFAULT_RF_STEPS
+        return DEFAULT_MEANFLOW_STEPS if self.is_meanflow else self.rf_steps
 
     @property
     def kind(self) -> str:
@@ -933,8 +937,8 @@ def _build_rf_section(c: dict[str, Any], w: dict[str, Any]) -> None:
         with gr.Row():
             c["t_schedule_mode"] = gr.Dropdown(
                 label="Time schedule",
-                info="Set Sampling steps to 24 for nonuniform.",
-                choices=["linear", "nonuniform", "sway"],
+                info="Auto uses 24 nonuniform steps on NVIDIA. Enter a step count for linear spacing.",
+                choices=["auto", "linear", "nonuniform", "sway"],
                 value=d["t_schedule_mode"],
             )
             c["sway_coeff"] = gr.Slider(

@@ -79,7 +79,7 @@ from .request import (
     resolve_duration_bounds,
     resolve_guidance,
     resolve_noise_options,
-    resolve_num_steps,
+    resolve_schedule,
     resolve_speaker_kv_options,
     resolve_text,
     resolve_token_limits,
@@ -576,7 +576,9 @@ class InferenceRuntime:
                 "use a speaker reference or no speaker condition"
             )
         uses_speaker = req.uses_speaker
-        num_steps = resolve_num_steps(req, is_meanflow=self.is_meanflow)
+        num_steps, schedule = resolve_schedule(
+            req, is_meanflow=self.is_meanflow, device=self.model_device
+        )
         log_fn(self._start_line(req, num_steps))
 
         manual_seconds, duration_scale, min_seconds, max_seconds = resolve_duration_bounds(
@@ -628,7 +630,7 @@ class InferenceRuntime:
                 "cfg_guidance_mode": guidance_mode,
                 **noise_options,
                 **speaker_kv_options,
-                "t_schedule_mode": str(req.t_schedule_mode),
+                "t_schedule_mode": schedule,
                 "sway_coeff": float(req.sway_coeff),
             },
             used_seed=used_seed,
