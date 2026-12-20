@@ -114,8 +114,24 @@ class GuidanceTests(unittest.TestCase):
         for length in (31, 5, 33, 9, 31):
             clips = torch.randn(1, length, 8, device="cuda")
             expected = decoder(clips.transpose(1, 2)).cpu()
-            torch.testing.assert_close(graphs.decode(decoder, clips), expected)
+            torch.testing.assert_close(graphs.decode(decoder, clips, [length])[0], expected[0])
         self.assertEqual(len(graphs.decoders), 2)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_packed_decoder_resets_positions_and_isolates_neighbours(self):
+        decoder = tiny_decoder().cuda()
+        graphs = VelocityGraphs(tiny_model().cuda().eval())
+        clips = torch.randn(3, 57, 8, device="cuda")
+        for lengths in ([7, 43, 9], [37, 1, 6], [12, 23, 57]):
+            actual = graphs.decode(decoder, clips, lengths)
+            for i, length in enumerate(lengths):
+                expected = decoder(clips[i : i + 1, :length].transpose(1, 2)).cpu()
+                torch.testing.assert_close(actual[i], expected[0])
+            clips[0].normal_(std=3)
+            clips[2].zero_()
+            changed = graphs.decode(decoder, clips, lengths)
+            torch.testing.assert_close(changed[1], actual[1], atol=0, rtol=0)
 
     @requires_graphs
     @torch.inference_mode()

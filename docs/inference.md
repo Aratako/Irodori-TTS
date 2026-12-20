@@ -487,8 +487,8 @@ the guidance branches of a single RF request. Each row attends only to its own f
 and conditions. Mask-only guidance branches share the projected condition keys and values.
 
 The cache uses additional GPU memory and holds up to 16 encoder shapes and 32 RF or
-16 MeanFlow sampling shapes. The fast decoder caches up to 16 shapes for single clips
-of at most 512 frames without continuation audio, on the same GPU as the model.
+16 MeanFlow sampling shapes. The fast decoder caches up to 16 shapes on the same GPU, including
+single clips of at most 512 frames and groups of clips without continuation audio.
 Graph replay requires the context K/V cache and resident weights. Low-VRAM mode, torchao
 quantization and loading a LoRA adapter disable it. Alternating guidance and speaker K/V
 scaling keep RF velocity graphs local to each call.
@@ -520,7 +520,9 @@ uv run --no-sync python infer.py --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
 - `--codec-precision bf16` applies to the encoder only; the decoder runs in `fp32`.
 
 On NVIDIA GPUs, `synthesize_batch` can decode requests of different lengths together
-with the fast decoder. Each group fits within one clip's frame budget after padding.
+with the fast decoder. Graph replay packs clips into one sequence with gaps that
+isolate neighbouring clips and resets the rotary positions for each clip. Each group
+fits within one clip's frame budget including gaps or padding.
 Continuations, requests with multiple candidates and low-VRAM mode keep per-request decoding.
 
 ## MeanFlow model

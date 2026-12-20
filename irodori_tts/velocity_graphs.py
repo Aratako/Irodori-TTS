@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from .conditions import CONDITION_NAMES, Conditions
 from .duration_units import DurationTokenLayout, build_duration_token_layout
 from .layers import half_rotary, masked_mean
-from .lfm_decoder import LFMDecoder
+from .lfm_decoder import DECODER_BLOCK, LFMDecoder
 from .model import TextToLatentRFDiT
 
 _CACHE_ENTRIES = 16
@@ -290,24 +290,35 @@ class VelocityGraphs:
             )
         return torch.log1p(frames.clamp_min(0))
 
-    def decode(self, decoder: LFMDecoder, clips: torch.Tensor) -> torch.Tensor:
+    def decode(
+        self, decoder: LFMDecoder, clips: torch.Tensor, lengths: list[int]
+    ) -> list[torch.Tensor]:
         """Replay the fast decoder after sampling and copy the waveforms out before reuse."""
-        key = _width(clips.shape[1])
+        gap = decoder.gap_frames
+        total = sum(lengths) + (len(lengths) - 1) * gap
+        key = ((total + DECODER_BLOCK - 1) // DECODER_BLOCK) * DECODER_BLOCK
         cached = self.decoders.get(key)
         if cached is None:
             if len(self.decoders) == _CACHE_ENTRIES:
                 self.decoders.popitem(last=False)
-            inputs = _buffer(clips)
-            counts = torch.empty(1, dtype=torch.long, device=clips.device)
+            inputs = clips.new_zeros(1, key, clips.shape[-1])
+            positions = torch.empty(key, dtype=torch.long, device=clips.device)
         else:
             self.decoders.move_to_end(key)
-            inputs, counts, graph, output = cached
-        _load(inputs, clips)
-        counts.fill_(clips.shape[1])
+            inputs, positions, graph, output = cached
+        indices = torch.full((key,), -1, dtype=torch.long)
+        starts = []
+        start = 0
+        for clip, length in zip(clips, lengths, strict=True):
+            starts.append(start)
+            inputs[0, start : start + length].copy_(clip[:length])
+            indices[start : start + length] = torch.arange(length)
+            start += length + gap
+        positions.copy_(indices, non_blocking=True)
         if cached is None:
 
             def run():
-                return decoder.decode_frames(inputs.transpose(1, 2), lengths=counts)
+                return decoder.decode_frames(inputs.transpose(1, 2), positions=positions)
 
             graph = torch.cuda.CUDAGraph()
             current = torch.cuda.current_stream(clips.device)
@@ -316,9 +327,11 @@ class VelocityGraphs:
                 run()
                 output = _capture(graph, self.pool, run)
             current.wait_stream(self.stream)
-            self.decoders[key] = inputs, counts, graph, output
+            self.decoders[key] = inputs, positions, graph, output
         graph.replay()
-        return output[:, :, : clips.shape[1] * decoder.samples_per_frame].cpu()
+        hop = decoder.samples_per_frame
+        audio = output[0, :, : total * hop].cpu()
+        return [audio[:, i * hop : (i + n) * hop] for i, n in zip(starts, lengths, strict=True)]
 
     def encode(
         self,

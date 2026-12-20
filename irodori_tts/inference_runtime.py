@@ -140,9 +140,13 @@ def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
     if tensors[0].ndim < 2:
         return torch.cat(tensors, dim=0)
     width = max(t.shape[1] for t in tensors)
+    if all(t.shape[1] == width for t in tensors):
+        return torch.cat(tensors)
     return torch.cat(
         [
-            torch.cat([t, t.new_zeros((t.shape[0], width - t.shape[1], *t.shape[2:]))], dim=1)
+            torch.nn.functional.pad(t, (0, 0) * (t.ndim - 2) + (0, width - t.shape[1]))
+            if t.shape[1] < width
+            else t
             for t in tensors
         ]
     )
@@ -680,8 +684,12 @@ class InferenceRuntime:
     ) -> tuple[Conditions, torch.Tensor | None]:
         # Keep the collated transcript on the host for tag parsing before uploading it.
         text = batch["text_ids"], batch["text_mask"]
-        for name in ("text_ids", "text_mask"):
-            batch[name] = batch[name].to(self.model_device, non_blocking=True)
+        for name, value in batch.items():
+            batch[name] = value.to(
+                device=self.model_device,
+                dtype=self._model_dtype if value.is_floating_point() else value.dtype,
+                non_blocking=True,
+            )
         # The batch compatibility key requires identical condition availability across rows.
         graphs = self._graphs_for(req)
         flags = {
@@ -927,16 +935,7 @@ class InferenceRuntime:
             batch.update(ref_latent=speaker["ref_latent"], ref_mask=speaker["ref_mask"])
         batch["prefix_latent"], batch["prefix_mask"] = pad_latents([plan.history_latent] * rows)
         batch["target_start"] = torch.full((rows,), elapsed_frames, dtype=torch.long)
-        plan.condition_batch = {
-            key: value
-            if key in ("text_ids", "text_mask")
-            else value.to(
-                device=self.model_device,
-                dtype=self._model_dtype if value.is_floating_point() else value.dtype,
-                non_blocking=True,
-            )
-            for key, value in batch.items()
-        }
+        plan.condition_batch = batch
         return new_text
 
     def _manual_target_length(self, plan: RequestPlan, *, log_fn: LogFn) -> tuple[int, int]:
@@ -1046,8 +1045,8 @@ class InferenceRuntime:
         log_fn: LogFn,
     ) -> Iterator[tuple[RequestPlan, list[torch.Tensor]]]:
         """Keep decode and watermarking in request order, including in low-VRAM mode."""
-        # Bound the padded batch by one full clip. The attention mask grows quadratically
-        # with the longest row. Keep candidate and continuation decoding unchanged.
+        # Bound each decoder call by one clip, including padding or gaps. Keep
+        # candidate and continuation decoding unchanged.
         rows = self.defaults.max_clip_frames // latents.shape[1]
         if (
             len(plans) > 1
@@ -1059,14 +1058,31 @@ class InferenceRuntime:
             and all(p.num_candidates == 1 and not len(p.history_latent) for p in plans)
         ):
             decoder = self.codec.model.decoder
-            for start in range(0, len(plans), rows):
-                group = plans[start : start + rows]
+            graphs = None
+            if self.model_device == self.codec_device:
+                graphs = self._graphs_for(plans[0].req)
+            start = 0
+            while start < len(plans):
+                if graphs is not None:
+                    stop = start + 1
+                    length = plans[start].target_frames
+                    while stop < len(plans):
+                        length += plans[stop].target_frames + decoder.gap_frames
+                        if length > self.defaults.max_clip_frames:
+                            break
+                        stop += 1
+                else:
+                    stop = start + rows
+                group = plans[start:stop]
                 timer = start_timer(self.model_device, self.codec_device)
                 lengths = [p.target_frames for p in group]
                 clips = latents[start : start + len(group), : max(lengths)]
-                z = clips.transpose(1, 2).contiguous().to(self.codec_device)
-                counts = torch.tensor(lengths, device=self.codec_device)
-                decoded = decoder.decode_frames(z, lengths=counts).cpu()
+                if graphs is not None:
+                    decoded = graphs.decode(decoder, clips, lengths)
+                else:
+                    z = clips.transpose(1, 2).contiguous().to(self.codec_device)
+                    counts = torch.tensor(lengths, device=self.codec_device)
+                    decoded = decoder.decode_frames(z, lengths=counts).cpu()
                 audios = [
                     audio[:, : self._kept_samples(plan, clip[: plan.target_frames])]
                     for plan, clip, audio in zip(group, clips, decoded, strict=True)
@@ -1080,6 +1096,7 @@ class InferenceRuntime:
                 )
                 for plan, audio in zip(group, audios, strict=True):
                     yield plan, [audio]
+                start = stop
             return
 
         candidates = latents.split([plan.num_candidates for plan in plans])
@@ -1153,7 +1170,9 @@ class InferenceRuntime:
             ):
                 graphs = self._graphs_for(plan.req)
                 if graphs is not None:
-                    return graphs.decode(self.codec.model.decoder, latents)
+                    return graphs.decode(self.codec.model.decoder, latents, [latents.shape[1]])[0][
+                        None
+                    ]
             return self.codec.decode_latent(latents).cpu()
         # Decode a continuation with one second of its history as left context,
         # then drop that context from the output.

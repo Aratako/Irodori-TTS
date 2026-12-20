@@ -127,6 +127,13 @@ class PretrainedTextTokenizer:
         ``add_bos`` (default: the tokenizer's setting) says so."""
         if self.rare_token_splitter is not None:
             token_ids = self.rare_token_splitter.encode(text)
+        elif (
+            torch.is_inference_mode_enabled()
+            and self.tokenizer.is_fast
+            and self.tokenizer.backend_tokenizer.truncation is None
+            and self.tokenizer.backend_tokenizer.padding is None
+        ):
+            token_ids = self.tokenizer.backend_tokenizer.encode(text, add_special_tokens=False).ids
         else:
             token_ids = self.tokenizer.encode(text, add_special_tokens=False)
         use_bos = self.add_bos if add_bos is None else bool(add_bos)
@@ -154,6 +161,9 @@ def encode_strict(
             raise ValueError(
                 f"{name} row {row}: {ids.numel()} tokens outside [1,{limit}]; truncation is disabled"
             )
+    if len(encoded) == 1:
+        ids = encoded[0].unsqueeze(0)
+        return ids, torch.ones_like(ids, dtype=torch.bool)
     ids = pad_sequence(encoded, batch_first=True, padding_value=tokenizer.pad_token_id)
     mask = torch.arange(ids.shape[1])[None] < torch.tensor([len(x) for x in encoded])[:, None]
     return ids, mask
