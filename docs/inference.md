@@ -467,10 +467,13 @@ pass `--no-rf-cuda-graph` for RF or `--no-mf-cuda-graph` for MeanFlow, or unchec
 **CUDA Graph replay** in Gradio.
 
 With the v5 ModernBERT backbone, automatic duration prediction runs in the encoder
-graph. The runtime parses bracket and scope tags on the CPU before replay.
+graph. The runtime parses bracket and scope tags on the CPU before replay. With BF16
+and PyTorch Flash Attention, multi-row sampling packs valid frames together, including
+the guidance branches of a single RF request. Each row attends only to its own frames
+and conditions. Mask-only guidance branches share the projected condition keys and values.
 
-The cache uses additional GPU memory and holds up to 16 encoder shapes and 16 sampling
-shapes. The fast decoder caches up to 16 shapes for single clips
+The cache uses additional GPU memory and holds up to 16 encoder shapes and 32 RF or
+16 MeanFlow sampling shapes. The fast decoder caches up to 16 shapes for single clips
 of at most 512 frames without continuation audio, on the same GPU as the model.
 Graph replay requires the context K/V cache and resident weights. Low-VRAM mode, torchao
 quantization and loading a LoRA adapter disable it. Alternating guidance and speaker K/V

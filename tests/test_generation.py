@@ -67,6 +67,36 @@ class GuidanceTests(unittest.TestCase):
 
     @requires_graphs
     @torch.inference_mode()
+    def test_packed_graph_refreshes_unequal_lengths_and_cfg_masks(self):
+        model = tiny_model().cuda().bfloat16().eval()
+        make_nonzero(model)
+        graphs = VelocityGraphs(model)
+        inputs = batch("cuda")
+        inputs["prefix_latent"] = inputs["prefix_latent"].bfloat16()
+        inputs["ref_latent"] = inputs["ref_latent"].bfloat16()
+        cond = model.encode_conditions(inputs)
+        stripped = cond.text_mask.clone()
+        stripped[0] = False
+        stripped[1, -2:] = False
+        plain = model.encode_text(inputs["text_ids"], stripped), stripped
+        noise = torch.randn(2, 32, model.cfg.latent_dim, device="cuda", dtype=model.dtype)
+        for tag in (None, plain):
+            outputs = []
+            for lengths in ([8, 29], [31, 4], [8, 29]):
+                mask = (
+                    torch.arange(32, device="cuda") < torch.tensor(lengths, device="cuda")[:, None]
+                )
+                args = {"initial_noise": noise, "untagged_text": tag, "num_steps": 3}
+                expected = sample_euler_rf_cfg(model, cond, mask, **args)
+                actual = sample_euler_rf_cfg(
+                    model, cond, mask, **args, velocity_graphs=graphs, rf_cuda_graph=True
+                )
+                torch.testing.assert_close(actual, expected, atol=0.04, rtol=0.02)
+                outputs.append(actual)
+            torch.testing.assert_close(outputs[-1], outputs[0], atol=0, rtol=0)
+
+    @requires_graphs
+    @torch.inference_mode()
     def test_decoder_graph_reuses_buffers_without_leaking_the_padded_tail(self):
         graphs = VelocityGraphs(tiny_model().cuda().eval())
         decoder = tiny_decoder().cuda()

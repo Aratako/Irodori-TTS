@@ -428,12 +428,15 @@ def sample_euler_rf_cfg(
     if reuse:
         # Each CFG phase shares one row of the modulation table across its branches.
         table = velocity_graphs.modulations(t_schedule, (num_steps, t_schedule_mode, sway_coeff))
+        # Mask-only branches share all projected states. Dropping tags or replacing
+        # a speaker with noise changes the actual states.
+        shared_rows = batch_size if "tag" not in scales and speaker_uncond_mode == "mask" else None
         phase = velocity = None
 
         def evaluate(name, x, modulation, mask):
             nonlocal phase, velocity
             if phase != name:
-                velocity = velocity_graphs.bind(bundles[name], mask)
+                velocity = velocity_graphs.bind(bundles[name], mask, shared_rows=shared_rows)
                 phase = name
             return velocity(x, modulation)
 

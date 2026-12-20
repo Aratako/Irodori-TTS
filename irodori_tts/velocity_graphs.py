@@ -8,13 +8,14 @@ from dataclasses import fields
 import torch
 import torch.nn.functional as F
 
-from .conditions import Conditions
+from .conditions import CONDITION_NAMES, Conditions
 from .duration_units import DurationTokenLayout, build_duration_token_layout
-from .layers import masked_mean
+from .layers import half_rotary, masked_mean
 from .lfm_decoder import LFMDecoder
 from .model import TextToLatentRFDiT
 
 _CACHE_ENTRIES = 16
+_RF_CACHE_ENTRIES = 32
 
 
 def _width(size: int) -> int:
@@ -47,6 +48,43 @@ def _capture(graph: torch.cuda.CUDAGraph, pool, fn, *args):
         graph.capture_end()
 
 
+class _PackedFrames:
+    """Pack valid queries and their joint keys, keeping graph tensor sizes constant."""
+
+    def __init__(self, mask, valid, tokens, context_rows):
+        rows, width = mask.shape
+        context = valid.shape[1] - width
+        device = mask.device
+        self.take = torch.nonzero_static(mask.flatten(), size=tokens, fill_value=0).flatten()
+        self.restore = mask.flatten().long().cumsum(0).view_as(mask) - 1
+        # Every mask-only CFG branch indexes the same projected condition rows.
+        context_ids = torch.arange(context_rows * context, device=device).view(
+            context_rows, context
+        )
+        context_ids = context_ids.repeat(rows // context_rows, 1) + tokens
+        source = torch.cat((self.restore, context_ids), 1).flatten()
+        keys = tokens + rows * context
+        take_keys = torch.nonzero_static(valid.flatten(), size=keys, fill_value=0).flatten()
+        self.kv = source[take_keys]
+        # Put unused slots in a final, independent sequence. They cannot affect a real row.
+        self.cu_q = F.pad(mask.sum(1).cumsum(0, dtype=torch.int32), (1, 1))
+        self.cu_k = F.pad(valid.sum(1).cumsum(0, dtype=torch.int32), (1, 1))
+        self.cu_q[-1].fill_(tokens)
+        self.cu_k[-1].fill_(keys)
+        self.max_q = max(width, 64)
+        self.max_k = max(valid.shape[1], 64 + rows * context)
+
+    def attend(self, q, k, v, key, value):
+        from torch.nn.attention.varlen import varlen_attn
+
+        def join(frames, state):
+            return torch.cat((frames[0], state.flatten(0, 1)), 0).index_select(0, self.kv)
+
+        return varlen_attn(
+            q[0], join(k, key), join(v, value), self.cu_q, self.cu_k, self.max_q, self.max_k
+        )
+
+
 class _Velocity:
     """Fixed input addresses. Only the current CFG phase may use these buffers."""
 
@@ -68,7 +106,16 @@ class _Velocity:
         _load(self.mask, mask)
         self.x[:, mask.shape[1] :].zero_()
 
-    def capture(self, model: TextToLatentRFDiT, pool, *, warmup: bool) -> None:
+    def capture(
+        self,
+        model: TextToLatentRFDiT,
+        pool,
+        *,
+        tokens: int,
+        context_rows: int,
+        project_context,
+        warmup: bool,
+    ) -> None:
         from .cuda_norm import modulated_rms, norm_rope
 
         def project():
@@ -81,23 +128,27 @@ class _Velocity:
                 c.style_mask,
                 c.prefix_mask,
             ]
-            valid = torch.cat(masks, 1)[:, None, None, :]
-            bias = self.x.new_zeros(valid.shape).masked_fill_(~valid, -torch.inf)
+            valid = torch.cat(masks, 1)
             head_dim = model.cfg.model_dim // model.cfg.num_heads
             pos = c.target_start[:, None] + torch.arange(
                 self.mask.shape[1], device=self.mask.device
             )
+            if tokens:
+                layout = _PackedFrames(self.mask, valid, tokens, context_rows)
+                pos = pos.flatten()[layout.take][None]
+            else:
+                layout = self.x.new_zeros(valid.shape).masked_fill_(~valid, -torch.inf)[
+                    :, None, None, :
+                ]
             inv = 10000.0 ** (-torch.arange(0, head_dim, 2, device=pos.device).float() / head_dim)
             angle = pos.float()[:, :, None] * inv
-            pairs = [
-                (torch.cat(layer[::2], 1), torch.cat(layer[1::2], 1))
-                for layer in model.project_context(c)
-            ]
-            return pairs, bias, angle.cos(), angle.sin()
+            pairs = project_context(c, context_rows)
+            return pairs, layout, angle.cos(), angle.sin()
 
         def velocity(kv):
-            pairs, bias, cos, sin = kv
-            x = model.in_proj(self.x)
+            pairs, layout, cos, sin = kv
+            x = self.x.flatten(0, 1)[layout.take][None] if tokens else self.x
+            x = model.in_proj(x)
             for i, block in enumerate(model.blocks):
                 shift, scale, gate, ff_shift, ff_scale, ff_gate = self.modulation[i].unbind()
                 h = modulated_rms(x, shift, scale, block.attention_adaln.eps)
@@ -106,17 +157,24 @@ class _Velocity:
                 q, k = attn.wq(h), attn.wk(h)
                 norm_rope(q, k, attn, cos, sin)
                 key, value = pairs[i]
-                y = F.scaled_dot_product_attention(
-                    q.view(shape).transpose(1, 2),
-                    torch.cat((k.view(shape), key), 1).transpose(1, 2),
-                    torch.cat((attn.wv(h).view(shape), value), 1).transpose(1, 2),
-                    attn_mask=bias,
-                )
-                y = y.transpose(1, 2).reshape_as(x) * torch.sigmoid(attn.gate(h))
+                q, k, v = q.view(shape), k.view(shape), attn.wv(h).view(shape)
+                if tokens:
+                    y = layout.attend(q, k, v, key, value)
+                else:
+                    y = F.scaled_dot_product_attention(
+                        q.transpose(1, 2),
+                        torch.cat((k, key), 1).transpose(1, 2),
+                        torch.cat((v, value), 1).transpose(1, 2),
+                        attn_mask=layout,
+                    ).transpose(1, 2)
+                y = y.reshape_as(x) * torch.sigmoid(attn.gate(h))
                 x = x + gate * attn.wo(y)
                 h = modulated_rms(x, ff_shift, ff_scale, block.mlp_adaln.eps)
                 x = x + ff_gate * block.mlp(h)
-            return model.out_proj(model.out_norm(x)) * self.mask[:, :, None]
+            out = model.out_proj(model.out_norm(x))
+            if tokens:
+                out = out[0][layout.restore]
+            return out * self.mask[:, :, None]
 
         if warmup:
             velocity(project())
@@ -151,6 +209,33 @@ class VelocityGraphs:
         self.encoders = OrderedDict()
         self.decoders = OrderedDict()
         self.tag_tables = None
+        layers = [b.attention for b in model.blocks]
+        self.context_norm = torch.stack([a.k_norm.weight for a in layers])
+        self.context_weights = {
+            name: tuple(
+                torch.cat([getattr(a, prefix + name).weight for a in layers])
+                for prefix in ("wk_", "wv_")
+            )
+            for name in (*CONDITION_NAMES, "latent")
+        }
+
+    def _project_context(self, c: Conditions, rows: int):
+        """Project a condition for all layers together and use it for every CFG mask."""
+        keys, values = [], []
+        layers, heads, dim = self.context_norm.shape
+        eps = self.model.cfg.norm_eps
+        for name, (wk, wv) in self.context_weights.items():
+            state = (c.prefix if name == "latent" else getattr(c, name))[:rows]
+            shape = (rows, state.shape[1], layers, heads, dim)
+            k = F.linear(state, wk).view(shape).float()
+            k = (F.rms_norm(k, (dim,), eps=eps) * self.context_norm).to(state.dtype)
+            if name == "latent":
+                pos = c.prefix_positions[:rows, None].expand(-1, layers, -1)
+                k = half_rotary(k.transpose(1, 2).flatten(0, 1), pos.flatten(0, 1))
+                k = k.view(rows, layers, -1, heads, dim).transpose(1, 2)
+            keys.append(k)
+            values.append(F.linear(state, wv).view(shape))
+        return list(zip(torch.cat(keys, 1).unbind(2), torch.cat(values, 1).unbind(2), strict=True))
 
     def _duration_layout(self, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor | None:
         """Build compact tag indices on the host while token IDs still reside there."""
@@ -350,22 +435,44 @@ class VelocityGraphs:
             self.schedule = schedule
         return self.table
 
-    def bind(self, conditions: Conditions, mask: torch.Tensor) -> _Velocity:
-        key = (mask.shape[0], _width(mask.shape[1])) + tuple(
+    def bind(
+        self, conditions: Conditions, mask: torch.Tensor, *, shared_rows: int | None = None
+    ) -> _Velocity:
+        tokens = 0
+        if (
+            self.model.dtype == torch.bfloat16
+            and mask.shape[0] > 1
+            and torch.backends.cuda.is_flash_attention_available()
+        ):
+            tokens = (int(mask.sum()) + 63) // 64 * 64
+        context_rows = shared_rows if tokens and shared_rows else mask.shape[0]
+        key = (mask.shape[0], _width(mask.shape[1]), tokens, context_rows) + tuple(
             _width(getattr(conditions, f.name).shape[1])
             for f in fields(conditions)
             if f.name.endswith("_mask")
         )
         entry = self.entries.get(key)
         if entry is None:
-            if len(self.entries) == _CACHE_ENTRIES:
+            limit = (
+                _CACHE_ENTRIES
+                if self.model.cfg.flow_parameterization == "meanflow"
+                else _RF_CACHE_ENTRIES
+            )
+            if len(self.entries) == limit:
                 self.entries.popitem(last=False)
             entry = _Velocity(self.model, conditions, mask)
             entry.load(conditions, mask)
             current = torch.cuda.current_stream(mask.device)
             self.stream.wait_stream(current)
             with torch.cuda.stream(self.stream):
-                entry.capture(self.model, self.pool, warmup=not self.entries)
+                entry.capture(
+                    self.model,
+                    self.pool,
+                    tokens=tokens,
+                    context_rows=context_rows,
+                    project_context=self._project_context,
+                    warmup=not self.entries,
+                )
             current.wait_stream(self.stream)
             self.entries[key] = entry
         else:
