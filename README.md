@@ -19,6 +19,7 @@ The released weights are at
 
 For an OpenAI-compatible inference API server, see
 [Irodori-TTS-Server](https://github.com/Aratako/Irodori-TTS-Server).
+For continuous batching on NVIDIA GPUs, see [Serving with SGLang-Omni](#serving-with-sglang-omni).
 
 ## Features
 
@@ -149,6 +150,48 @@ Open `http://localhost:7860`. The page loads `Aratako/Irodori-TTS-v5-Small` by d
 (`--checkpoint` selects another repository or a local file) and exposes the same settings
 as the command line, with tag buttons and tag suggestions for the text and inputs for continuation, LoRA
 adapters and Speaker Inversion embeddings.
+
+### Serving with SGLang-Omni
+
+[SGLang-Omni](https://github.com/sgl-project/sglang-omni) loads the v5 Small and Small-MF
+checkpoints directly. On Linux with an NVIDIA GPU, follow the
+[CUDA prerequisites](https://github.com/sgl-project/sglang-omni/blob/main/docs/get_started/installation.md#pip--uv)
+and install SGLang-Omni from source in a separate environment with `uv`.
+
+```bash
+git clone --depth 1 https://github.com/sgl-project/sglang-omni.git
+cd sglang-omni
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install --prerelease=allow -e .
+```
+
+Start the server with one checkpoint. For MeanFlow, replace the model path with
+`Aratako/Irodori-TTS-v5-Small-MF`.
+
+```bash
+sgl-omni serve --model-path Aratako/Irodori-TTS-v5-Small --host 127.0.0.1 --port 8000
+```
+
+The first launch downloads the checkpoint and the fast decoder. In another terminal,
+wait for `curl -fsS http://127.0.0.1:8000/health` to report `"status":"healthy"`.
+The same request works with either checkpoint and saves a 24 kHz WAV.
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "input": "こんにちは、私はAIです。これは音声合成のテストです。",
+    "instructions": "穏やかに、ゆっくりと話す",
+    "response_format": "wav",
+    "seed": 1234
+  }' --output speech.wav
+```
+
+`instructions` sets the Style caption. SGLang-Omni uses 24 RF steps or 4 MeanFlow
+steps by default and does not apply the SilentCipher watermark. See the
+[Irodori-TTS cookbook](https://github.com/sgl-project/sglang-omni/blob/main/docs/cookbook/irodori_tts.md)
+for reference audio, Voice captions (RF only) and the 40-step RF schedule.
 
 ## Inference
 
