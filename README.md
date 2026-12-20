@@ -108,9 +108,8 @@ After syncing with a backend extra, run the commands below with `uv run --no-syn
 that the environment is not re-synced without the selected backend.
 
 For [CUDA graph inference](docs/inference.md#cuda-graphs) on Windows x64 with an
-Ampere or newer GPU, choose `cu132` with a compatible NVIDIA driver. It installs
-PyTorch 2.15 and TorchAudio 2.11.1. PyTorch includes FlashAttention 2, so you do
-not need to build `flash-attn` separately. The `cu128` extra keeps PyTorch 2.10.
+Ampere or newer GPU and a compatible driver, use `cu132` (PyTorch 2.15).
+The `cu128` extra uses PyTorch 2.10.
 
 The `rocm` extra includes `pytorch-triton-rocm` because `triton-rocm` alone does not provide
 `triton.language` for the `transformers` to `torch._dynamo` import path.
