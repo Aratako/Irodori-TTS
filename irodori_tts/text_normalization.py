@@ -46,6 +46,72 @@ def tag_dropout_text(text: str) -> str | None:
     return stripped if stripped != text and stripped.strip() else None
 
 
+def split_long_text(text: str, duration_scale: float) -> list[str]:
+    """Split an overlong normalized transcript at natural breaks outside scoped tags."""
+    # Record legal cuts as (spoken characters, text offset, preference). A closing
+    # quote belongs to the preceding phrase. A decimal point is not a sentence end.
+    cuts = []
+    spoken = scope = brackets = 0
+    priority = 4
+    for match in re.finditer(ANNOTATION_TAG_PATTERN.pattern + r"|[\s\S]", text):
+        unit = match.group()
+        end = match.end()
+        if len(unit) > 1:
+            if unit.startswith("</"):
+                scope = max(0, scope - 1)
+            elif unit.startswith("<"):
+                scope += 1
+            else:
+                continue
+        elif unit in "「『（(【":
+            brackets += 1
+            continue
+        elif unit in "」』）)】\"'":
+            brackets = max(0, brackets - 1)
+        elif unit in "。!?…\n" or (unit == "." and text[end : end + 1].isspace()):
+            priority = int(brackets > 0)
+        elif unit in "、,;:":
+            priority = 2
+        elif unit.isspace():
+            priority = min(priority, 3)
+        else:
+            spoken += not unicodedata.category(unit).startswith("P")
+            priority = 4
+        if not scope and spoken:
+            cuts.append((spoken, end, priority))
+
+    # A short text can still exceed the token or duration budget. Halve the
+    # spoken length in that case so a second split always makes progress.
+    limit = max(1, int(100 / max(1.0, duration_scale)))
+    if spoken <= limit:
+        limit = max(1, spoken // 2)
+    parts = []
+    start = previous = i = 0
+    while spoken - previous > limit:
+        best = None
+        while i < len(cuts) and cuts[i][0] <= previous + limit:
+            count, end, priority = cuts[i]
+            if count > previous and (best is None or priority <= best[2]):
+                best = cuts[i]
+            i += 1
+        if best is None:
+            # A single scoped span can be longer than the preferred chunk size.
+            if i == len(cuts) or cuts[i][0] >= spoken:
+                break
+            best = cuts[i]
+        previous, end, _ = best
+        parts.append(text[start:end].strip())
+        start = end
+        while i and cuts[i - 1][1] > start:
+            i -= 1
+    parts.append(text[start:].strip())
+    if len(parts) < 2:
+        raise ValueError(
+            "Text exceeds one pass and cannot be split outside a tag. Shorten the text or tagged span."
+        )
+    return parts
+
+
 def strip_outer_brackets(text: str) -> str:
     pairs = {"「": "」", "『": "』", "（": "）", "【": "】", "(": ")"}
 

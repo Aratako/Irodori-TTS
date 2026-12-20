@@ -145,6 +145,10 @@ class PretrainedTextTokenizer:
         return torch.tensor(token_ids, dtype=torch.long)
 
 
+class TranscriptTooLong(ValueError):
+    """Only the spoken text can be split. Captions must fit as supplied."""
+
+
 def encode_strict(
     tokenizer: PretrainedTextTokenizer, texts: Sequence[str], limit: int, name: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -158,7 +162,12 @@ def encode_strict(
     encoded = [tokenizer.encode(text) for text in texts]
     for row, ids in enumerate(encoded):
         if ids.numel() == 0 or ids.numel() > limit:
-            raise ValueError(
+            error = (
+                TranscriptTooLong
+                if ids.numel() > limit and name in ("text", "untagged text")
+                else ValueError
+            )
+            raise error(
                 f"{name} row {row}: {ids.numel()} tokens outside [1,{limit}]; truncation is disabled"
             )
     if len(encoded) == 1:
