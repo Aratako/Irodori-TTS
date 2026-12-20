@@ -484,6 +484,10 @@ uv run --no-sync python infer.py --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
   where the speech is loud; a 16-bit file clips there. This is rarely audible.
 - `--codec-precision bf16` applies to the encoder only; the decoder runs in `fp32`.
 
+On NVIDIA GPUs, `synthesize_batch` can decode requests of different lengths together
+with the fast decoder. Each group fits within one clip's frame budget after padding.
+Continuations, requests with multiple candidates and low-VRAM mode keep per-request decoding.
+
 ## MeanFlow model
 
 [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) is

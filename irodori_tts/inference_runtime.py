@@ -22,7 +22,7 @@ import hashlib
 import math
 import secrets
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -55,6 +55,7 @@ from .devices import (
 )
 from .generation import generate_latents
 from .guidance import DEFAULT_TAG_SCALE
+from .lfm_decoder import LFMDecoder
 from .lora import is_lora_adapter_dir, load_lora_adapter
 from .model import TextToLatentRFDiT
 from .quantization import is_torchao_quantized_state_dict
@@ -518,10 +519,8 @@ class InferenceRuntime:
                 log_fn=log,
             )
             results = [
-                self._finish_request(plan, rows, started=started, log_fn=log)
-                for plan, rows in zip(
-                    plans, latents.split([plan.num_candidates for plan in plans]), strict=True
-                )
+                self._finish_request(plan, audios, started=started, log_fn=log)
+                for plan, audios in self._decode_requests(plans, latents, log_fn=log)
             ]
 
         log("[runtime] done synthesize")
@@ -987,22 +986,68 @@ class InferenceRuntime:
 
     # --------------------------------------------------------------------- 4. finishing
 
-    def _finish_request(
-        self, plan: RequestPlan, latents: torch.Tensor, *, started: float, log_fn: LogFn
-    ) -> SamplingResult:
-        """Turn the generated latents of a plan, (candidates, frames, latent_dim), into its
-        result. ``started`` is the ``start_timer`` value of the whole call."""
-        start = start_timer(self.model_device, self.codec_device)
-        self._use_weights("codec")
-        audios = self._decode_candidates(plan, latents[:, : plan.target_frames])
-        _record_stage(
-            [plan],
-            "decode_latent",
-            elapsed_seconds(start, self.model_device, self.codec_device),
-            log_fn,
-            detail=f" ({plan.decode_mode})",
-        )
+    def _decode_requests(
+        self,
+        plans: Sequence[RequestPlan],
+        latents: torch.Tensor,
+        *,
+        log_fn: LogFn,
+    ) -> Iterator[tuple[RequestPlan, list[torch.Tensor]]]:
+        """Keep decode and watermarking in request order, including in low-VRAM mode."""
+        # Bound the padded batch by one full clip. The attention mask grows quadratically
+        # with the longest row. Keep candidate and continuation decoding unchanged.
+        rows = self.defaults.max_clip_frames // latents.shape[1]
+        if (
+            len(plans) > 1
+            and rows > 1
+            and self.codec_device.type == "cuda"
+            and torch.version.cuda is not None
+            and not self.key.low_vram
+            and isinstance(self.codec.model.decoder, LFMDecoder)
+            and all(p.num_candidates == 1 and not len(p.history_latent) for p in plans)
+        ):
+            decoder = self.codec.model.decoder
+            for start in range(0, len(plans), rows):
+                group = plans[start : start + rows]
+                timer = start_timer(self.model_device, self.codec_device)
+                lengths = [p.target_frames for p in group]
+                clips = latents[start : start + len(group), : max(lengths)]
+                z = clips.transpose(1, 2).contiguous().to(self.codec_device)
+                counts = torch.tensor(lengths, device=self.codec_device)
+                decoded = decoder.decode_frames(z, lengths=counts).cpu()
+                audios = [
+                    audio[:, : self._kept_samples(plan, clip[: plan.target_frames])]
+                    for plan, clip, audio in zip(group, clips, decoded, strict=True)
+                ]
+                _record_stage(
+                    group,
+                    "decode_latent",
+                    elapsed_seconds(timer, self.model_device, self.codec_device),
+                    log_fn,
+                    detail=" (batch)",
+                )
+                for plan, audio in zip(group, audios, strict=True):
+                    yield plan, [audio]
+            return
 
+        candidates = latents.split([plan.num_candidates for plan in plans])
+        for plan, group in zip(plans, candidates, strict=True):
+            timer = start_timer(self.model_device, self.codec_device)
+            self._use_weights("codec")
+            audios = self._decode_candidates(plan, group[:, : plan.target_frames])
+            _record_stage(
+                [plan],
+                "decode_latent",
+                elapsed_seconds(timer, self.model_device, self.codec_device),
+                log_fn,
+                detail=f" ({plan.decode_mode})",
+            )
+            yield plan, audios
+
+    def _finish_request(
+        self, plan: RequestPlan, audios: list[torch.Tensor], *, started: float, log_fn: LogFn
+    ) -> SamplingResult:
+        """Watermark the decoded candidates and return this request's result."""
         if self.watermarker.ready:
             self._use_weights(None)
             start = start_timer(self.codec_device)

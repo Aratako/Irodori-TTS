@@ -23,6 +23,7 @@ from irodori_tts.inference_runtime import (
     SamplingRequest,
     batch_compatibility_key,
 )
+from irodori_tts.lfm_decoder import LFMDecoder
 from irodori_tts.quantization import quantize_model
 from irodori_tts.reference import ReferenceWavCache
 from irodori_tts.request import check_condition_inputs, resolve_token_limits
@@ -399,6 +400,41 @@ class RuntimeTests(unittest.TestCase):
             [c.args[0]["text_mask"].sum(1).tolist() for c in encode.call_args_list],
             [[1, 2], [1, 2], [1, 5]],
         )
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.version.cuda, "requires NVIDIA CUDA")
+    def test_fast_decoder_batches_different_lengths_in_request_order(self):
+        runtime = self._runtime()
+        decoder = (
+            LFMDecoder(
+                latent_dim=4,
+                dim=16,
+                num_heads=2,
+                num_kv_heads=1,
+                num_layers=3,
+                attention_layers=[1],
+                upsample=1,
+                n_fft=8,
+                hop_length=2,
+                sample_rate=50,
+            )
+            .cuda()
+            .eval()
+        )
+        runtime.codec_device = torch.device("cuda")
+        runtime.codec.model.decoder = decoder
+        runtime.codec.decode_latent = lambda z: decoder(z.transpose(1, 2).cuda())
+        requests = [
+            SamplingRequest(text="one", seconds=s, seed=i, num_steps=1, trim_tail=False)
+            for i, s in enumerate([0.9, 3.5, 1.2])
+        ]
+        # The longest row is 88 frames. Only two fit the 200-frame budget together.
+        with patch.object(decoder, "decode_frames", wraps=decoder.decode_frames) as decode:
+            results = runtime.synthesize_batch(requests)
+        self.assertEqual([c.args[0].shape[0] for c in decode.call_args_list], [2, 1])
+        self.assertEqual([r.audio.shape[-1] for r in results], [45, 175, 60])
+        for req, result in zip(requests, results, strict=True):
+            expected = runtime.synthesize(req)
+            torch.testing.assert_close(result.audio, expected.audio, atol=1e-5, rtol=1e-5)
 
     def test_continuation_and_duration_inputs_of_a_request(self):
         runtime = self._runtime()

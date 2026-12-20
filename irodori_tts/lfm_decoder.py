@@ -202,8 +202,14 @@ class LFMDecoder(nn.Module):
         """Output samples per latent frame."""
         return self.upsample * self.hop_length
 
-    def decode_frames(self, z: torch.Tensor) -> torch.Tensor:
-        """Decode latents (B, latent_dim, T) in one pass."""
+    def decode_frames(
+        self, z: torch.Tensor, *, lengths: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Decode (B, latent_dim, T) in one pass, optionally ignoring right padding.
+
+        Each row has lengths[i] valid latent frames. Only its corresponding audio
+        samples are defined.
+        """
         z = z.to(self.in_proj.weight.dtype)
         x = self.in_proj(z.transpose(1, 2)).repeat_interleave(self.upsample, dim=1)
         T = x.shape[1]
@@ -212,13 +218,22 @@ class LFMDecoder(nn.Module):
         emb = torch.cat((freqs, freqs), dim=-1)
         cos, sin = emb.cos().to(x.dtype), emb.sin().to(x.dtype)
         mask = (pos[:, None] - pos[None, :]).abs() <= self.window
+        valid = None
+        if lengths is not None:
+            valid = pos[None, :] < lengths[:, None] * self.upsample
+            mask = mask & valid[:, None, None, :]
+            x = x.masked_fill(~valid[:, :, None], 0)
         for layer in self.layers:
             x = layer(x, cos, sin, mask)
+            # A padded query can attend to real values. Clear it before the next
+            # centred convolution. The bias-free gated convolutions preserve zeros.
+            if valid is not None and layer.is_attention:
+                x = x.masked_fill(~valid[:, :, None], 0)
 
         # The inverse STFT runs in float32 whatever the precision of the layers.
         log_mag, phase = self.head(self.norm(x)).transpose(1, 2).float().chunk(2, dim=1)
         spec = torch.polar(log_mag.clamp(max=self.max_log_magnitude).exp(), phase)
-        audio = self._istft(spec)
+        audio = self._istft(spec, valid)
         return audio if self.output_gain == 1.0 else audio * self.output_gain
 
     @property
@@ -250,7 +265,7 @@ class LFMDecoder(nn.Module):
             pieces.append(audio[..., (start - left) * spf : (stop - left) * spf])
         return torch.cat(pieces, dim=-1)
 
-    def _istft(self, spec: torch.Tensor) -> torch.Tensor:
+    def _istft(self, spec: torch.Tensor, valid: torch.Tensor | None) -> torch.Tensor:
         """Inverse STFT with "same" framing: frame i covers output samples
         [i * hop, (i + 1) * hop) at its centre, so T frames give T * hop samples."""
         T = spec.shape[-1]
@@ -262,7 +277,14 @@ class LFMDecoder(nn.Module):
             "kernel_size": (1, self.n_fft),
             "stride": (1, self.hop_length),
         }
+        weights = window.square().expand(1, T, -1).transpose(1, 2)
+        if valid is not None:
+            # Padded windows contribute neither signal nor weight at a clip's right edge.
+            frames = frames * valid[:, None, :]
+            weights = weights * valid[:, None, :]
         audio = F.fold(frames, **fold)[:, 0, 0]
-        envelope = F.fold(window.square().expand(1, T, -1).transpose(1, 2), **fold)[0, 0, 0]
+        envelope = F.fold(weights, **fold)[:, 0, 0]
+        if valid is not None:
+            envelope.masked_fill_(envelope == 0, 1)
         trim = (self.n_fft - self.hop_length) // 2
-        return (audio[:, trim : size - trim] / envelope[trim : size - trim]).unsqueeze(1)
+        return (audio[:, trim : size - trim] / envelope[:, trim : size - trim]).unsqueeze(1)
