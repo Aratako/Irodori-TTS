@@ -222,7 +222,18 @@ class GuidanceTests(unittest.TestCase):
     @requires_fa3
     @torch.inference_mode()
     def test_packed_modernbert_matches_padded_attention(self):
-        self._check_modernbert(fa3=True)
+        with patch(
+            "flash_attn_interface.flash_attn_varlen_func", wraps=attention._fa3_varlen_func
+        ) as attend:
+            self._check_modernbert(fa3=True)
+        calls = {call.args[0].shape[0]: call.args for call in attend.call_args_list}
+        # Short batches pay for at most one extra sequence.
+        short_offsets = calls[12 * 64][3]
+        self.assertLessEqual(short_offsets.numel() - 1, 12 + 1)
+        # Padding in a mixed batch must not create a longer sequence than the text.
+        _, _, _, offsets, _, max_q, max_k = calls[8 * 512]
+        self.assertLessEqual(int(offsets.diff().max()), 512)
+        self.assertEqual((max_q, max_k), (512, 512))
 
     @requires_graphs
     @unittest.skipUnless(torch.backends.cuda.is_flash_attention_available(), "requires FA2")
@@ -247,11 +258,16 @@ class GuidanceTests(unittest.TestCase):
             sliding_window=8,
         )
         model = ModernBertModel(cfg).eval().cuda().bfloat16()
-        ids = torch.randint(1, 64, (3, 32), device="cuda")
-        mask = torch.arange(32, device="cuda") < torch.tensor([31, 12, 3], device="cuda")[:, None]
-        for width in (8, 32):
-            valid = mask[:, :width].contiguous()
-            tokens = ids[:, :width].contiguous()
+        for width, lengths in (
+            (8, [8, 8, 3]),
+            (32, [31, 12, 3]),
+            (64, [64] + [32] * 11),
+            (512, [512] + [32] * 7),
+        ):
+            tokens = torch.randint(1, 64, (len(lengths), width), device="cuda")
+            valid = (
+                torch.arange(width, device="cuda") < torch.tensor(lengths, device="cuda")[:, None]
+            )
             actual = _modernbert(model, tokens, valid, fa3=fa3)
             expected = model(input_ids=tokens, attention_mask=valid).last_hidden_state
             torch.testing.assert_close(actual[valid], expected[valid], atol=0.04, rtol=0.02)

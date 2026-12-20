@@ -19,6 +19,9 @@ from .model import TextToLatentRFDiT
 
 _CACHE_ENTRIES = 16
 _SAMPLER_CACHE_ENTRIES = 32
+# On H200, extra attention sequences cost more than they save for short rows or small batches.
+_BERT_SHORT_ROW_TOKENS = 128
+_BERT_PADDING_THRESHOLD = 2048
 
 
 def _width(size: int) -> int:
@@ -74,8 +77,16 @@ def _modernbert(backbone, ids, mask, *, fa3):
     take = torch.nonzero_static(mask.flatten(), size=tokens, fill_value=0).flatten()
     restore = mask.flatten().long().cumsum(0) - 1
     x = backbone.embeddings(input_ids=ids.flatten()[take][None])[0]
-    offsets = F.pad(mask.sum(1).cumsum(0, dtype=torch.int32), (1, 1))
-    offsets[-1].fill_(tokens)
+    lengths = mask.sum(1)
+    if width > _BERT_SHORT_ROW_TOKENS and tokens - width > _BERT_PADDING_THRESHOLD:
+        # Isolate each row's unused slots so full attention never sees a batch-long tail.
+        lengths = torch.cat((lengths, width - lengths))
+        offsets = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+        max_length = width
+    else:
+        offsets = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 1))
+        offsets[-1].fill_(tokens)
+        max_length = tokens
     positions = (take % width)[None]
     rotary = {
         kind: backbone.rotary_emb(x, positions, kind) for kind in set(backbone.config.layer_types)
@@ -88,7 +99,7 @@ def _modernbert(backbone, ids, mask, *, fa3):
             backbone.config.sliding_window if layer.attention_type == "sliding_attention" else -1
         )
         options = {"window_size": (window, window)} if fa3 or 0 <= window < width - 1 else {}
-        y = attend(*qkv.unbind(1), offsets, offsets, tokens, tokens, **options)
+        y = attend(*qkv.unbind(1), offsets, offsets, max_length, max_length, **options)
         x = x + attn.Wo(y.flatten(1))
         x = x + layer.mlp(layer.mlp_norm(x))
     return backbone.final_norm(x)[restore].view(rows, width, -1).masked_fill_(~mask[..., None], 0)
