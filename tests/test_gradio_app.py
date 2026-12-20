@@ -93,6 +93,7 @@ class GradioAppTests(unittest.TestCase):
     def test_every_request_field_has_a_control(self):
         settable = (
             set(gradio_app.COMMON_FIELDS)
+            | set(gradio_app.MF_ONLY_FIELDS)
             | set(gradio_app.RF_ONLY_FIELDS)
             | set(gradio_app.REFERENCE_FIELDS)
             | {"text", "seed", "seconds", "voice_caption", "ref_wavs", "ref_embed"}
@@ -274,7 +275,7 @@ class GradioAppTests(unittest.TestCase):
 
     def test_sampling_controls_reach_the_request(self):
         changed = {
-            "rf_cuda_graph": True,
+            "rf_cuda_graph": False,
             "num_steps": 12,
             "num_candidates": 3,
             "lora_adapter": "adapters/a",
@@ -304,7 +305,7 @@ class GradioAppTests(unittest.TestCase):
 
     def test_meanflow_request_leaves_rf_only_controls_out(self):
         rf_only = {
-            "rf_cuda_graph": True,
+            "rf_cuda_graph": False,
             "cfg_guidance_mode": "alternating",
             "cfg_scale_text": 9.0,
             "cfg_scale_tag": 9.0,
@@ -318,6 +319,7 @@ class GradioAppTests(unittest.TestCase):
         }
         self.assertLessEqual(set(rf_only), set(gradio_app.RF_ONLY_FIELDS))
         kept = {
+            "mf_cuda_graph": False,
             "num_steps": 2,
             "num_candidates": 2,
             "style_caption": "bright",

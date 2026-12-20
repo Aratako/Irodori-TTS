@@ -16,6 +16,7 @@ from .guidance import CfgGuidance
 from .meanflow import sample_euler_meanflow
 from .model import TextToLatentRFDiT
 from .rf import draw_initial_noise, sample_euler_rf_cfg
+from .velocity_graphs import VelocityGraphs
 
 
 def _crop_histories(
@@ -47,6 +48,7 @@ def generate_latents(
     total_frames: int | Sequence[int],
     *,
     conditions: Conditions | None = None,
+    velocity_graphs: VelocityGraphs | None = None,
     has_history: bool = True,
     seed: int | Sequence[int] = 0,
     num_steps: int = 40,
@@ -142,6 +144,8 @@ def generate_latents(
             "num_steps": num_steps,
             "use_context_kv_cache": use_context_kv_cache,
         }
+        if velocity_graphs is not None:
+            common["velocity_graphs"] = velocity_graphs
         if step_callback is not None:
             common["step_callback"] = step_callback
         if str(speaker_uncond_mode).strip().lower() == "noise" and not meanflow:

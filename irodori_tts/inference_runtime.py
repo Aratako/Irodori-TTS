@@ -25,6 +25,7 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from importlib.util import find_spec
 from pathlib import Path
 
 import torch
@@ -87,6 +88,7 @@ from .request import (
 from .speaker_inversion import load_speaker_inversion_payload, speaker_inversion_batch_tensors
 from .token_split import SPLIT_TOKENIZER_REPO
 from .tokenizer import PretrainedTextTokenizer, encode_strict, encode_text_conditions
+from .velocity_graphs import VelocityGraphs
 from .watermark import SilentCipherWatermarker
 
 __all__ = [
@@ -220,6 +222,17 @@ class InferenceRuntime:
         # Adapter directory -> name of the adapter once it is loaded into the model.
         self._lora_adapter_names: dict[str, str] = {}
         self._reference_wavs = ReferenceWavCache()
+        self._velocity_graphs: VelocityGraphs | None = None
+        self._can_replay = (
+            self.model_device.type == "cuda"
+            and torch.version.cuda is not None
+            and not key.low_vram
+            and self._model_dtype in (torch.bfloat16, torch.float32)
+            and torch.cuda.get_device_capability(self.model_device)[0] >= 8
+            and find_spec("triton") is not None
+            and not is_torchao_quantized_state_dict(self.model.state_dict())
+            and (model_cfg.model_dim // model_cfg.num_heads) in (8, 16, 32, 64, 128)
+        )
 
     # ------------------------------------------------------------------------ loading
 
@@ -281,6 +294,7 @@ class InferenceRuntime:
     def unload(self) -> None:
         """Drop the model, tokenizer and codec and release their device memory. The runtime
         cannot be used afterwards."""
+        self._velocity_graphs = None
         del self.model
         del self.tokenizer
         del self.caption_tokenizer
@@ -423,6 +437,8 @@ class InferenceRuntime:
     def _activate_lora_adapter(
         self, resolved_path: str, *, messages: list[str], log_fn: LogFn
     ) -> None:
+        self._velocity_graphs = None
+        self._can_replay = False
         self._use_weights("model")
         if self.key.low_vram:
             # Adapter loading may replace or mutate parameters. Park the resulting
@@ -610,7 +626,6 @@ class InferenceRuntime:
             guidance=guidance,
             rf_options={
                 "cfg_guidance_mode": guidance_mode,
-                "rf_cuda_graph": req.rf_cuda_graph,
                 **noise_options,
                 **speaker_kv_options,
                 "t_schedule_mode": str(req.t_schedule_mode),
@@ -640,17 +655,37 @@ class InferenceRuntime:
 
     # --------------------------------------------------------------------- 2. preparing
 
+    def _graphs_for(self, req: SamplingRequest) -> VelocityGraphs | None:
+        enabled = req.mf_cuda_graph if self.is_meanflow else req.rf_cuda_graph
+        if (
+            self.model_device.type != "cuda"
+            or not self._can_replay
+            or not enabled
+            or not req.context_kv_cache
+            or torch.is_autocast_enabled("cuda")
+        ):
+            return None
+        if self._velocity_graphs is None:
+            self._velocity_graphs = VelocityGraphs(self.model)
+        return self._velocity_graphs
+
     def _encode_conditions(
         self, batch: dict[str, torch.Tensor], req: SamplingRequest
     ) -> Conditions:
         # The batch compatibility key requires identical condition availability across rows.
-        return self.model.encode_conditions(
-            batch,
-            include_prefix=False,
-            has_reference=req.speaker_kind == "reference",
-            has_voice=bool((req.voice_caption or "").strip()),
-            has_style=bool((req.style_caption or "").strip()),
-        )
+        graphs = self._graphs_for(req)
+        flags = {
+            "has_reference": req.speaker_kind == "reference",
+            "has_voice": bool((req.voice_caption or "").strip()),
+            "has_style": bool((req.style_caption or "").strip()),
+        }
+        if (
+            graphs is not None
+            and req.speaker_kind != "embed"
+            and self.model.pretrained_text_backbone.backbone.config.model_type == "modernbert"
+        ):
+            return graphs.encode(batch, **flags)
+        return self.model.encode_conditions(batch, include_prefix=False, **flags)
 
     def _prepare_requests(
         self, plans: Sequence[RequestPlan], *, include_untagged_text: bool, log_fn: LogFn
@@ -960,11 +995,13 @@ class InferenceRuntime:
         self._use_weights("model")
         if conditions is None:
             conditions = self._encode_conditions(batch, first.req)
+        graphs = self._graphs_for(first.req)
         latents = generate_latents(
             self.model,
             batch,
             [plan.target_frames for plan in plans for _ in range(plan.num_candidates)],
             conditions=conditions,
+            velocity_graphs=graphs,
             has_history=any(len(plan.history_latent) for plan in plans),
             max_prefix_frames=self.defaults.max_prefix_frames,
             max_clip_frames=self.defaults.max_clip_frames,
@@ -977,7 +1014,7 @@ class InferenceRuntime:
             use_context_kv_cache=first.req.context_kv_cache,
             guidance=guidance,
             speaker_uncond_mode=first.req.speaker_uncond_mode,
-            rf_options=first.rf_options,
+            rf_options={**first.rf_options, "rf_cuda_graph": graphs is not None},
             step_callback=step_callback,
         )
         stage = "sample_meanflow" if self.is_meanflow else "sample_rf"

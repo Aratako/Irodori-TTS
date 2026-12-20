@@ -345,7 +345,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_flag(
         sampling,
         "rf_cuda_graph",
-        help="Replay RF velocity evaluations with CUDA Graphs on NVIDIA GPUs (default: off).",
+        help="Reuse CUDA Graphs for RF inference on NVIDIA GPUs (default: on).",
+    )
+    _add_flag(
+        sampling,
+        "mf_cuda_graph",
+        help="Reuse CUDA Graphs for MeanFlow inference on NVIDIA GPUs (default: on).",
     )
 
     guidance = parser.add_argument_group("classifier-free guidance (RF checkpoints)")

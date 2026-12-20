@@ -55,7 +55,8 @@ class InferCliTests(unittest.TestCase):
 
     def test_defaults_are_those_of_the_request(self):
         key, request = self.run_cli()
-        self.assertFalse(request.rf_cuda_graph)
+        self.assertTrue(request.rf_cuda_graph)
+        self.assertTrue(request.mf_cuda_graph)
         self.assertIs(key.split_rare_tokens, False)
         defaults = SamplingRequest(text="hi")
         for name in (
@@ -173,6 +174,11 @@ class InferCliTests(unittest.TestCase):
         self.assertTrue(enabled.pin_memory)
         self.assertTrue(pageable.low_vram)
         self.assertFalse(pageable.pin_memory)
+
+    def test_disable_cuda_graphs(self):
+        _, req = self.run_cli("--no-rf-cuda-graph", "--no-mf-cuda-graph")
+        self.assertFalse(req.rf_cuda_graph)
+        self.assertFalse(req.mf_cuda_graph)
 
     def test_unknown_and_abbreviated_options_are_rejected(self):
         for options in (

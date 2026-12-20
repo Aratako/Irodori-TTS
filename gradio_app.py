@@ -80,6 +80,7 @@ KEY_DEFAULTS = {f.name: f.default for f in fields(RuntimeKey) if f.default is no
 REQUEST_DEFAULTS = {f.name: f.default for f in fields(SamplingRequest) if f.default is not MISSING}
 
 # Request fields that a control of the same name sets directly.
+MF_ONLY_FIELDS = ("mf_cuda_graph",)
 RF_ONLY_FIELDS = (
     "rf_cuda_graph",
     "cfg_guidance_mode",
@@ -246,7 +247,7 @@ def build_request(values: Values, *, is_meanflow: bool = False) -> SamplingReque
     A MeanFlow checkpoint has its guidance distilled in, so the RF-only controls (hidden
     for it) are left out and keep their defaults.
     """
-    names = COMMON_FIELDS if is_meanflow else COMMON_FIELDS + RF_ONLY_FIELDS
+    names = COMMON_FIELDS + (MF_ONLY_FIELDS if is_meanflow else RF_ONLY_FIELDS)
     settings = {name: _setting(values, name) for name in names}
     manual = values["duration_mode"] == DURATION_MANUAL
     return SamplingRequest(
@@ -893,16 +894,18 @@ def _build_rf_section(c: dict[str, Any], w: dict[str, Any]) -> None:
     def flow_time(name: str, label: str):
         return gr.Slider(label=label, minimum=0.0, maximum=1.0, value=d[name], step=0.01)
 
-    w["meanflow_note"] = gr.Markdown(
-        "This MeanFlow checkpoint has its guidance distilled in: there are no guidance or "
-        "sampler settings, only the number of steps.",
-        visible=False,
-    )
+    with gr.Group(visible=False) as w["meanflow_note"]:
+        gr.Markdown("This MeanFlow checkpoint has its guidance distilled into the weights.")
+        c["mf_cuda_graph"] = gr.Checkbox(
+            label="CUDA Graph replay",
+            info="Reuse MeanFlow graphs on NVIDIA GPUs. Uses additional GPU memory.",
+            value=d["mf_cuda_graph"],
+        )
     with gr.Group(visible=True) as w["rf_panel"]:
         gr.Markdown("**Guidance and sampler (RF checkpoints)**")
         c["rf_cuda_graph"] = gr.Checkbox(
             label="CUDA Graph replay",
-            info="Replay the RF velocity network on NVIDIA GPUs. Uses additional GPU memory.",
+            info="Reuse RF graphs on NVIDIA GPUs. Uses additional GPU memory.",
             value=d["rf_cuda_graph"],
         )
         with gr.Row():

@@ -122,8 +122,9 @@ class SamplingRequest:
     tail_std_threshold: float = 0.05
     tail_mean_threshold: float = 0.1
 
-    # Opt-in NVIDIA CUDA Graph replay of RF velocity evaluations.
-    rf_cuda_graph: bool = False
+    # NVIDIA CUDA Graph replay of the selected sampler.
+    rf_cuda_graph: bool = True
+    mf_cuda_graph: bool = True
 
     @property
     def speaker_kind(self) -> str:
@@ -264,6 +265,7 @@ def batch_compatibility_key(
         req.rescale_sigma,
         req.context_kv_cache,
         req.rf_cuda_graph,
+        req.mf_cuda_graph,
         req.speaker_kv_scale,
         req.speaker_kv_min_t,
         req.speaker_kv_max_layers,

@@ -18,6 +18,7 @@ from .conditions import CONDITION_NAMES, Conditions
 from .guidance import CfgGuidance
 from .model import ContextKV, TextToLatentRFDiT
 from .speaker_inversion import SPEAKER_INVERSION_UNCOND_MODES
+from .velocity_graphs import VelocityGraphs
 
 # Sampling starts just below t=1.
 _INITIAL_T = 0.999
@@ -269,6 +270,7 @@ def sample_euler_rf_cfg(
     rescale_sigma: float | None = None,
     use_context_kv_cache: bool = True,
     rf_cuda_graph: bool = False,
+    velocity_graphs: VelocityGraphs | None = None,
     speaker_kv_scale: float | None = None,
     speaker_kv_max_layers: int | None = None,
     speaker_kv_min_t: float | None = None,
@@ -407,8 +409,15 @@ def sample_euler_rf_cfg(
     else:
         bundles.update({name: dropped[name] for name in scales})
     use_cache = bool(use_context_kv_cache or speaker_kv_scale is not None)
+    reuse = (
+        velocity_graphs is not None
+        and rf_cuda_graph
+        and use_cache
+        and independent
+        and speaker_kv_scale is None
+    )
     context_kv = {
-        name: model.project_context(bundle) if use_cache else None
+        name: model.project_context(bundle) if use_cache and not reuse else None
         for name, bundle in bundles.items()
     }
     if speaker_kv_scale is not None:
@@ -416,19 +425,37 @@ def sample_euler_rf_cfg(
             scale_speaker_kv(kv, float(speaker_kv_scale), speaker_kv_max_layers)
     speaker_kv_active = speaker_kv_scale is not None
 
-    def evaluate(name, x, tau, mask):
-        return model.velocity(x.to(dtype), tau, bundles[name], mask, context_kv=context_kv[name])
+    if reuse:
+        # Each CFG phase shares one row of the modulation table across its branches.
+        table = velocity_graphs.modulations(t_schedule, (num_steps, t_schedule_mode, sway_coeff))
+        phase = velocity = None
 
-    if rf_cuda_graph and device.type == "cuda" and torch.version.hip is None:
-        evaluate = _cuda_graph_evaluator(evaluate, device)
+        def evaluate(name, x, modulation, mask):
+            nonlocal phase, velocity
+            if phase != name:
+                velocity = velocity_graphs.bind(bundles[name], mask)
+                phase = name
+            return velocity(x, modulation)
+
+    else:
+
+        def evaluate(name, x, tau, mask):
+            return model.velocity(
+                x.to(dtype), tau, bundles[name], mask, context_kv=context_kv[name]
+            )
+
+        if rf_cuda_graph and device.type == "cuda" and torch.version.hip is None:
+            evaluate = _cuda_graph_evaluator(evaluate, device)
 
     def independent_velocity(i, active, x_t, tt):
         pack = packs[active]
         mult = len(pack.sizes)
+        if not reuse:
+            tt = tt.repeat(mult) if pack.rows is None else tt[pack.rows]
         velocities = evaluate(
             pack.key,
             x_t.repeat(mult, 1, 1) if pack.rows is None else x_t[pack.rows],
-            tt.repeat(mult) if pack.rows is None else tt[pack.rows],
+            tt,
             pack.latent_mask,
         ).split(pack.sizes, dim=0)
         v = velocities[0]
@@ -467,7 +494,7 @@ def sample_euler_rf_cfg(
             step_callback(i, num_steps)
         t = t_schedule[i]
         t_next = t_schedule[i + 1]
-        tt = torch.full((batch_size,), t, device=device, dtype=dtype)
+        tt = table[i] if reuse else t.to(dtype).expand(batch_size)
 
         active = active_per_step[i]
         if not active:

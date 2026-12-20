@@ -1,0 +1,272 @@
+"""CUDA graphs for the repeated condition projection and velocity calls of one runtime."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import fields
+
+import torch
+import torch.nn.functional as F
+
+from .conditions import Conditions
+from .model import TextToLatentRFDiT
+
+_CACHE_ENTRIES = 16
+
+
+def _width(size: int) -> int:
+    # Keep masked placeholders small, and limit padding of longer sequences.
+    if size <= 2:
+        return size
+    return (size + 31) // 32 * 32
+
+
+def _buffer(value: torch.Tensor) -> torch.Tensor:
+    if value.ndim == 1:
+        return torch.empty_like(value)
+    return value.new_zeros(value.shape[0], _width(value.shape[1]), *value.shape[2:])
+
+
+def _load(dst: torch.Tensor, src: torch.Tensor) -> None:
+    if dst.shape == src.shape:
+        dst.copy_(src)
+    else:
+        dst[:, : src.shape[1]].copy_(src)
+        dst[:, src.shape[1] :].zero_()
+
+
+def _capture(graph: torch.cuda.CUDAGraph, pool, fn, *args):
+    # Avoid synchronizing the whole device and emptying the allocator on each miss.
+    graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+    try:
+        return fn(*args)
+    finally:
+        graph.capture_end()
+
+
+class _Velocity:
+    """Fixed input addresses. Only the current CFG phase may use these buffers."""
+
+    def __init__(self, model: TextToLatentRFDiT, conditions: Conditions, mask: torch.Tensor):
+        self.conditions = Conditions(
+            **{f.name: _buffer(getattr(conditions, f.name)) for f in fields(conditions)}
+        )
+        self.mask = _buffer(mask)
+        self.x = torch.zeros(
+            *self.mask.shape, model.cfg.latent_dim, dtype=model.dtype, device=mask.device
+        )
+        self.modulation = self.x.new_zeros(len(model.blocks), 6, 1, model.cfg.model_dim)
+        self.project = torch.cuda.CUDAGraph()
+        self.step = torch.cuda.CUDAGraph()
+
+    def load(self, conditions: Conditions, mask: torch.Tensor) -> None:
+        for f in fields(conditions):
+            _load(getattr(self.conditions, f.name), getattr(conditions, f.name))
+        _load(self.mask, mask)
+        self.x[:, mask.shape[1] :].zero_()
+
+    def capture(self, model: TextToLatentRFDiT, pool, *, warmup: bool) -> None:
+        from .cuda_norm import modulated_rms, norm_rope
+
+        def project():
+            c = self.conditions
+            masks = [
+                self.mask,
+                c.text_mask,
+                c.speaker_mask,
+                c.voice_mask,
+                c.style_mask,
+                c.prefix_mask,
+            ]
+            valid = torch.cat(masks, 1)[:, None, None, :]
+            bias = self.x.new_zeros(valid.shape).masked_fill_(~valid, -torch.inf)
+            head_dim = model.cfg.model_dim // model.cfg.num_heads
+            pos = c.target_start[:, None] + torch.arange(
+                self.mask.shape[1], device=self.mask.device
+            )
+            inv = 10000.0 ** (-torch.arange(0, head_dim, 2, device=pos.device).float() / head_dim)
+            angle = pos.float()[:, :, None] * inv
+            pairs = [
+                (torch.cat(layer[::2], 1), torch.cat(layer[1::2], 1))
+                for layer in model.project_context(c)
+            ]
+            return pairs, bias, angle.cos(), angle.sin()
+
+        def velocity(kv):
+            pairs, bias, cos, sin = kv
+            x = model.in_proj(self.x)
+            for i, block in enumerate(model.blocks):
+                shift, scale, gate, ff_shift, ff_scale, ff_gate = self.modulation[i].unbind()
+                h = modulated_rms(x, shift, scale, block.attention_adaln.eps)
+                attn = block.attention
+                shape = (*x.shape[:2], attn.heads, attn.head_dim)
+                q, k = attn.wq(h), attn.wk(h)
+                norm_rope(q, k, attn, cos, sin)
+                key, value = pairs[i]
+                y = F.scaled_dot_product_attention(
+                    q.view(shape).transpose(1, 2),
+                    torch.cat((k.view(shape), key), 1).transpose(1, 2),
+                    torch.cat((attn.wv(h).view(shape), value), 1).transpose(1, 2),
+                    attn_mask=bias,
+                )
+                y = y.transpose(1, 2).reshape_as(x) * torch.sigmoid(attn.gate(h))
+                x = x + gate * attn.wo(y)
+                h = modulated_rms(x, ff_shift, ff_scale, block.mlp_adaln.eps)
+                x = x + ff_gate * block.mlp(h)
+            return model.out_proj(model.out_norm(x)) * self.mask[:, :, None]
+
+        if warmup:
+            velocity(project())
+        # Always replay the projection before its steps. Its KV storage can then be
+        # reused by the next phase without retaining a copy for every cached shape.
+        kv = _capture(self.project, pool, project)
+        self.output = _capture(self.step, pool, velocity, kv)
+
+    def __call__(self, x: torch.Tensor, modulation: torch.Tensor):
+        self.x[:, : x.shape[1]].copy_(x)
+        self.modulation.copy_(modulation)
+        self.step.replay()
+        return self.output[:, : x.shape[1]].clone()
+
+
+class VelocityGraphs:
+    """Owned by a locked InferenceRuntime with resident, fixed weights.
+
+    Only one phase runs at a time. The graphs share temporary storage and every result
+    is copied out before the next replay.
+    """
+
+    def __init__(self, model: TextToLatentRFDiT):
+        self.model = model
+        self.stream = torch.cuda.Stream(device=model.device)
+        self.pool = torch.cuda.graph_pool_handle()
+        # Encoded conditions must survive until the last CFG phase, while step
+        # scratch space is overwritten at every phase change.
+        self.encoder_pool = torch.cuda.graph_pool_handle()
+        self.entries: OrderedDict[tuple[int, ...], _Velocity] = OrderedDict()
+        self.schedule = None
+        self.encoders = OrderedDict()
+
+    def encode(
+        self,
+        batch: dict[str, torch.Tensor],
+        *,
+        has_reference: bool,
+        has_voice: bool,
+        has_style: bool,
+    ) -> Conditions:
+        """Encode on padded inputs and return states valid until the next encoding."""
+        keys = (
+            "text_ids",
+            "text_mask",
+            "voice_ids",
+            "voice_mask",
+            "style_ids",
+            "style_mask",
+            "ref_latent",
+            "ref_mask",
+            "target_start",
+        )
+        key = (
+            has_reference,
+            has_voice,
+            has_style,
+            len(batch["text_ids"]),
+            *(
+                _width(batch[k].shape[1])
+                for k in ("text_ids", "voice_ids", "style_ids", "ref_mask")
+            ),
+        )
+        cached = self.encoders.get(key)
+        if cached is None:
+            if len(self.encoders) == _CACHE_ENTRIES:
+                self.encoders.popitem(last=False)
+            inputs = {k: _buffer(batch[k]) for k in keys}
+        else:
+            self.encoders.move_to_end(key)
+            inputs, graph, output, _ = cached
+        for name in keys:
+            _load(inputs[name], batch[name])
+        if cached is None:
+            # Prefix audio is encoded separately after the target lengths are known.
+            inputs["prefix_mask"] = batch["prefix_mask"].new_zeros(len(batch["text_ids"]), 1)
+
+            def run():
+                return self.model.encode_conditions(
+                    inputs,
+                    include_prefix=False,
+                    has_reference=has_reference,
+                    has_voice=has_voice,
+                    has_style=has_style,
+                )
+
+            graph = torch.cuda.CUDAGraph()
+            current = torch.cuda.current_stream(self.model.device)
+            self.stream.wait_stream(current)
+            with torch.cuda.stream(self.stream):
+                run()
+                output = _capture(graph, self.encoder_pool, run)
+            current.wait_stream(self.stream)
+            # A longer reference can replace the encoder's rotary buffer. Keep the
+            # original storage alive while a graph can still read it.
+            self.encoders[key] = inputs, graph, output, self.model.speaker_encoder._freqs_cis_cache
+        graph.replay()
+        return Conditions(
+            output.text[:, : batch["text_ids"].shape[1]],
+            batch["text_mask"],
+            output.speaker,
+            output.speaker_mask,
+            output.voice[:, : batch["voice_ids"].shape[1]],
+            batch["voice_mask"],
+            output.style[:, : batch["style_ids"].shape[1]],
+            batch["style_mask"],
+            output.prefix,
+            output.prefix_mask,
+            output.prefix_positions,
+            output.target_start,
+        )
+
+    def modulations(self, times: torch.Tensor, schedule: tuple) -> torch.Tensor:
+        """Time, shift, scale and gate are shared by all rows of every CFG phase."""
+        if self.schedule != schedule:
+            delta = None
+            if self.model.cfg.flow_parameterization == "meanflow":
+                delta = times[:-1] - times[1:]
+            else:
+                times = times.to(self.model.dtype)
+            cond = self.model._timestep_condition(times[:-1], delta, self.model.dtype)
+            self.table = torch.stack(
+                [
+                    torch.stack(
+                        (*b.attention_adaln.modulation(cond), *b.mlp_adaln.modulation(cond)), 1
+                    )
+                    for b in self.model.blocks
+                ],
+                1,
+            )
+            self.schedule = schedule
+        return self.table
+
+    def bind(self, conditions: Conditions, mask: torch.Tensor) -> _Velocity:
+        key = (mask.shape[0], _width(mask.shape[1])) + tuple(
+            _width(getattr(conditions, f.name).shape[1])
+            for f in fields(conditions)
+            if f.name.endswith("_mask")
+        )
+        entry = self.entries.get(key)
+        if entry is None:
+            if len(self.entries) == _CACHE_ENTRIES:
+                self.entries.popitem(last=False)
+            entry = _Velocity(self.model, conditions, mask)
+            entry.load(conditions, mask)
+            current = torch.cuda.current_stream(mask.device)
+            self.stream.wait_stream(current)
+            with torch.cuda.stream(self.stream):
+                entry.capture(self.model, self.pool, warmup=not self.entries)
+            current.wait_stream(self.stream)
+            self.entries[key] = entry
+        else:
+            self.entries.move_to_end(key)
+            entry.load(conditions, mask)
+        entry.project.replay()
+        return entry

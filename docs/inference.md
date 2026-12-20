@@ -453,10 +453,23 @@ rarely help beyond the default.
 - `--num-candidates N` generates several candidates in one pass; `--seed` reproduces a
   result.
 
-For faster RF inference on an NVIDIA GPU, try `--rf-cuda-graph` with `--show-timings`.
-This replays the velocity network at successive sampling steps. Capture takes place inside
-each request, so compare the full synthesis time for the text and step count you use.
-Graph capture uses additional GPU memory and is intended for a single active inference.
+### CUDA graphs
+
+On NVIDIA Ampere and newer GPUs with Triton, the runtime reuses CUDA graphs by default
+for BF16 and FP32 inference. RF still uses 40 steps and MeanFlow uses 4. Keep the same
+runtime alive across requests to reuse the graphs. The first call for a new input shape
+takes extra time to record it. Use `--show-timings` to compare cold and warm calls.
+
+The runtime groups similar lengths by padding masked positions. This can change the
+predicted duration and the voice, even with the same seed. The longest row in a batch
+can affect another row whose own duration stays the same. To turn off graph replay,
+pass `--no-rf-cuda-graph` for RF or `--no-mf-cuda-graph` for MeanFlow, or uncheck
+**CUDA Graph replay** in Gradio.
+
+The cache uses additional GPU memory and holds up to 16 encoder shapes and 16 sampling
+shapes. It requires the context K/V cache and resident weights. Low-VRAM mode, torchao
+quantization and loading a LoRA adapter disable it. Alternating guidance and speaker K/V
+scaling keep RF velocity graphs local to each call.
 
 ## Fast decoder
 

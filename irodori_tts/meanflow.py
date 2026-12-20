@@ -18,6 +18,7 @@ import torch
 from .conditions import CONDITION_NAMES, Conditions
 from .guidance import CfgGuidance
 from .model import ContextKV, TextToLatentRFDiT
+from .velocity_graphs import VelocityGraphs
 
 
 def sample_meanflow_interval(
@@ -384,6 +385,7 @@ def sample_euler_meanflow(
     initial_noise: torch.Tensor,
     num_steps: int = 4,
     use_context_kv_cache: bool = True,
+    velocity_graphs: VelocityGraphs | None = None,
     step_callback: Callable[[int, int], None] | None = None,
 ) -> torch.Tensor:
     """Linear MeanFlow sampler from flow time 1 to 0 (default: 4 NFE), without guidance.
@@ -402,18 +404,27 @@ def sample_euler_meanflow(
     device = model.device
     batch_size = conditions.text.shape[0]
     x_t = initial_noise.to(device=device, dtype=model.dtype)
-    context_kv = model.project_context(conditions) if use_context_kv_cache else None
     schedule = torch.linspace(1.0, 0.0, num_steps + 1, device=device, dtype=torch.float32)
+    step = None
+    if velocity_graphs is not None and use_context_kv_cache:
+        table = velocity_graphs.modulations(schedule, (num_steps,))
+        step = velocity_graphs.bind(conditions, latent_mask)
+    else:
+        context_kv = model.project_context(conditions) if use_context_kv_cache else None
+
     for index in range(num_steps):
         if step_callback is not None:
             step_callback(index, num_steps)
         t_value = schedule[index]
         next_value = schedule[index + 1]
-        t_vec = t_value.expand(batch_size)
-        delta = (t_value - next_value).expand(batch_size)
-        velocity = model.velocity(
-            x_t, t_vec, conditions, latent_mask, delta_t=delta, context_kv=context_kv
-        )
+        if step is not None:
+            velocity = step(x_t, table[index])
+        else:
+            t_vec = t_value.expand(batch_size)
+            delta = (t_value - next_value).expand(batch_size)
+            velocity = model.velocity(
+                x_t, t_vec, conditions, latent_mask, delta_t=delta, context_kv=context_kv
+            )
         x_t = x_t + velocity * (next_value - t_value)
     if step_callback is not None:
         step_callback(num_steps, num_steps)

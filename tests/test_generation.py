@@ -2,6 +2,7 @@
 
 import unittest
 from dataclasses import replace
+from importlib.util import find_spec
 from unittest.mock import patch
 
 import torch
@@ -10,15 +11,83 @@ from irodori_tts import generation
 from irodori_tts.config import TrainConfig
 from irodori_tts.generation import generate_latents
 from irodori_tts.guidance import DEFAULT_TAG_SCALE, CfgGuidance
-from irodori_tts.model import TextToLatentRFDiT
+from irodori_tts.layers import half_rotary
+from irodori_tts.model import JointAttention, TextToLatentRFDiT
 from irodori_tts.rf import sample_euler_rf_cfg
+from irodori_tts.velocity_graphs import VelocityGraphs
 from tests.support import batch, make_nonzero, tiny_config
+
+requires_graphs = unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.version.cuda
+    and find_spec("triton")
+    and torch.cuda.get_device_capability()[0] >= 8,
+    "requires NVIDIA Ampere or newer and Triton",
+)
 
 
 class GuidanceTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(2)
         torch.manual_seed(17)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_bf16_graph_norms_with_partial_rotary_heads(self):
+        from irodori_tts.cuda_norm import modulated_rms, norm_rope
+
+        attn = JointAttention(tiny_config(model_dim=192, num_heads=3)).cuda().bfloat16()
+        x = torch.randn(2, 11, 192, device="cuda", dtype=torch.bfloat16)
+        shift, scale = torch.randn_like(x[0, :2])
+        h = x.float()
+        h = h * torch.rsqrt(h.square().mean(-1, keepdim=True) + 1e-6)
+        expected = (h * (1 + scale) + shift).to(x.dtype)
+        torch.testing.assert_close(modulated_rms(x, shift, scale, 1e-6), expected)
+        positions = torch.arange(22, device=x.device).view(2, 11)
+        angle = positions[..., None] * 10000.0 ** (-torch.arange(0, 64, 2, device=x.device) / 64)
+        q, k = attn.wq(x), attn.wk(x)
+        expected_q = half_rotary(attn.q_norm(q.view(2, 11, 3, 64)), positions)
+        expected_k = half_rotary(attn.k_norm(k.view(2, 11, 3, 64)), positions)
+        norm_rope(q, k, attn, angle.cos(), angle.sin())
+        torch.testing.assert_close(q, expected_q.flatten(-2), atol=0.016, rtol=0.016)
+        torch.testing.assert_close(k, expected_k.flatten(-2), atol=0.016, rtol=0.016)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_graph_replay_refreshes_conditions_masks_schedule_and_rotary_tables(self):
+        for flow in ("rf_velocity", "meanflow"):
+            model = TextToLatentRFDiT(tiny_config(flow_parameterization=flow)).cuda().eval()
+            make_nonzero(model)
+            graphs = VelocityGraphs(model)
+            first, short, long = (batch(device="cuda") for _ in range(3))
+            short["text_ids"] = short["text_ids"][:, :3]
+            short["text_mask"] = short["text_mask"][:, :3]
+            # A longer reference replaces the speaker encoder's rotary table.
+            long["ref_latent"] = long["ref_latent"].repeat(1, 6, 1)
+            long["ref_mask"] = long["ref_mask"].repeat(1, 6)
+            cases = [(first, 19, 5), (short, 9, 4), (long, 35, 6), (first, 19, 5)]
+            outputs = []
+            for inputs, frames, steps in cases:
+                with self.subTest(flow=flow, frames=frames):
+                    args = {"num_steps": steps, "seed": [1, 2], "max_clip_frames": 64}
+                    lengths = [frames, frames - 2]
+                    expected = generate_latents(model, inputs, lengths, **args)
+                    conditions = graphs.encode(
+                        inputs, has_reference=True, has_voice=True, has_style=True
+                    )
+                    actual = generate_latents(
+                        model,
+                        inputs,
+                        lengths,
+                        **args,
+                        conditions=conditions,
+                        velocity_graphs=graphs,
+                        rf_options={"rf_cuda_graph": True},
+                    )
+                    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+                    outputs.append(actual)
+            self.assertEqual(len(graphs.encoders), 2)
+            torch.testing.assert_close(outputs[-1], outputs[0], rtol=0, atol=0)
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.version.hip is None, "requires CUDA")
     @torch.inference_mode()

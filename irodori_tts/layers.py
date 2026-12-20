@@ -62,19 +62,21 @@ class LowRankAdaLN(nn.Module):
         if self.gate_up.bias is not None:
             nn.init.zeros_(self.gate_up.bias)
 
-    def forward(
-        self, x: torch.Tensor, cond_embed: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def modulation(self, cond_embed: torch.Tensor) -> tuple[torch.Tensor, ...]:
         shift, scale, gate = cond_embed.chunk(3, dim=-1)
         shift = self.shift_up(self.shift_down(F.silu(shift))) + shift
         scale = self.scale_up(self.scale_down(F.silu(scale))) + scale
         gate = self.gate_up(self.gate_down(F.silu(gate))) + gate
+        return shift, scale, torch.tanh(gate)
 
+    def forward(
+        self, x: torch.Tensor, cond_embed: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        shift, scale, gate = self.modulation(cond_embed)
         x_dtype = x.dtype
         x = x.float()
         x = x * torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + self.eps)
         x = x * (1.0 + scale) + shift
-        gate = torch.tanh(gate)
         return x.to(x_dtype), gate
 
 
