@@ -479,23 +479,9 @@ uncheck **CUDA Graph replay** in Gradio.
 
 ### PyTorch FlashAttention 2
 
-The BF16 sampler gathers the valid frame and condition keys and values into contiguous
-sequences. This works with PyTorch's variable-length FlashAttention 2 forward pass and
-does not require a separate attention package. ModernBERT also uses variable-length
-attention, with PyTorch selecting the encoder backend. On PyTorch 2.10, inputs wider
-than the local attention window use the original masked encoder.
-
-On Linux, both `uv sync --extra cu128` and `uv sync --extra cu132` support this path.
-On Windows x64, use `uv sync --extra cu132` to install the PyTorch 2.15 CUDA wheel and
-`triton-windows`. Check the active build and the GPU before starting inference.
-
-```bash
-uv run --no-sync python -c "import torch, triton; print(torch.__version__, torch.cuda.get_device_capability(), torch.backends.cuda.is_flash_attention_available())"
-```
-
-The capability should be at least `(8, 0)` and the last value should be `True`.
-The check reports build support. Actual dispatch also depends on the precision,
-model and graph settings above.
+BF16 sampling can use PyTorch's built-in FlashAttention 2 on NVIDIA Ampere and newer GPUs.
+On Linux, run `uv sync --extra cu128` or `uv sync --extra cu132`.
+On Windows x64, run `uv sync --extra cu132`.
 
 ### FlashAttention 3 on Hopper
 
