@@ -427,22 +427,12 @@ guiding all of them at every step (tags are guided together with the text). Each
 differs from the default `independent`; scales found for one mode do not carry over to the
 other.
 
-For RF, the runtime defaults to 24 nonuniform Euler updates on NVIDIA GPUs and
-40 uniform updates elsewhere. The short schedule keeps the first 14 and last two
-intervals of the 40-step grid and covers the middle 24 intervals in eight larger
-steps. This preserves more early guidance than 24 uniform steps. The voice and
-pronunciation can change even with the same seed.
-
-| RF options | Schedule |
-| --- | --- |
-| Omit both options | Nonuniform 24 on NVIDIA, uniform 40 elsewhere |
-| `--num-steps 40` | Original uniform 40 |
-| `--num-steps 24` | Uniform 24 |
-| `--t-schedule-mode nonuniform` | Nonuniform 24 on any device |
-
-The Python request uses `num_steps=None` and `t_schedule_mode="auto"` by default.
-In Gradio, leave Sampling steps blank and select Auto for the device default.
-Disabling graph replay does not change the schedule. MeanFlow keeps its four steps.
+RF defaults to 40 uniform Euler steps on every device. MeanFlow uses four steps.
+For faster RF sampling, pass `--t-schedule-mode nonuniform` or choose **nonuniform**
+in Gradio and leave the step count blank. This keeps the first 14 and last two
+intervals of the original grid and combines the middle 24 into eight larger steps.
+The voice and pronunciation can change. Passing only `--num-steps 24` gives 24
+uniform steps.
 
 ## Length and speed
 

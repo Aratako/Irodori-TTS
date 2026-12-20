@@ -250,9 +250,10 @@ The loss is the squared error averaged over the valid frames of each clip and th
 batch, so that every clip weighs the same whatever its length.
 
 Sampling integrates the predicted velocity with Euler steps from `t = 0.999` down to 0 (40
-steps by default). The step schedule is linear, or Sway Sampling, which places more steps
-near the noise end. Two optional adjustments exist: scaling the initial noise
-(`truncation_factor`) and temporal score rescaling (`rescale_k`, `rescale_sigma`).
+uniform steps by default). The optional 24-step schedule combines intervals in the
+middle of the grid. Sway Sampling places more steps near the noise end. The sampler
+also supports scaling the initial noise (`truncation_factor`) and temporal score
+rescaling (`rescale_k`, `rescale_sigma`).
 
 ## Classifier-free guidance
 

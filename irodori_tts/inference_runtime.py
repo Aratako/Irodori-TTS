@@ -614,9 +614,7 @@ class InferenceRuntime:
                 "use a speaker reference or no speaker condition"
             )
         uses_speaker = req.uses_speaker
-        num_steps, schedule = resolve_schedule(
-            req, is_meanflow=self.is_meanflow, device=self.model_device
-        )
+        num_steps, schedule = resolve_schedule(req, is_meanflow=self.is_meanflow)
         log_fn(self._start_line(req, num_steps))
 
         manual_seconds, duration_scale, min_seconds, max_seconds = resolve_duration_bounds(

@@ -285,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
         sampling,
         "num_steps",
         type=int,
-        help="Default steps: 24 for RF on NVIDIA, 40 for RF elsewhere, 4 for MeanFlow.",
+        help="Defaults to 40 steps for RF and 4 for MeanFlow.",
     )
     _add(
         sampling,
@@ -302,8 +302,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add(
         sampling,
         "t_schedule_mode",
-        choices=["auto", "linear", "nonuniform", "sway"],
-        help="RF Euler time schedule. Auto uses linear spacing for an explicit step count.",
+        choices=["linear", "nonuniform", "sway"],
+        help="RF uses uniform steps by default. Select nonuniform for the 24-step schedule.",
     )
     _add(
         sampling,

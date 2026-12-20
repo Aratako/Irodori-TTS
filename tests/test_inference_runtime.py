@@ -907,27 +907,16 @@ class RuntimeTests(unittest.TestCase):
 
 
 class RequestValidationTests(unittest.TestCase):
-    def test_rf_defaults_follow_the_selected_device_and_explicit_options(self):
-        def schedule(device="cuda", meanflow=False, **kwargs):
-            return resolve_schedule(
-                SamplingRequest(text="test", **kwargs),
-                is_meanflow=meanflow,
-                device=torch.device(device),
-            )
+    def test_short_rf_schedule_is_opt_in(self):
+        def schedule(meanflow=False, **kwargs):
+            return resolve_schedule(SamplingRequest(text="test", **kwargs), is_meanflow=meanflow)
 
-        with patch.object(torch.version, "cuda", "12.8"):
-            self.assertEqual(schedule(), (24, "nonuniform"))
-            self.assertEqual(schedule("cuda:1", rf_cuda_graph=False), (24, "nonuniform"))
-            self.assertEqual(schedule("cpu"), (40, "linear"))
-            self.assertEqual(schedule("mps"), (40, "linear"))
-            self.assertEqual(schedule(num_steps=24), (24, "linear"))
-            self.assertEqual(schedule(num_steps=40), (40, "linear"))
-            self.assertEqual(schedule(t_schedule_mode="linear"), (40, "linear"))
-            self.assertEqual(schedule(t_schedule_mode="sway"), (40, "sway"))
-            self.assertEqual(schedule("cpu", t_schedule_mode="nonuniform"), (24, "nonuniform"))
-            self.assertEqual(schedule(meanflow=True), (4, "linear"))
-        with patch.object(torch.version, "cuda", None):
-            self.assertEqual(schedule(), (40, "linear"))
+        self.assertEqual(schedule(), (40, "linear"))
+        self.assertEqual(schedule(rf_cuda_graph=False), (40, "linear"))
+        self.assertEqual(schedule(num_steps=24), (24, "linear"))
+        self.assertEqual(schedule(t_schedule_mode="sway"), (40, "sway"))
+        self.assertEqual(schedule(t_schedule_mode="nonuniform"), (24, "nonuniform"))
+        self.assertEqual(schedule(meanflow=True), (4, "linear"))
 
     def test_reference_cap_must_be_finite(self):
         for value in (float("nan"), float("inf"), -float("inf")):

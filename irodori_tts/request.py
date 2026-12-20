@@ -110,7 +110,7 @@ class SamplingRequest:
     speaker_kv_min_t: float | None = None
     speaker_kv_max_layers: int | None = None
     speaker_uncond_mode: str = "mask"
-    t_schedule_mode: str = "auto"
+    t_schedule_mode: str = "linear"
     sway_coeff: float = -1.0
 
     # --- decoding
@@ -378,25 +378,11 @@ def check_condition_inputs(req: SamplingRequest) -> None:
         )
 
 
-def default_rf_steps(device: torch.device) -> int:
-    if device.type == "cuda" and torch.version.cuda is not None:
-        return NONUNIFORM_RF_STEPS
-    return DEFAULT_RF_STEPS
-
-
-def resolve_schedule(
-    req: SamplingRequest, *, is_meanflow: bool, device: torch.device
-) -> tuple[int, str]:
-    """Only an implicit RF schedule on NVIDIA selects the short nonuniform grid."""
-    mode = req.t_schedule_mode.strip().lower()
+def resolve_schedule(req: SamplingRequest, *, is_meanflow: bool) -> tuple[int, str]:
     if is_meanflow:
         default, mode = DEFAULT_MEANFLOW_STEPS, "linear"
-    elif mode == "auto" and req.num_steps is None:
-        default = default_rf_steps(device)
-        mode = "nonuniform" if default == NONUNIFORM_RF_STEPS else "linear"
     else:
-        if mode == "auto":
-            mode = "linear"
+        mode = req.t_schedule_mode.strip().lower()
         default = NONUNIFORM_RF_STEPS if mode == "nonuniform" else DEFAULT_RF_STEPS
     num_steps = default if req.num_steps is None else int(req.num_steps)
     if num_steps <= 0:
