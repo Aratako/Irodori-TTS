@@ -469,31 +469,13 @@ Disabling graph replay does not change the schedule. MeanFlow keeps its four ste
 
 ### CUDA graphs
 
-On NVIDIA Ampere and newer GPUs with Triton, the runtime reuses CUDA graphs by default
-for BF16 and FP32 inference. Keep the same
-runtime alive across requests to reuse the graphs. The first call for a new input shape
-takes extra time to record it. Use `--show-timings` to compare cold and warm calls.
+CUDA graphs are enabled by default for BF16 and FP32 on NVIDIA Ampere or newer GPUs
+with Triton. Recording a graph adds time to the first request for each input shape.
+Keep the runtime alive to reuse graphs across requests.
 
-The runtime groups similar lengths by padding masked positions. This can change the
-predicted duration and the voice, even with the same seed. The longest row in a batch
-can affect another row whose own duration stays the same. To turn off graph replay,
-pass `--no-rf-cuda-graph` for RF or `--no-mf-cuda-graph` for MeanFlow, or uncheck
-**CUDA Graph replay** in Gradio.
-
-With the v5 ModernBERT backbone, automatic duration prediction runs in the encoder
-graph. The runtime parses bracket and scope tags on the CPU before replay. With BF16
-and FlashAttention, single and batched requests pack valid frames together, including
-the guidance branches of a single RF request. Each row attends only to its own frames
-and conditions. Mask-only guidance branches share the projected condition keys and values.
-The runtime keeps packed projection weights for the lifetime of these graphs, about
-366 MiB for v5 Small. The model parameters and the checkpoint format stay unchanged.
-
-The cache uses additional GPU memory and holds up to 16 encoder shapes and 32 sampling
-shapes per runtime. The fast decoder caches up to 16 shapes on the same GPU, including
-single clips of at most 512 frames and groups of clips without continuation audio.
-Graph replay requires the context K/V cache and resident weights. Low-VRAM mode, torchao
-quantization and loading a LoRA adapter disable it. Alternating guidance and speaker K/V
-scaling keep RF velocity graphs local to each call.
+Padding can change the predicted duration or voice even with the same seed. To disable
+replay, pass `--no-rf-cuda-graph` for RF or `--no-mf-cuda-graph` for MeanFlow, or
+uncheck **CUDA Graph replay** in Gradio.
 
 ### PyTorch FlashAttention 2
 
