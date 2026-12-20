@@ -53,15 +53,20 @@ def split_long_text(text: str, duration_scale: float) -> list[str]:
     cuts = []
     spoken = scope = brackets = 0
     priority = 4
+    after_tag = False
     for match in re.finditer(ANNOTATION_TAG_PATTERN.pattern + r"|[\s\S]", text):
         unit = match.group()
         end = match.end()
+        # Whitespace after a delivery tag must not move the cut past the tag.
+        if after_tag and unit.isspace():
+            continue
         if len(unit) > 1:
             if unit.startswith("</"):
                 scope = max(0, scope - 1)
             elif unit.startswith("<"):
                 scope += 1
             else:
+                after_tag = True
                 continue
         elif unit in "「『（(【":
             brackets += 1
@@ -77,6 +82,7 @@ def split_long_text(text: str, duration_scale: float) -> list[str]:
         else:
             spoken += not unicodedata.category(unit).startswith("P")
             priority = 4
+        after_tag = False
         if not scope and spoken:
             cuts.append((spoken, end, priority))
 

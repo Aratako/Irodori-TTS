@@ -276,7 +276,6 @@ class RuntimeTests(unittest.TestCase):
         )
         runtime.codec_device = torch.device("cpu")
         runtime._select_lora_adapter = lambda *args, **kwargs: nullcontext()
-        runtime._load_speaker_embedding_condition = lambda **kwargs: (None, None)
         runtime.model = tiny_model(use_duration_predictor=True, **config).eval()
         runtime.model_cfg = runtime.model.cfg
         runtime.model_device = torch.device("cpu")
@@ -332,6 +331,62 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(any("3 chunks" in m for m in long.messages))
             for options in ({"split_long_text": False}, {"seconds": 12}, {"max_seconds": 8}):
                 self.assertEqual(runtime.synthesize(replace(req, **options)).audio.shape[-1], 400)
+
+    def test_long_text_respects_resolved_rf_modes_and_per_chunk_seeds(self):
+        for flow in ("rf_velocity", "meanflow"):
+            runtime = self._runtime(flow_parameterization=flow)
+            runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+                c.text_mask.sum(1).float() * 4
+            )
+            req = SamplingRequest(
+                text=("one " * 29 + "end. ") * 4,
+                ref_wav="ref",
+                seed=7,
+                num_steps=1,
+                trim_tail=False,
+            )
+            for field, mode in (
+                ("speaker_uncond_mode", "noise"),
+                ("cfg_guidance_mode", "alternating"),
+            ):
+                with (
+                    self.subTest(flow=flow, field=field),
+                    patch.object(runtime, "_generate", wraps=runtime._generate) as generate,
+                ):
+                    expected = runtime.synthesize(replace(req, **{field: mode}))
+                    actual = runtime.synthesize(replace(req, **{field: f" {mode.upper()} "}))
+                    batches = [[p.used_seed for p in c.args[0]] for c in generate.call_args_list]
+                    groups = [[7, 8, 9, 10]] if flow == "meanflow" else [[7], [8], [9], [10]]
+                    self.assertEqual(batches, groups * 2)
+                    torch.testing.assert_close(actual.audio, expected.audio, rtol=0, atol=0)
+
+    def test_long_text_reuses_speaker_embedding_for_both_split_triggers(self):
+        runtime = self._runtime()
+        runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+            c.text_mask.sum(1).float() * 4
+        )
+        embedding = torch.randn(4, runtime.model_cfg.speaker_dim)
+        for limit in (31, 512):
+            req = SamplingRequest(
+                text=("one " * 29 + "end. ") * 4,
+                ref_embed="voice.speaker.safetensors",
+                max_text_len=limit,
+                num_candidates=2,
+                num_steps=1,
+                seed=7,
+            )
+            with (
+                self.subTest(limit=limit),
+                patch(
+                    "irodori_tts.inference_runtime.load_speaker_inversion_payload",
+                    return_value={"speaker_embedding": embedding},
+                ) as load,
+                patch.object(runtime, "_generate", wraps=runtime._generate) as generate,
+            ):
+                runtime.synthesize(req)
+                load.assert_called_once_with(req.ref_embed)
+                states = generate.call_args.kwargs["batch"]["speaker_state_override"]
+                torch.testing.assert_close(states, embedding.expand(8, -1, -1))
 
     def test_long_voice_uses_first_latents_per_candidate_and_keeps_style(self):
         runtime = self._runtime()

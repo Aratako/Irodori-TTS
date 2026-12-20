@@ -146,6 +146,10 @@ class SamplingRequest:
         return self.speaker_kind != "none"
 
     @property
+    def uses_speaker_noise(self) -> bool:
+        return str(self.speaker_uncond_mode).strip().lower() == "noise"
+
+    @property
     def lora_adapter_dir(self) -> str | None:
         """The adapter directory the request names, as written, or None for the base model."""
         if self.lora_adapter is None:
@@ -236,7 +240,7 @@ def batch_compatibility_key(
     ``plain_tag_scale`` is the batch's tag scale (:func:`shared_tag_scale`), which a
     request without tags adopts.
     """
-    if str(req.speaker_uncond_mode).strip().lower() == "noise":
+    if req.uses_speaker_noise:
         return None
     # With only tag guidance enabled on the text axis, alternating CFG has a
     # text turn only for transcripts with droppable tags.
@@ -340,7 +344,7 @@ class RequestPlan:
     target_frames: int = 0
     target_samples: int = 0
     chunks: list[str] | None = None
-    reference: tuple[torch.Tensor, torch.Tensor] | None = None
+    speaker_inputs: dict[str, torch.Tensor] | None = None
 
     @property
     def can_split(self) -> bool:

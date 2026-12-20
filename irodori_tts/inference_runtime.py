@@ -728,7 +728,7 @@ class InferenceRuntime:
         # The batch compatibility key requires identical condition availability across rows.
         graphs = self._graphs_for(req)
         flags = {
-            "has_reference": req.speaker_kind == "reference" or plan.reference is not None,
+            "has_reference": plan.speaker_inputs is not None and req.speaker_kind != "embed",
             "has_voice": bool((req.voice_caption or "").strip()),
             "has_style": bool((req.style_caption or "").strip()),
         }
@@ -820,25 +820,16 @@ class InferenceRuntime:
             return _collate(remaining) if remaining else {}, None
         return batch, conditions if share else None
 
-    def _load_speaker(self, plan: RequestPlan, *, log_fn: LogFn) -> dict[str, torch.Tensor | None]:
-        """The speaker condition of every candidate: a Speaker Inversion embedding
-        (``speaker_state`` / ``speaker_mask``) or a reference latent (``ref_latent`` /
-        ``ref_mask``, fully masked without a speaker)."""
-        if plan.reference is not None:
-            latent, mask = plan.reference
-            return {
-                "speaker_state": None,
-                "speaker_mask": None,
-                "ref_latent": latent,
-                "ref_mask": mask,
-            }
+    def _load_speaker(self, plan: RequestPlan, *, log_fn: LogFn) -> dict[str, torch.Tensor]:
+        """Prepare speaker inputs once for all chunks of a request."""
+        if plan.speaker_inputs is not None:
+            return plan.speaker_inputs
         devices = (self.model_device, self.codec_device) if plan.uses_speaker else ()
         start = start_timer(*devices)
         first_new_message = len(plan.messages)
         speaker_state, speaker_mask = self._load_speaker_embedding_condition(
             req=plan.req, batch_size=plan.num_candidates, messages=plan.messages
         )
-        ref_latent, ref_mask = None, None
         if speaker_state is None:
             ref_latent, ref_mask = self._load_reference_latent(
                 req=plan.req,
@@ -846,17 +837,23 @@ class InferenceRuntime:
                 messages=plan.messages,
                 uses_speaker=plan.uses_speaker,
             )
+            inputs = {"ref_latent": ref_latent, "ref_mask": ref_mask}
+        else:
+            # The embedding replaces the encoded reference, which stays a masked placeholder.
+            inputs = {
+                "speaker_state_override": speaker_state,
+                "speaker_mask_override": speaker_mask,
+                "ref_latent": torch.zeros(plan.num_candidates, 1, self.model_cfg.latent_dim),
+                "ref_mask": torch.zeros(plan.num_candidates, 1, dtype=torch.bool),
+            }
         seconds = elapsed_seconds(start, *devices)
         plan.stage_timings.append(("prepare_reference", seconds))
         for msg in plan.messages[first_new_message:]:
             log_fn(msg)
         log_fn(f"[runtime] prepare_reference: {seconds * 1000.0:.1f} ms")
-        return {
-            "speaker_state": speaker_state,
-            "speaker_mask": speaker_mask,
-            "ref_latent": ref_latent,
-            "ref_mask": ref_mask,
-        }
+        if plan.uses_speaker:
+            plan.speaker_inputs = inputs
+        return inputs
 
     def _load_speaker_embedding_condition(
         self, *, req: SamplingRequest, batch_size: int, messages: list[str]
@@ -983,18 +980,8 @@ class InferenceRuntime:
                 self.tokenizer, [plan.normalized_text.strip()] * rows, plan.max_text_len, "text"
             )
         _record_stage([plan], "tokenize_text", elapsed_seconds(start), log_fn)
-        speaker = self._load_speaker(plan, log_fn=log_fn)
+        batch.update(self._load_speaker(plan, log_fn=log_fn))
         plan.history_latent, elapsed_frames = self._load_history(plan)
-        if speaker["speaker_state"] is not None:
-            # The embedding replaces the encoded reference, which stays a masked placeholder.
-            batch.update(
-                speaker_state_override=speaker["speaker_state"],
-                speaker_mask_override=speaker["speaker_mask"],
-                ref_latent=torch.zeros(rows, 1, self.model_cfg.latent_dim),
-                ref_mask=torch.zeros(rows, 1, dtype=torch.bool),
-            )
-        else:
-            batch.update(ref_latent=speaker["ref_latent"], ref_mask=speaker["ref_mask"])
         batch["prefix_latent"], batch["prefix_mask"] = pad_latents([plan.history_latent] * rows)
         batch["target_start"] = torch.full((rows,), elapsed_frames, dtype=torch.long)
         plan.condition_batch = batch
@@ -1063,16 +1050,12 @@ class InferenceRuntime:
         anchored = not plan.uses_speaker and getattr(self.model, "speaker_inversion", None) is None
         req = plan.req
         guidance = plan.guidance
-        reference = None
-        if req.speaker_kind == "reference":
-            # A transcript over the token limit has not loaded its reference yet.
-            source = plan.condition_batch or self._load_speaker(plan, log_fn=log_fn)
-            reference = source["ref_latent"], source["ref_mask"]
+        speaker_inputs = self._load_speaker(plan, log_fn=log_fn) if plan.uses_speaker else None
         size = max(1, MAX_CHUNK_ROWS // plan.num_candidates)
         if (
             self.key.low_vram
-            or req.speaker_uncond_mode == "noise"
-            or req.cfg_guidance_mode == "alternating"
+            or (not self.is_meanflow and req.uses_speaker_noise)
+            or plan.rf_options["cfg_guidance_mode"] == "alternating"
         ):
             size = 1
         start = 0
@@ -1087,7 +1070,7 @@ class InferenceRuntime:
                     req=req,
                     normalized_text=text,
                     used_seed=(plan.used_seed + i) % (1 << 63),
-                    reference=reference,
+                    speaker_inputs=speaker_inputs,
                     guidance=guidance,
                     chunks=None,
                     condition_batch=None,
@@ -1125,7 +1108,7 @@ class InferenceRuntime:
                         float(req.tail_mean_threshold),
                     ).clamp_min(1)
                     mask = torch.arange(latents.shape[1], device=latents.device) < frames[:, None]
-                    reference = latents, mask
+                    speaker_inputs = {"ref_latent": latents, "ref_mask": mask}
                     req = replace(req, voice_caption=None)
                     if not self.is_meanflow:
                         guidance = req.guidance()

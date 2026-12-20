@@ -150,9 +150,11 @@ a side effect of another change.
 2. **Strict configuration.** Config files and the configs stored in checkpoints are
    validated against the dataclasses: an unknown key or a wrongly typed value is an error.
    Never add silent fallbacks or aliases for old keys.
-3. **No truncation of inputs.** Text and captions over their token limits, and training
-   clips over `sampling.max_clip_frames`, are errors. Inference bounds the generated
-   duration and may crop the preceding audio of a continuation to fit the sampling window.
+3. **No silent truncation of inputs.** Token limits apply per inference pass. Automatic
+   splitting may divide an overlong transcript into chunks. Each chunk and each caption
+   must fit its token limit. Reject overlong transcripts when splitting is disabled or
+   impossible. Training clips over `sampling.max_clip_frames` are errors. Inference bounds
+   the generated duration and may crop preceding audio to fit the continuation window.
 4. **v5 only.** Only v5 checkpoints load. The reader of the published v4.1 weights in
    `irodori_tts/initialization.py` exists to start RF training and for nothing else.
 5. **Public inference API.** The names in `__all__` of `irodori_tts.inference_runtime`

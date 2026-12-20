@@ -33,6 +33,17 @@ class TextNormalizationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tag"):
             split_long_text(span, 20)
 
+    def test_split_keeps_delivery_tags_with_the_following_words(self):
+        for tags in ("[whispering]", "[pause] [whispering]", "[whispering]\n"):
+            with self.subTest(tags=tags):
+                self.assertEqual(
+                    split_long_text(f"He said. {tags} I agree.", 1),
+                    ["He said.", f"{tags} I agree."],
+                )
+        self.assertEqual(
+            split_long_text("He said. I agree. [sigh]", 1), ["He said.", "I agree. [sigh]"]
+        )
+
     def test_english_word_boundaries_and_dashes_in_both_paths(self):
         text = "A well‑known e‐mail: I—really—don't know. 3–5 days, −5°C. Wait―what?"
         expected = "A well-known e-mail: I—really—don't know. 3–5 days, -5°C. Wait—what?"
