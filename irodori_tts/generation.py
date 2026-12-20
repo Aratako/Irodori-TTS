@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 
+from .conditions import Conditions
 from .config import SamplingConfig
 from .dataset import pad_latents
 from .guidance import CfgGuidance
@@ -45,6 +46,7 @@ def generate_latents(
     batch: Mapping[str, torch.Tensor],
     total_frames: int | Sequence[int],
     *,
+    conditions: Conditions | None = None,
     seed: int | Sequence[int] = 0,
     num_steps: int = 40,
     max_prefix_frames: int = SamplingConfig.max_prefix_frames,
@@ -71,6 +73,9 @@ def generate_latents(
     in the batch remove a condition from their rows (``Conditions.drop_rows``); a row
     whose text is dropped gets no tag branch.
 
+    When supplied, ``conditions`` holds the same batch encoded without the prefix,
+    before condition dropout. The sampler still crops the prefix to fit each target.
+
     Returns latents (B, max(total_frames), latent_dim), zero beyond each row's length.
     """
     bsz = batch["text_ids"].shape[0]
@@ -90,7 +95,9 @@ def generate_latents(
     meanflow = model.cfg.flow_parameterization == "meanflow"
     guidance = CfgGuidance() if guidance is None else guidance
     with torch.inference_mode():
-        conditions = model.encode_conditions(batch, include_prefix=False).drop_rows(batch)
+        if conditions is None:
+            conditions = model.encode_conditions(batch, include_prefix=False)
+        conditions = conditions.drop_rows(batch)
         # Re-encode only the changed transcripts. Align text widths for packed CFG
         # even if retokenization grows a sequence.
         untagged_mask = batch.get("untagged_mask")

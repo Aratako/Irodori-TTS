@@ -203,15 +203,6 @@ class RareTokenSplitTests(unittest.TestCase):
         model.duration_predictor.set_bracket_codes(
             bracket_token_codes(self.plain.tokenizer, cfg.text_vocab_size_resolved)
         )
-        seen = []
-        encode_conditions = model.encode_conditions
-
-        def record(batch, **options):
-            seen.append({key: value for key, value in batch.items() if key.endswith("_ids")})
-            return encode_conditions(batch, **options)
-
-        model.encode_conditions = record
-
         default = self.runtime(model)
         self.assertIs(default.tokenizer, self.plain)
         self.assertIs(default.caption_tokenizer, self.plain)
@@ -237,18 +228,24 @@ class RareTokenSplitTests(unittest.TestCase):
             return tokenizer.encode(value).tolist()
 
         def run(runtime, request):
-            seen.clear()
-            result = runtime.synthesize(request, log_fn=lambda _: None)
+            with (
+                patch.object(model, "encode_conditions", wraps=model.encode_conditions) as encode,
+                patch.object(
+                    model, "duration_log_frames", wraps=model.duration_log_frames
+                ) as predict,
+            ):
+                result = runtime.synthesize(request, log_fn=lambda _: None)
             self.assertGreater(result.audio.shape[-1], 0)
             self.assertTrue(torch.isfinite(result.audio).all())
-            duration, sampling = seen
-            return duration, sampling
+            predict.assert_called_once()
+            self.assertEqual(encode.call_count, 2 if request.original_text else 1)
+            return predict.call_args.args[1], encode.call_args.args[0]
 
         for runtime, tokenizer in ((default, self.plain), (splitting, self.split)):
             with self.subTest(split=tokenizer is self.split):
                 duration, sampling = run(runtime, request)
                 # The Duration Predictor and the DiT read the same ids.
-                self.assertEqual(duration["text_ids"].tolist(), [ids(tokenizer, text)])
+                self.assertEqual(duration.tolist(), [ids(tokenizer, text)])
                 self.assertEqual(sampling["text_ids"].tolist(), [ids(tokenizer, text)])
                 # Tag guidance compares against the same words without their tags.
                 self.assertEqual(
@@ -276,7 +273,7 @@ class RareTokenSplitTests(unittest.TestCase):
                 splitting,
                 replace(request, original_text=original, continuation_latent=str(history)),
             )
-        self.assertEqual(duration["text_ids"].tolist(), [ids(self.split, text)])
+        self.assertEqual(duration.tolist(), [ids(self.split, text)])
         self.assertEqual(sampling["text_ids"].tolist(), [ids(self.split, original + text)])
 
         # The text limit counts the tokens the model receives.

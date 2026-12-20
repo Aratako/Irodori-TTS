@@ -252,7 +252,7 @@ class RuntimeTests(unittest.TestCase):
             InferenceRuntime._pin_for_upload(module)
         self.assertEqual(module.weight.data_ptr(), original_storage)
 
-    def test_continuation_and_duration_inputs_of_a_request(self):
+    def _runtime(self, **config):
         class Tokens:
             pad_token_id = 0
 
@@ -276,7 +276,7 @@ class RuntimeTests(unittest.TestCase):
         runtime.codec_device = torch.device("cpu")
         runtime._select_lora_adapter = lambda *args, **kwargs: nullcontext()
         runtime._load_speaker_embedding_condition = lambda **kwargs: (None, None)
-        runtime.model = tiny_model(use_duration_predictor=True).eval()
+        runtime.model = tiny_model(use_duration_predictor=True, **config).eval()
         runtime.model_cfg = runtime.model.cfg
         runtime.model_device = torch.device("cpu")
         runtime._model_dtype = torch.float32
@@ -298,6 +298,27 @@ class RuntimeTests(unittest.TestCase):
             torch.zeros(batch_size, 4, 4),
             torch.zeros(batch_size, 4, dtype=torch.bool),
         )
+        return runtime
+
+    def test_automatic_duration_reuses_the_transcript_and_encoded_conditions(self):
+        for flow in ("rf_velocity", "meanflow"):
+            with self.subTest(flow=flow):
+                runtime = self._runtime(flow_parameterization=flow)
+                req = SamplingRequest(
+                    text="new words", style_caption="calm", seed=2, num_steps=2, trim_tail=False
+                )
+                with patch.object(
+                    runtime.model, "encode_conditions", wraps=runtime.model.encode_conditions
+                ) as encode:
+                    automatic = runtime.synthesize(req)
+                self.assertEqual(encode.call_count, 1)
+                self.assertEqual(runtime.tokenizer.seen, ["new words"])
+                seconds = runtime.predict_seconds(req)
+                fixed = runtime.synthesize(replace(req, seconds=seconds))
+                torch.testing.assert_close(automatic.audio, fixed.audio, rtol=0, atol=0)
+
+    def test_continuation_and_duration_inputs_of_a_request(self):
+        runtime = self._runtime()
         # Force 25 frames; inspect that the predictor is called on the additional
         # text while diffusion receives the full transcript.
         runtime.model.duration_log_frames = lambda conditions, text_ids: torch.log1p(
