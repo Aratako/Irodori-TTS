@@ -485,20 +485,13 @@ On Windows x64, run `uv sync --extra cu132`.
 
 ### FlashAttention 3 on Hopper
 
-BF16 sampling graphs on Hopper can use the optional
-[PyTorch FlashAttention 3 wheel](https://download.pytorch.org/whl/flash-attn-3/).
-Choose a build matching the CUDA version of PyTorch. For the `cu128` environment on
-Linux x86-64, run the following after `uv sync` and keep using `uv run --no-sync`.
+On Linux x86-64, both `cu128` and `cu132` install FlashAttention 3 automatically.
+BF16 sampling graphs use it on Hopper. Set `IRODORI_ATTENTION_BACKEND=sdpa` before
+creating the runtime to disable it.
 
-```bash
-uv pip install https://download.pytorch.org/whl/cu128/flash_attn_3-3.0.1-cp310-abi3-manylinux_2_28_x86_64.whl
-```
-
-With the wheel installed, the runtime writes each layer's frame keys and values
-into shared scratch space. A page table selects individual frames and condition
-tokens for each guidance branch. Both packed encoder paths batch Voice and Style
-captions together. With no FA3 wheel, sampling uses PyTorch attention. Set
-`IRODORI_ATTENTION_BACKEND=sdpa` before creating the runtime to disable FA3.
+On **Windows x64**, use `cu132` for FlashAttention 2. [PyTorch's Windows wheel for
+FlashAttention 3.0.1](https://download.pytorch.org/whl/cu128/flash-attn-3/) targets
+`sm_90a` even for its SM8x kernels, so it cannot run on Ampere or Ada GPUs.
 
 ## Fast decoder
 
