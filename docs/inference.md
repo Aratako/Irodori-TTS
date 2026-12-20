@@ -481,8 +481,8 @@ Chunks share the supplied voice reference and Style caption. Without a reference
 the first chunk establishes each candidate's voice, including a voice designed with
 a Voice caption. The remaining chunks use that candidate's first audio latents as
 their reference. Each chunk advances the seed by one. Tail trimming applies per
-chunk when enabled. A 300 ms pause separates adjacent chunks. The runtime returns
-the complete recording at once.
+chunk when enabled. A 300 ms pause separates adjacent chunks. SilentCipher marks
+the joined recording in blocks aligned to its message period to limit peak GPU memory.
 
 `--predict-seconds` sums the chunk estimates and the pauses without generating audio.
 It cannot account for the first chunk's generated voice or for tail trimming.

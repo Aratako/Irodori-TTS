@@ -27,6 +27,7 @@ from irodori_tts.lfm_decoder import LFMDecoder
 from irodori_tts.quantization import quantize_model
 from irodori_tts.reference import ReferenceWavCache
 from irodori_tts.request import check_condition_inputs, resolve_schedule, resolve_token_limits
+from irodori_tts.watermark import IRODORI_WATERMARK_PAYLOAD, SilentCipherWatermarker
 from tests.support import tiny_model
 
 
@@ -67,6 +68,29 @@ class RuntimeTests(unittest.TestCase):
         key = RuntimeKey(checkpoint="unused", model_device="cpu", low_vram=True)
         with self.assertRaisesRegex(ValueError, "low_vram.*CUDA"):
             InferenceRuntime.from_key(key)
+
+    def test_watermark_blocks_stay_in_phase_and_trim_short_tail(self):
+        calls = []
+
+        def encode(block, rate, message, *, calc_sdr):
+            calls.append(len(block))
+            self.assertEqual(message, list(IRODORI_WATERMARK_PAYLOAD))
+            self.assertFalse(calc_sdr)
+            if len(block) == 2 * rate:
+                self.assertTrue((block[rate:] == 0).all())
+            return block + 1, None
+
+        backend = SimpleNamespace(device="cpu", encode_wav=encode)
+        with patch.object(SilentCipherWatermarker, "_load_backend", return_value=backend):
+            marker = SilentCipherWatermarker(device="cpu")
+        for rate, size in ((24000, 327680), (48000, 655360)):
+            calls.clear()
+            audio = torch.randn(1, 2 * size + rate)
+            result = marker.encode_one(
+                audio, sample_rate=rate, payload=iter(IRODORI_WATERMARK_PAYLOAD)
+            )
+            self.assertEqual(calls, [size, size, 2 * rate])
+            torch.testing.assert_close(result, audio + 1)
 
     def test_cached_reference_does_not_activate_codec_weights(self):
         cache = ReferenceWavCache()

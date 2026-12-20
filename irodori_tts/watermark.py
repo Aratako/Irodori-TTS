@@ -73,14 +73,23 @@ class SilentCipherWatermarker:
         if vector is None:
             return audio
 
-        encoded, _ = self.model.encode_wav(
-            vector.to(self.model.device),
-            int(sample_rate),
-            list(payload),
-            calc_sdr=False,
-        )
-        encoded_audio = torch.as_tensor(encoded, dtype=torch.float32, device="cpu")
-        return _match_original_rank(encoded_audio, reference=audio)
+        # Fourteen messages of 21 hops each keep the 44.1 kHz watermark in phase
+        # at both codec rates (327680 samples at 24 kHz, twice that at 48 kHz).
+        block_size = 14 * 21 * 2048 * sample_rate // 44100
+        message = list(payload)
+        blocks = []
+        for block in vector.split(block_size):
+            samples = block.numel()
+            if samples < 2 * sample_rate:
+                block = torch.nn.functional.pad(block, (0, 2 * sample_rate - samples))
+            encoded, _ = self.model.encode_wav(
+                block.to(self.model.device), sample_rate, message, calc_sdr=False
+            )
+            blocks.append(
+                torch.as_tensor(encoded, dtype=torch.float32, device="cpu").flatten()[:samples]
+            )
+        result = blocks[0] if len(blocks) == 1 else torch.cat(blocks)
+        return _match_original_rank(result, reference=audio)
 
     def encode_batch(self, audios: list[torch.Tensor], *, sample_rate: int) -> list[torch.Tensor]:
         if self.model is None:

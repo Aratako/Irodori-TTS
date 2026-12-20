@@ -85,8 +85,9 @@ is prepended. Two kinds of tags can be written into the text:
 Text is normalized before tokenization (`irodori_tts/text_normalization.py`); tags are
 protected from normalization and reach the tokenizer exactly as written.
 
-A text longer than `train.max_text_len` tokens is an error, in training and at inference.
-Nothing is ever truncated silently; the same holds for both captions.
+The transcript must fit `train.max_text_len` tokens per training example or inference
+pass. At inference, [long text](inference.md#long-text) can span several passes.
+Both captions must fit their own token limits. Nothing is silently truncated.
 
 ## Condition encoders
 
@@ -329,8 +330,8 @@ a Voice caption.
 ## Training windows
 
 A training clip is at most `sampling.max_clip_frames` long (1500 frames, 60 s), which is
-also the longest audio one generation produces. Each time a clip is read, one target window
-is drawn (`sample_window` in `irodori_tts/dataset.py`):
+also the limit for one inference pass. Each time a clip is read, one target window is
+drawn by `sample_window` in `irodori_tts/dataset.py`.
 
 1. A clip of at most `min_frames` (1 s), and otherwise a share `full_probability` (0.9) of
    the reads, generates **the whole clip without preceding audio**.
@@ -350,9 +351,12 @@ so are the captions and the reference: the model learns to find its place in the
 the preceding audio. The Duration Predictor is always trained on the length of the whole
 clip.
 
-At inference the same limits apply. A generation is at most `max_clip_frames` long; a
-continuation is given the most recent `max_prefix_frames` of the existing audio, shortened
-where necessary so that preceding audio and target together fit into `max_clip_frames`.
+With automatic duration, RF and MeanFlow split text when it exceeds the token limit
+or the scaled duration prediction exceeds `max_clip_frames`. They join the generated
+segments with 300 ms pauses. Manual duration, an explicit `max_seconds`, continuation
+and `split_long_text=False` keep the request to one pass. Continuation uses up to
+`max_prefix_frames` of recent audio, shortened as needed to fit the preceding
+audio and target into `max_clip_frames` together.
 
 ## Condition dropout in training
 
