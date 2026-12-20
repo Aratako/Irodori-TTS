@@ -511,9 +511,8 @@ On Windows x64, run `uv sync --extra cu132`.
 ### FlashAttention 3
 
 On Linux x86-64, both `cu128` and `cu132` install FlashAttention 3 automatically.
-The reference and continuation audio encoders can use it on Ampere and newer GPUs.
-BF16 sampling graphs use it on Hopper. Set `IRODORI_ATTENTION_BACKEND=sdpa` before
-creating the runtime to disable it.
+On Ampere, Ada and Hopper, the audio encoders and BF16 sampling graphs use it when
+available. Set `IRODORI_ATTENTION_BACKEND=sdpa` before creating the runtime to disable it.
 
 On **Windows x64**, use `cu132` for FlashAttention 2. [PyTorch's Windows wheel for
 FlashAttention 3.0.1](https://download.pytorch.org/whl/cu128/flash-attn-3/) targets

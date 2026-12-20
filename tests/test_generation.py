@@ -29,10 +29,10 @@ requires_graphs = unittest.skipUnless(
 requires_fa3 = unittest.skipUnless(
     torch.cuda.is_available()
     and torch.version.cuda
-    and torch.cuda.get_device_capability()[0] == 9
+    and torch.cuda.get_device_capability()[0] in (8, 9)
     and find_spec("flash_attn_3")
     and find_spec("triton"),
-    "requires a Hopper GPU and flash-attn-3",
+    "requires Ampere, Ada or Hopper and flash-attn-3",
 )
 
 
@@ -59,6 +59,25 @@ class GuidanceTests(unittest.TestCase):
             ):
                 usable = attention.fa3_usable(torch.device("cuda:0"), torch.bfloat16)
                 self.assertEqual(usable, expected)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_fa3_sampling_dispatch_on_ampere_ada_and_hopper(self):
+        model = tiny_model().cuda().bfloat16().eval()
+        for capability, usable, expected in (
+            ((8, 0), True, True),
+            ((8, 9), True, True),
+            ((8, 6), False, False),
+            ((9, 0), True, True),
+            ((10, 0), True, False),
+            ((12, 0), True, False),
+        ):
+            with (
+                self.subTest(capability=capability, usable=usable),
+                patch.object(torch.cuda, "get_device_capability", return_value=capability),
+                patch("irodori_tts.velocity_graphs.fa3_usable", return_value=usable),
+            ):
+                self.assertEqual(VelocityGraphs(model).paged, expected)
 
     def test_nonuniform_rf_schedule_preserves_the_guidance_boundaries(self):
         device = torch.device("cpu")

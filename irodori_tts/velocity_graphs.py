@@ -337,7 +337,7 @@ class VelocityGraphs:
         self.model = model
         self.paged = (
             model.dtype == torch.bfloat16
-            and torch.cuda.get_device_capability(model.device)[0] == 9
+            and torch.cuda.get_device_capability(model.device)[0] in (8, 9)
             and fa3_usable(model.device, model.dtype)
         )
         self.packed = self.paged or (
