@@ -5,8 +5,12 @@ from __future__ import annotations
 
 import gc
 import time
+from importlib.util import find_spec
 
 import torch
+
+RUNTIME_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
+RUNTIME_PRECISIONS = tuple(RUNTIME_DTYPES)
 
 
 def _is_mps_available() -> bool:
@@ -70,24 +74,40 @@ def default_runtime_device() -> str:
     return list_available_runtime_devices()[0]
 
 
+def _precision_requirement(mode: str, device: torch.device) -> str | None:
+    if mode == "bf16" and device.type not in ("cuda", "xpu"):
+        return "a CUDA or XPU device"
+    if mode == "fp16" and (device.type != "cuda" or torch.version.cuda is None):
+        return "a CUDA device"
+    return None
+
+
+def supports_triton_kernels(device: torch.device) -> bool:
+    """Check whether the fused CUDA kernels can run on this device."""
+    return (
+        device.type == "cuda"
+        and torch.version.cuda is not None
+        and torch.cuda.get_device_capability(device)[0] >= 8
+        and find_spec("triton") is not None
+    )
+
+
 def list_available_runtime_precisions(device: str | torch.device) -> list[str]:
     """Precision names usable on ``device``."""
     resolved = resolve_runtime_device(device)
-    if resolved.type in ("cuda", "xpu"):
-        return ["fp32", "bf16"]
-    return ["fp32"]
+    return [mode for mode in RUNTIME_PRECISIONS if _precision_requirement(mode, resolved) is None]
 
 
 def resolve_runtime_dtype(*, precision: str, device: torch.device) -> torch.dtype:
-    """The floating-point dtype of a precision name (``fp32`` or ``bf16``) on ``device``."""
+    """The floating-point dtype of a precision name on ``device``."""
     mode = str(precision).strip().lower()
-    if mode == "fp32":
-        return torch.float32
-    if mode == "bf16":
-        if device.type not in ("cuda", "xpu"):
-            raise ValueError("precision='bf16' currently requires CUDA or XPU device.")
-        return torch.bfloat16
-    raise ValueError(f"Unsupported precision={precision!r}. Expected one of: fp32, bf16.")
+    if mode not in RUNTIME_DTYPES:
+        choices = ", ".join(RUNTIME_PRECISIONS)
+        raise ValueError(f"Unsupported precision={precision!r}. Expected one of {choices}.")
+    requirement = _precision_requirement(mode, device)
+    if requirement:
+        raise ValueError(f"precision={mode!r} requires {requirement}.")
+    return RUNTIME_DTYPES[mode]
 
 
 def move_module(

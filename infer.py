@@ -14,6 +14,7 @@ import math
 from dataclasses import MISSING, fields
 from pathlib import Path
 
+from irodori_tts.devices import RUNTIME_PRECISIONS
 from irodori_tts.inference_runtime import (
     InferenceRuntime,
     RuntimeKey,
@@ -110,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add(
         runtime,
         "model_precision",
-        choices=["fp32", "bf16"],
+        choices=RUNTIME_PRECISIONS,
         help="Model precision for weights/compute.",
     )
     _add_flag(
@@ -132,8 +133,18 @@ def build_parser() -> argparse.ArgumentParser:
     _add(
         runtime,
         "codec_precision",
-        choices=["fp32", "bf16"],
+        choices=RUNTIME_PRECISIONS,
         help="Codec precision for weights/compute.",
+    )
+    _add_flag(
+        runtime,
+        "model_fp16_accum",
+        help="Allow FP16 accumulation in fused FP16 DiT attention and projections.",
+    )
+    _add_flag(
+        runtime,
+        "decoder_fp16_accum",
+        help="Allow FP16 accumulation in sensitive FP16 DACVAE decoder kernels.",
     )
     _add_flag(
         runtime,

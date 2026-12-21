@@ -1,0 +1,277 @@
+"""Select and tune FP16 and BF16 model and codec kernels for each input layout."""
+
+from functools import cache
+from importlib.util import find_spec
+
+import torch
+import torch.nn.functional as F
+
+from . import blas
+from .triton import attention as triton_attention
+from .triton import codec, duration, gemm
+from .triton.norm import gated_product
+from .triton.norm import qk as triton_qk
+from .tuning.autotune import UnsupportedCandidate, dispatch
+
+# Both vector kernels use the same CuTe thread counts.
+_VECTOR_OPTIONS = (("triton", ()), ("cutedsl", (64,)), ("cutedsl", (128,)))
+
+
+@cache
+def _cute():
+    if find_spec("cutlass") is None or find_spec("tvm_ffi") is None:
+        return None
+    from .cutedsl import fusions as cute_fusions
+
+    return cute_fusions
+
+
+def _vectorizable(first, *others):
+    return first.dtype in (torch.float16, torch.bfloat16) and all(
+        t.dtype == first.dtype and t.is_contiguous() and t.data_ptr() % 16 == 0
+        for t in (first, *others)
+    )
+
+
+def half_linear(x, weight, *, fp16_accum=True):
+    n, k = weight.shape
+    if not (
+        x.is_cuda
+        and x.dtype == weight.dtype in (torch.float16, torch.bfloat16)
+        and x.device == weight.device
+        and k % 32 == 0
+        and x.size(-1) == k
+        and x.is_contiguous()
+        and weight.is_contiguous()
+    ):
+        return F.linear(x, weight)
+
+    fp16_accum = fp16_accum and x.dtype == torch.float16
+    options = (("torch", ()), ("triton", (64, 64)), ("triton", (128, 128)))
+    if fp16_accum and blas.available():
+        options += (("cublas", ()),)
+    elif (
+        not fp16_accum
+        and x.dtype == torch.float16
+        and torch.backends.cuda.matmul.allow_fp16_accumulation
+    ):
+        # Honor the runtime's precision without changing other users of the CUDA handle.
+        options = options[1:]
+
+    m = x.numel() // k
+    aligned = x.data_ptr() % 256 == 0 and weight.data_ptr() % 256 == 0
+    version = blas.lt_version() if aligned else None
+    problem = blas.LtProblem(x.device, m, n, k, x.dtype, fp16_accum) if version else None
+
+    def run(choice, *, trial=False):
+        backend, param = choice
+        if backend == "cublaslt":
+            y = x.new_empty(*x.shape[:-1], n)
+            with torch.cuda.device(x.device):
+                if blas.try_matmul(x, weight, y, param, fp16_accum=fp16_accum):
+                    return y
+            if trial:
+                raise UnsupportedCandidate
+            if fp16_accum and blas.available():
+                return blas.hgemm(x, weight, y)
+            # A recursive closure would retain every projection input until cyclic GC.
+            backend, param = options[0]
+        if backend == "torch":
+            return F.linear(x, weight)
+        if backend == "cublas":
+            return blas.hgemm(x, weight, x.new_empty(*x.shape[:-1], n))
+        return gemm.linear(x, weight, param, fp16_accum=fp16_accum)
+
+    return dispatch(
+        x,
+        ("gemm", m, n, k, version or 0, fp16_accum),
+        options,
+        run,
+        trial=lambda choice: run(choice, trial=True),
+        dynamic=problem,
+    )
+
+
+def project(x, weight, glu=False, tune=False, *, fp16_accum=True):
+    if glu:
+        x = gated_product(*x.chunk(2, -1), silu=True)
+    return half_linear(x, weight, fp16_accum=fp16_accum) if tune else F.linear(x, weight)
+
+
+def qk(x, attn, start, kv=None):
+    # The fused candidate stages V into the preallocated graph cache.
+    if (
+        kv is None
+        or start.dtype != torch.long
+        or not _vectorizable(x, *kv, attn.q_norm.weight, attn.k_norm.weight)
+    ):
+        return triton_qk(x, attn, start, kv)
+    cute = _cute()
+    if cute is None:
+        return triton_qk(x, attn, start, kv)
+
+    def run(choice):
+        backend, param = choice
+        if backend == "cutedsl":
+            return cute.qk(x, attn, start, kv, param[0])
+        return triton_qk(x, attn, start, kv)
+
+    return dispatch(x, ("qk", x.numel() // 5120), _VECTOR_OPTIONS, run)
+
+
+def _cute_attention_available(device):
+    return torch.cuda.get_device_capability(device)[0] >= 8 and _cute() is not None
+
+
+def prepare_key_mask(mask, dtype):
+    if not mask.is_cuda:
+        return None
+    prefix = dtype == torch.float16 and _cute_attention_available(mask.device)
+    return triton_attention.pack_key_mask(mask, prefix=prefix)
+
+
+def latent_attention(combined, attn, factors, mask):
+    q, k, v = triton_attention.latent_qkv(combined, attn, factors)
+    return attention(q, k, v, mask, combined, encoder=True)
+
+
+def attention(q, k, v, mask, combined, *, packed_mask=None, encoder=False, fp16_accum=True):
+    b, t, heads, dim = q.shape
+    length = k.size(1)
+    fp16_accum = fp16_accum and not encoder and q.dtype == torch.float16
+    options = (("triton", (32, 2, 2)), ("triton", (64, 4, 2)), ("triton", (64, 4, 3)))
+    if (
+        not encoder
+        and (heads, dim) == (20, 64)
+        and combined.shape == (b, t, 5120)
+        and length > 0
+        and length % 32 == 0
+        and mask.dtype == torch.bool
+        and mask.shape == (b, length)
+        and mask.is_contiguous()
+        and mask.data_ptr() % 16 == 0
+        and _vectorizable(q, k, v, combined)
+        and _cute_attention_available(q.device)
+    ):
+        options += (("cutedsl", (32,)),)
+        if length % 64 == 0:
+            options += (("cutedsl", (64,)),)
+
+    y = q.new_empty(b, t, heads * dim)
+
+    def run(choice):
+        backend, param = choice
+        if backend == "cutedsl":
+            from .cutedsl import attention as cute_attention
+
+            n = param[0]
+            use_bits = packed_mask is not None and (n == 32 or q.dtype == torch.bfloat16)
+            keys = packed_mask if use_bits else mask
+            return cute_attention.attention(
+                q, k, v, keys, combined, n=n, y=y, fp16_accum=fp16_accum
+            )
+        keys = mask if packed_mask is None else packed_mask
+        return triton_attention.gated_attention(
+            q,
+            k,
+            v,
+            keys,
+            combined[..., 3 * heads * dim :],
+            y,
+            param,
+            encoder=encoder,
+            fp16_accum=fp16_accum,
+        )
+
+    return dispatch(q, ("attention", b, t, length, heads, encoder, fp16_accum), options, run)
+
+
+def snake(x, alpha, bias=None, skip=None):
+    h = x.transpose(1, 2)
+    if (
+        skip is not None
+        or h.size(-1) != 768
+        or not _vectorizable(h, alpha)
+        or (bias is not None and not _vectorizable(h, bias))
+        or h.numel() >= 2**31
+    ):
+        return codec.snake(x, alpha, bias, skip)
+    cute = _cute()
+    if cute is None:
+        return codec.snake(x, alpha, bias)
+
+    def run(choice):
+        backend, param = choice
+        if backend == "cutedsl":
+            return cute.snake(h, alpha, bias, threads=param[0]).transpose(1, 2)
+        return codec.snake(x, alpha, bias)
+
+    return dispatch(x, ("snake", h.numel() // 768, 768, bias is not None), _VECTOR_OPTIONS, run)
+
+
+def upsample(x, weight, bias, wide):
+    b, _, t = x.shape
+    wide = wide or x.dtype == torch.bfloat16
+    c = weight.size(1)
+    s = weight.size(-1) // 2
+    y = codec.empty_activation(x, b, t * s, c)
+    options = (("triton", (64, 64)), ("triton", (128, 64)))
+    if not wide and c == 192:
+        options += (("triton", (256, 64)),)
+    if not wide and c >= 384:
+        options += (("triton", (128, 128)),)
+
+    def run(choice):
+        codec.upsample(x, weight, bias, y, wide, choice[1])
+
+    dispatch(x, ("upsample", b, t, c, s, wide), options, run)
+    return y.transpose(1, 2)
+
+
+def decoder_conv(x, weight, bias, *, alpha=None, dilation=1, skip=None, wide=False):
+    wide = wide or x.dtype == torch.bfloat16
+    b, c, t = x.shape
+    y = codec.empty_activation(x, b, t, c).transpose(1, 2)
+    options = (
+        ("triton", (64, 32, 32)),
+        ("triton", (128, 32, 32)),
+        ("triton", (256, 32, 32) if c == 96 else (128, 64, 32)),
+    )
+    if c == 192 and skip is not None:
+        options += (("triton", (128, 32, 64)),)
+
+    def run(choice):
+        codec.decoder_conv(x, weight, bias, alpha, dilation, skip, y, wide, choice[1])
+
+    dispatch(x, ("conv", b, t, c, dilation, skip is not None, wide), options, run)
+    return y
+
+
+def duration_modulations(speaker, voice, style, weights, bias):
+    def run(choice):
+        backend, param = choice
+        if backend == "torch":
+            return (
+                F.linear(speaker, weights[0], bias),
+                F.linear(voice, weights[1]),
+                F.linear(style, weights[2]),
+            )
+        return duration.modulations(speaker, voice, style, weights, bias, param[0])
+
+    options = (("torch", ()),)
+    if speaker.size(0) == 1:
+        options = (("triton", (1,)), ("triton", (2,)), ("triton", (4,)), *options)
+    return dispatch(speaker, ("duration_modulation", bias.numel()), options, run)
+
+
+def duration_readout(predictor, x, residual, gate, mask, units, sources):
+    b, t, d = x.shape
+    outputs = x.new_empty(3, b, t).unbind()
+    options = tuple(("triton", (warps,)) for warps in (4, 2, 1, 8))
+
+    def run(choice):
+        (warps,) = choice[1]
+        duration.readout(predictor, x, residual, gate, units, outputs, warps)
+
+    dispatch(x, ("duration_readout", b * t, d), options, run)
+    return duration.sum_duration(mask, units, sources, outputs)

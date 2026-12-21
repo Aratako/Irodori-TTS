@@ -28,6 +28,7 @@ import gradio as gr
 from irodori_tts.checkpoint import meanflow_supports_voice_caption
 from irodori_tts.codec import FRAMES_PER_SECOND
 from irodori_tts.config import SamplingConfig
+from irodori_tts.devices import RUNTIME_PRECISIONS
 from irodori_tts.inference_runtime import (
     InferenceRuntime,
     RuntimeKey,
@@ -683,10 +684,23 @@ def _optional_number(label: str, *, placeholder: str) -> gr.Textbox:
     return gr.Textbox(label=label, value="", placeholder=placeholder, max_lines=1)
 
 
-def _build_model_section(c: dict[str, Any], w: dict[str, Any], *, checkpoint: str) -> None:
+def _build_model_section(
+    c: dict[str, Any],
+    w: dict[str, Any],
+    *,
+    checkpoint: str,
+    codec_repo: str,
+    model_precision: str,
+    codec_precision: str,
+    model_fp16_accum: bool,
+    decoder_fp16_accum: bool,
+) -> None:
     devices = list_available_runtime_devices()
     device = default_runtime_device()
     precisions = list_available_runtime_precisions(device)
+    for mode in (model_precision, codec_precision):
+        if mode not in precisions:
+            raise ValueError(f"Precision {mode!r} is unavailable on {device}")
     with gr.Accordion("Model", open=True):
         with gr.Row():
             c["checkpoint_source"] = gr.Textbox(
@@ -705,17 +719,28 @@ def _build_model_section(c: dict[str, Any], w: dict[str, Any], *, checkpoint: st
         with gr.Row():
             c["model_device"] = gr.Dropdown(label="Model device", choices=devices, value=device)
             c["model_precision"] = gr.Dropdown(
-                label="Model precision", choices=precisions, value=precisions[0]
+                label="Model precision", choices=precisions, value=model_precision
             )
             c["codec_device"] = gr.Dropdown(label="Codec device", choices=devices, value=device)
             c["codec_precision"] = gr.Dropdown(
-                label="Codec precision", choices=precisions, value=precisions[0]
+                label="Codec precision", choices=precisions, value=codec_precision
             )
-        with gr.Accordion("Codec and tokenizer options", open=False):
+        with gr.Accordion("Precision, codec and tokenizer options", open=False):
+            with gr.Row():
+                c["model_fp16_accum"] = gr.Checkbox(
+                    label="FP16 accumulation for model",
+                    info="Speeds up FP16 model on GeForce GPUs.",
+                    value=model_fp16_accum,
+                )
+                c["decoder_fp16_accum"] = gr.Checkbox(
+                    label="FP16 accumulation for decoder",
+                    info="Speeds up FP16 decoder on GeForce GPUs. Can add slight high-frequency noise.",
+                    value=decoder_fp16_accum,
+                )
             c["codec_repo"] = gr.Textbox(
                 label="Codec",
                 info="Hugging Face repo id or local weights file.",
-                value=KEY_DEFAULTS["codec_repo"],
+                value=codec_repo,
             )
             with gr.Row():
                 c["codec_deterministic_encode"] = gr.Checkbox(
@@ -753,15 +778,15 @@ def _build_model_section(c: dict[str, Any], w: dict[str, Any], *, checkpoint: st
     ):
         device_control.change(
             _precision_choices,
-            inputs=[device_control],
+            inputs=[device_control, precision_control],
             outputs=[precision_control],
             api_visibility="private",
         )
 
 
-def _precision_choices(device: str):
+def _precision_choices(device: str, precision: str):
     choices = list_available_runtime_precisions(device)
-    return gr.update(choices=choices, value=choices[0])
+    return gr.update(choices=choices, value=precision if precision in choices else choices[0])
 
 
 def _build_text_section(c: dict[str, Any]) -> None:
@@ -1128,7 +1153,14 @@ def candidate_updates(paths: list[str]) -> list[Any]:
 
 
 def build_ui(
-    *, checkpoint: str = DEFAULT_HF_CHECKPOINT, output_dir: str | Path = "gradio_outputs"
+    *,
+    checkpoint: str = DEFAULT_HF_CHECKPOINT,
+    output_dir: str | Path = "gradio_outputs",
+    codec_repo: str = KEY_DEFAULTS["codec_repo"],
+    model_precision: str = KEY_DEFAULTS["model_precision"],
+    codec_precision: str = KEY_DEFAULTS["codec_precision"],
+    model_fp16_accum: bool = KEY_DEFAULTS["model_fp16_accum"],
+    decoder_fp16_accum: bool = KEY_DEFAULTS["decoder_fp16_accum"],
 ) -> tuple[gr.Blocks, dict[str, Any]]:
     """The page and its named controls."""
     # c: the controls whose values the actions read, by name; w: the other widgets.
@@ -1143,7 +1175,16 @@ def build_ui(
         )
         # Traits of the checkpoint this browser session last loaded.
         traits_state = gr.State(UNLOADED_TRAITS)
-        _build_model_section(c, w, checkpoint=checkpoint)
+        _build_model_section(
+            c,
+            w,
+            checkpoint=checkpoint,
+            codec_repo=codec_repo,
+            model_precision=model_precision,
+            codec_precision=codec_precision,
+            model_fp16_accum=model_fp16_accum,
+            decoder_fp16_accum=decoder_fp16_accum,
+        )
         _build_text_section(c)
         _build_condition_section(c, w)
         _build_length_section(c)
@@ -1232,6 +1273,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir", default="gradio_outputs", help="Directory the generated WAVs are saved to."
     )
+    parser.add_argument("--codec-repo", default=KEY_DEFAULTS["codec_repo"])
+    for name in ("model", "codec"):
+        parser.add_argument(
+            f"--{name}-precision",
+            choices=RUNTIME_PRECISIONS,
+            default=KEY_DEFAULTS[f"{name}_precision"],
+        )
+    for name in ("model", "decoder"):
+        parser.add_argument(
+            f"--{name}-fp16-accum",
+            action=argparse.BooleanOptionalAction,
+            default=KEY_DEFAULTS[f"{name}_fp16_accum"],
+        )
     parser.add_argument("--server-name", default="127.0.0.1")
     parser.add_argument("--server-port", type=int, default=7860)
     parser.add_argument("--share", action="store_true")
@@ -1255,7 +1309,15 @@ def launch_options(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> None:
     args = build_parser().parse_args()
-    demo, _ = build_ui(checkpoint=args.checkpoint, output_dir=args.output_dir)
+    demo, _ = build_ui(
+        checkpoint=args.checkpoint,
+        output_dir=args.output_dir,
+        codec_repo=args.codec_repo,
+        model_precision=args.model_precision,
+        codec_precision=args.codec_precision,
+        model_fp16_accum=args.model_fp16_accum,
+        decoder_fp16_accum=args.decoder_fp16_accum,
+    )
     demo.queue(default_concurrency_limit=1)
     demo.launch(**launch_options(args))
 

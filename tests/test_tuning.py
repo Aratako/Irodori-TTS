@@ -1,0 +1,285 @@
+"""GPU matching, profile portability and CUDA Graph tuning policy."""
+
+import importlib.util
+import json
+import os
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from irodori_tts.kernels.tuning import profile
+
+TORCH = ("torch", ())
+CUBLAS = ("cublas", ())
+TRITON = ("triton", (64, 4, 3))
+CUTE32 = ("cutedsl", (32,))
+CUTE64 = ("cutedsl", (64,))
+DESKTOP = profile.Device("GeForce RTX 5080", (12, 0), 84)
+
+
+class ProfileTests(unittest.TestCase):
+    def tearDown(self):
+        profile.lookup.cache_clear()
+        profile._profiles.cache_clear()
+
+    def test_device_matching(self):
+        sig = ("attention", "fp16", 1, 75, 75, 20, True, False)
+        for gpu, expected in (
+            (DESKTOP, ("triton", (32, 2, 2))),
+            (profile.Device("GeForce RTX 5080 Laptop GPU", (12, 0), 84), None),
+            (profile.Device(DESKTOP.name, (12, 1), 84), None),
+            (profile.Device(DESKTOP.name, DESKTOP.sm, 80), None),
+        ):
+            with self.subTest(gpu=gpu), patch.object(profile, "identify", return_value=gpu):
+                self.assertEqual(profile.lookup(gpu, sig), expected)
+                self.assertIsNone(profile.lookup(gpu, sig, (("triton", (128, 8, 3)),)))
+
+    def test_example_profile(self):
+        guide = Path(__file__).resolve().parents[1] / "docs" / "tuning.md"
+        example = guide.read_text(encoding="utf8").split("```json\n", 1)[1].split("```", 1)[0]
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "example.json"
+            path.write_text(example, encoding="utf8")
+            gpu, rules = profile.read_profile(path)
+        with (
+            patch.object(profile, "identify", return_value=gpu),
+            patch.object(profile, "_profiles", return_value=({gpu: rules}, {})),
+        ):
+            sig = ("attention", "fp16", 1, 512, 576, 20, False, False)
+            self.assertEqual(profile.lookup(0, sig, (TRITON, CUTE32, CUTE64)), CUTE64)
+            self.assertEqual(profile.lookup(0, sig, (TRITON, CUTE32)), CUTE32)
+            self.assertEqual(profile.lookup(0, sig, (TRITON,)), TRITON)
+
+    def test_version_pinned_blas(self):
+        with patch.object(profile, "identify", return_value=DESKTOP):
+            for m in (375, 750, 1125, 2250):
+                sig = ("gemm", "fp16", m, 7360, 1280, 130800, True)
+                self.assertEqual(profile.lookup(0, sig), ("cublaslt", (67, 202, 128, 35)))
+                self.assertEqual(profile.lookup(0, (*sig[:-2], 130900, True)), CUBLAS)
+                self.assertEqual(profile.lookup(0, sig, (CUBLAS, TORCH)), CUBLAS)
+            for dtype in ("fp16", "bf16"):
+                sig = ("gemm", dtype, 4512, 7360, 1280, 130800, False)
+                self.assertEqual(profile.lookup(0, sig), ("cublaslt", (21, 15, 0, 12)))
+                self.assertEqual(profile.lookup(0, (*sig[:-2], 0, False))[0], "triton")
+
+    def test_export_places_version_specific_plan_before_fallback(self):
+        sig = ("gemm", "fp16", 1152, 7360, 1280)
+        algo = ("cublaslt", (67, 202, 128, 35))
+        doc = profile.document(
+            DESKTOP, {}, [((*sig, 0, True), CUBLAS), ((*sig, 130800, True), algo)]
+        )
+        plan, fallback = doc["rules"]["gemm"]
+        self.assertEqual(plan["when"]["version"], 130800)
+        self.assertNotIn("version", fallback["when"])
+
+    def test_fusion_and_qk_profiles(self):
+        with patch.object(profile, "identify", return_value=DESKTOP):
+            for rows in (128, 256, 384, 768, 1152, 1504, 2304):
+                self.assertEqual(profile.lookup(0, ("qk", "fp16", rows)), ("cutedsl", (128,)))
+            self.assertEqual(profile.lookup(0, ("qk", "fp16", 4512)), ("triton", ()))
+            self.assertEqual(profile.lookup(0, ("qk", "fp16", 64)), ("triton", ()))
+            attn = ("attention", "fp16", 3, 375, 448, 20, False, True)
+            self.assertEqual(profile.lookup(0, attn), CUTE64)
+            self.assertEqual(profile.lookup(0, attn, (TRITON,)), TRITON)
+            narrow = ("attention", "fp16", 3, 768, 864, 20, False, True)
+            self.assertEqual(profile.lookup(0, narrow, (CUTE32, TRITON)), CUTE32)
+            self.assertEqual(profile.lookup(0, ("attention", "bf16", *attn[2:-1], False)), TRITON)
+            encoder = ("attention", "fp16", 1, 192, 192, 12, True, False)
+            self.assertEqual(profile.lookup(0, encoder), TRITON)
+            gemm = ("gemm", "bf16", 1152, 7360, 1280, 0, False)
+            self.assertEqual(profile.lookup(0, gemm), ("triton", (64, 64)))
+            self.assertEqual(profile.lookup(0, ("gemm", "fp16", 1152, 7360, 1280, 0, True)), CUBLAS)
+            wide = ("gemm", "fp16", 1152, 7360, 1280, 0, False)
+            self.assertEqual(profile.lookup(0, wide), ("triton", (64, 64)))
+
+    def test_invalid_backend_and_parameters(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "a.json"
+            sig = ("gemm", "fp16", 1, 2, 3, 0, True)
+            for change in (
+                {"use": "blas"},
+                {"backend": "cutedsl"},
+                {"backend": "triton", "param": [64]},
+                {"backend": "triton", "param": [64, False]},
+                {"backend": "cublaslt", "param": [67, 202, 128, 35]},
+                {"backend": "cublaslt", "param": [1, 2, 3, 4], "when": {"version": 130800}},
+                {"param": None},
+                {"when": {"fp16_accum": 1}},
+            ):
+                doc = profile.document(DESKTOP, {}, [(sig, TORCH)])
+                doc["rules"]["gemm"][0].update(change)
+                path.write_text(json.dumps(doc))
+                with (
+                    self.subTest(change=change),
+                    self.assertRaisesRegex(ValueError, "Invalid profile"),
+                ):
+                    profile.read_profile(path)
+
+    def test_invalid_and_duplicate_profiles(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "a.json"
+            doc = profile.document(DESKTOP, {}, [(("gemm", "fp16", 1, 2, 3, 0, True), CUBLAS)])
+            path.write_text(json.dumps(doc))
+            (path.parent / "b.json").write_text(json.dumps(doc))
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                profile.registry(path.parent)
+            for when in ({"typo": 1}, {"m": [2, 1]}, {"m": "100"}, {"dtype": "fp32"}):
+                doc["rules"]["gemm"][0]["when"] = when
+                path.write_text(json.dumps(doc))
+                with self.assertRaisesRegex(ValueError, "Invalid profile"):
+                    profile.read_profile(path)
+
+
+@unittest.skipUnless(importlib.util.find_spec("triton"), "requires Triton")
+class TuningTests(unittest.TestCase):
+    def setUp(self):
+        from irodori_tts.kernels.tuning import autotune as tuning
+
+        self.tuning = tuning
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                IRODORI_AUTOTUNE="auto",
+                IRODORI_TUNING_CACHE=str(self.folder / "db.sqlite3"),
+                IRODORI_TUNING_DIR=str(self.folder),
+            )
+        )
+        self.enterContext(patch.object(torch.cuda, "device", return_value=nullcontext()))
+        self.capturing = self.enterContext(
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False)
+        )
+        self.measure = self.enterContext(patch.object(tuning, "_measure", side_effect=[4.0, 1.0]))
+        self.x = SimpleNamespace(device=torch.device("cuda:99"), dtype=torch.float16)
+        props = SimpleNamespace(
+            name="NVIDIA Example GPU", major=8, minor=9, multi_processor_count=65
+        )
+        self.enterContext(patch.object(torch.cuda, "get_device_properties", return_value=props))
+        self.signature = ("gemm", 32, 128, 128, 130800, True)
+        self.reset()
+        self.addCleanup(self.reset)
+
+    def reset(self):
+        self.tuning._choices.clear()
+        for fn in (
+            profile.lookup,
+            profile._profiles,
+            profile.identify,
+            self.tuning._mode,
+            self.tuning._results,
+        ):
+            fn.cache_clear()
+
+    def run_kernel(self, options=(TORCH, CUBLAS)):
+        return self.tuning.dispatch(self.x, self.signature, options, lambda choice: choice)
+
+    def test_cache_capture_and_export(self):
+        self.capturing.return_value = True
+        self.assertEqual(self.run_kernel(), TORCH)
+        self.measure.assert_not_called()
+        self.capturing.return_value = False
+        self.assertEqual(self.run_kernel(), CUBLAS)
+        self.reset()
+        self.assertEqual(self.run_kernel(), CUBLAS)
+        doc = self.tuning.Results(self.x.device).export()
+        self.assertEqual(doc["device"]["name"], "Example GPU")
+        (self.folder / "gpu.json").write_text(json.dumps(doc))
+        self.reset()
+        os.environ["IRODORI_TUNING_CACHE"] = str(self.folder / "new.sqlite3")
+        self.assertEqual(self.run_kernel(), CUBLAS)
+        self.assertFalse((self.folder / "new.sqlite3").exists())
+        self.assertEqual(self.measure.call_count, 2)
+
+    def test_accumulator_and_backend_are_part_of_the_cached_choice(self):
+        triton = ("triton", (64, 64))
+        self.assertEqual(self.run_kernel((TORCH, triton)), triton)
+        self.signature = (*self.signature[:-1], False)
+        self.measure.side_effect = [1.0, 2.0]
+        self.assertEqual(self.run_kernel((TORCH, triton)), TORCH)
+        rules = self.tuning.Results(self.x.device).export()["rules"]["gemm"]
+        self.assertEqual(len(rules), 2)
+        selected = {r["when"]["fp16_accum"]: (r["backend"], tuple(r["param"])) for r in rules}
+        self.assertEqual(selected, {True: triton, False: TORCH})
+        self.assertTrue(all("version" not in r["when"] for r in rules))
+
+    def test_dynamic_gemm_candidates_roundtrip_and_fallback(self):
+        from unittest.mock import Mock
+
+        algo = ("cublaslt", (67, 202, 128, 35))
+        dynamic = Mock()
+        dynamic.candidates.return_value = (algo,)
+        dynamic.supports.side_effect = lambda choice: choice == algo
+
+        def run():
+            return self.tuning.dispatch(
+                self.x, self.signature, (TORCH, CUBLAS), lambda c: c, dynamic=dynamic
+            )
+
+        self.capturing.return_value = True
+        self.assertEqual(run(), TORCH)
+        dynamic.candidates.assert_not_called()
+        self.capturing.return_value = False
+        self.measure.side_effect = [4.0, 2.0, 1.0]
+        self.assertEqual(run(), algo)
+        doc = self.tuning.Results(self.x.device).export()
+        self.assertEqual(set(doc["rules"]), {"gemm"})
+        self.assertEqual(doc["rules"]["gemm"][0]["when"]["version"], 130800)
+        (self.folder / "gpu.json").write_text(json.dumps(doc))
+        self.reset()
+        os.environ["IRODORI_AUTOTUNE"] = "off"
+        self.assertEqual(run(), algo)
+        self.reset()
+        dynamic.supports.side_effect = lambda choice: False
+        self.assertEqual(run(), TORCH)
+        dynamic.candidates.assert_called_once()
+
+    def test_dtype_separates_tuning_cache_and_profile_rules(self):
+        self.assertEqual(self.run_kernel(), CUBLAS)
+        self.x.dtype = torch.bfloat16
+        self.measure.side_effect = [1.0, 2.0]
+        self.assertEqual(self.run_kernel(), TORCH)
+        doc = self.tuning.Results(self.x.device).export()
+        (self.folder / "gpu.json").write_text(json.dumps(doc))
+        self.reset()
+        os.environ["IRODORI_AUTOTUNE"] = "off"
+        self.assertEqual(self.run_kernel(), TORCH)
+        self.x.dtype = torch.float16
+        self.assertEqual(self.run_kernel(), CUBLAS)
+        self.assertEqual(self.measure.call_count, 4)
+
+    def test_inplace_tuning_uses_scratch_only_for_trials(self):
+        calls = []
+
+        def measure(fn, option):
+            fn(option)
+            return 1 if option == CUTE64 else 2
+
+        self.measure.side_effect = measure
+        for _ in range(2):
+            self.tuning.dispatch(
+                self.x,
+                ("qk", 1125),
+                (("triton", ()), CUTE64),
+                lambda option: calls.append(("live", option)),
+                trial=lambda option: calls.append(("scratch", option)),
+            )
+        self.assertEqual(
+            calls,
+            [("scratch", ("triton", ())), ("scratch", CUTE64), ("live", CUTE64), ("live", CUTE64)],
+        )
+
+    def test_modes_and_candidate_invalidation(self):
+        os.environ["IRODORI_AUTOTUNE"] = "off"
+        self.assertEqual(self.run_kernel(), TORCH)
+        self.measure.assert_not_called()
+        self.reset()
+        os.environ["IRODORI_AUTOTUNE"] = "on"
+        self.assertEqual(self.run_kernel(), CUBLAS)
+        self.measure.side_effect = [1.0, 2.0]
+        self.assertEqual(self.run_kernel((TORCH, ("triton", (128, 128)))), TORCH)
+        self.assertEqual(self.measure.call_count, 4)

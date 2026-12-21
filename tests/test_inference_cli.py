@@ -175,6 +175,16 @@ class InferCliTests(unittest.TestCase):
         self.assertIs(key.codec_deterministic_decode, False)
         self.assertEqual(key.checkpoint[-12:], ".safetensors")
 
+    def test_fp16_components_are_independent(self):
+        for model, codec in (("fp16", "fp32"), ("bf16", "fp16"), ("fp16", "fp16")):
+            key, _ = self.run_cli("--model-precision", model, "--codec-precision", codec)
+            self.assertEqual((key.model_precision, key.codec_precision), (model, codec))
+            self.assertTrue(key.model_fp16_accum)
+            self.assertFalse(key.decoder_fp16_accum)
+        key, _ = self.run_cli("--no-model-fp16-accum", "--decoder-fp16-accum")
+        self.assertFalse(key.model_fp16_accum)
+        self.assertTrue(key.decoder_fp16_accum)
+
     def test_low_vram_is_an_opt_in_runtime_setting(self):
         default, _ = self.run_cli()
         enabled, _ = self.run_cli("--low-vram")

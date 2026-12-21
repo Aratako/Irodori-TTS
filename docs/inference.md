@@ -33,6 +33,10 @@ The examples use `infer.py`. The Gradio web UI (`gradio_app.py`) and the Python 
 - [Guidance: how strongly each input acts](#guidance-how-strongly-each-input-acts)
 - [Length and speed](#length-and-speed)
   - [Long text](#long-text)
+- [Half-precision inference](#half-precision-inference)
+- [CUDA graphs](#cuda-graphs)
+- [Optimized inference kernels](#optimized-inference-kernels)
+  - [Tuning](#tuning)
 - [Fast decoder](#fast-decoder)
 - [MeanFlow model](#meanflow-model)
 - [When the result is not what you wanted](#when-the-result-is-not-what-you-wanted)
@@ -482,10 +486,51 @@ To keep the single-pass behavior, use `--no-split-long-text`,
 Manual duration, an explicit `--max-seconds` and [continuation](#continuation) always
 use one pass. Caption token limits still apply in both modes.
 
-### CUDA graphs
+## Half-precision inference
 
-CUDA graphs are enabled by default for BF16 and FP32 on NVIDIA Ampere or newer GPUs
-with Triton. Recording a graph adds time to the first request for each input shape.
+Choose the model and codec precision independently in Gradio or with
+`--model-precision` and `--codec-precision` in `infer.py` or `gradio_app.py`.
+Both default to `fp32`. FP16 requires CUDA. BF16 works on CUDA and XPU.
+Both formats use half the storage of FP32 for floating-point weights.
+
+For example, to start Gradio with a BF16 model and an FP16 codec, run
+
+```bash
+uv run --no-sync python gradio_app.py --model-precision bf16 --codec-precision fp16
+```
+
+The runtime converts published FP32 checkpoints in memory and leaves the files
+unchanged. To skip conversion on subsequent loads, you can
+[export packed FP16 or BF16 files](packed_weights.md). Match each
+precision setting to its file. You can mix packed and original files.
+The [fast decoder](#fast-decoder) always runs in FP32, so its codec precision
+setting applies only to the encoder.
+
+### FP16 accumulation
+
+FP16 matrix multiplication can use FP16 accumulation to speed up inference on
+consumer GeForce GPUs, at the cost of a slightly different output.
+
+Choose accumulation independently for the model and the full DACVAE decoder.
+These options work with original and packed weights. They leave the weight
+and output dtypes unchanged.
+
+| Component | Default | How to change it |
+| --- | --- | --- |
+| FP16 model | Enabled for fused DiT attention and eligible projections | Use `--no-model-fp16-accum` for FP32 accumulation. |
+| FP16 decoder | Disabled in noise-sensitive convolutions to reduce high-frequency artifacts | Use `--decoder-fp16-accum` to allow FP16 accumulation there. |
+
+Pass these flags to `infer.py`, `gradio_app.py` or `profile_inference.py`.
+In Gradio, open **Precision, codec and tokenizer options** and use the
+**FP16 accumulation for model** and **FP16 accumulation for decoder**
+checkboxes. BF16 kernels always accumulate in FP32. The flags have no effect
+on components running in BF16 or FP32.
+
+## CUDA graphs
+
+CUDA graphs are enabled by default for FP16, BF16 and FP32 on NVIDIA Ampere or newer GPUs
+with Triton. Low-VRAM mode and TorchAO quantization disable replay.
+Recording a graph adds time to the first request for each input shape.
 Keep the runtime alive to reuse graphs across requests.
 
 Padding can change the predicted duration or voice even with the same seed. To disable
@@ -498,29 +543,68 @@ affected base weights on the GPU. BF16 rounding can differ from unmerged inferen
 Loading adapters with trained biases, DoRA or other unsupported targets disables
 replay for the rest of the runtime, even after switching back to the base model.
 
-### PyTorch FlashAttention 2
+## Optimized inference kernels
 
-BF16 sampling can use PyTorch's built-in FlashAttention 2 on NVIDIA Ampere and newer GPUs.
-On Linux, run `uv sync --extra cu128` or `uv sync --extra cu132`.
-On Windows x64, run `uv sync --extra cu132`.
+FP16 and BF16 sampling graphs prefer the built-in fused kernels.
+They combine operations such as attention and its output gate, reducing
+the number of times intermediate tensors pass through GPU memory. Installing
+FlashAttention separately is optional. It can help other model layouts and
+encoder paths that use standard attention.
 
-### FlashAttention 3
+The fused kernels need compiling before use, which can add several seconds to
+the first request.
 
-On Linux x86-64, both `cu128` and `cu132` install FlashAttention 3 automatically.
-On Ampere, Ada and Hopper, the audio encoders and BF16 sampling graphs use it when
-available. Set `IRODORI_ATTENTION_BACKEND=sdpa` before creating the runtime to disable it.
+### Triton
 
-On **Windows x64**, use `cu132` for FlashAttention 2. [PyTorch's Windows wheel for
-FlashAttention 3.0.1](https://download.pytorch.org/whl/cu128/flash-attn-3/) targets
-`sm_90a` even for its SM8x kernels, so it cannot run on Ampere or Ada GPUs.
+Triton provides the core CUDA graph kernels, including normalization, rotary
+embeddings, gated attention and duration prediction. The full DACVAE codec
+also uses Triton for upsampling and convolutions. On Linux, install the
+`cu128` or `cu132` extra. On Windows x64, use `uv sync --extra cu132` to
+include Triton. Without Triton, use the original codec weights and expect
+inference to run without graph replay.
 
-### FlashAttention 4 on Blackwell
+### CuTe DSL
 
-Blackwell skips FA3 and uses PyTorch FA2 by default. To try FA4 on Linux, run
-`uv pip install flash-attn-4==4.0.0b44` after syncing `cu128`, or
-`uv pip install 'flash-attn-4[cu13]==4.0.0b44'` for `cu132`. Use `uv run --no-sync`
-to keep the optional package installed. The first request can take several extra
-seconds to compile kernels.
+CuTe DSL adds candidates for gated attention, query and key normalization
+with rotary embeddings, and the codec's Snake activation. The runtime
+considers them automatically when the packages and tensor layout allow it.
+To try them, run `uv pip install 'nvidia-cutlass-dsl[cu13]==4.9.0' apache-tvm-ffi`
+after syncing `cu132`.
+
+### FlashAttention
+
+- **FlashAttention 2** comes with supported PyTorch CUDA builds. Half-precision
+  sampling graphs can use it for variable-length inputs when fused and paged
+  attention are unavailable.
+- **FlashAttention 3** is included in both CUDA extras on Linux x86-64.
+  On Ampere, Ada and Hopper, the runtime tests the installed kernel on the
+  device before using it for audio encoders or paged sampling. On Windows
+  x64, use PyTorch's built-in FlashAttention 2 with `cu132`.
+- **FlashAttention 4** enables paged sampling and variable-length attention
+  for supported Blackwell layouts. On Linux or Windows x64, run
+  `uv pip install flash-attn-4==4.0.0b44` after syncing `cu128`, or
+  `uv pip install 'flash-attn-4[cu13]==4.0.0b44'` for `cu132`.
+
+Set `IRODORI_ATTENTION_BACKEND=sdpa` before starting the runtime to disable
+external FlashAttention 3 and 4 kernels. The fused DiT kernels and PyTorch's
+built-in attention remain available.
+
+### Tuning
+
+Set `IRODORI_AUTOTUNE` before starting inference. Benchmarking candidates
+can slow down the first request for a new shape.
+
+| Mode | How the runtime selects a kernel |
+| --- | --- |
+| `auto` (default) | Try local and bundled GPU profiles, then cached measurements. Time the candidates if neither has a match. |
+| `off` | Use a matching profile or the first eligible candidate. Skip the timing cache and benchmarks. |
+| `on` | Skip profile choices for tunable kernels. Reuse cached measurements and benchmark missing shapes. |
+
+Measurements persist in `~/.cache/irodori/tuning.sqlite3`. Point
+`IRODORI_TUNING_CACHE` at a new file to repeat measurements with `on`.
+Set `IRODORI_TUNING_DIR` to a directory of local JSON profiles to try them
+before bundled ones. See the [tuning guide](tuning.md) for profiling,
+export and validation.
 
 ## Fast decoder
 
@@ -546,7 +630,7 @@ uv run --no-sync python infer.py --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
   can be decoded with the other.
 - **Samples can exceed 1.0.** The decoder has no limiter, so a peak can pass full scale
   where the speech is loud; a 16-bit file clips there. This is rarely audible.
-- `--codec-precision bf16` applies to the encoder only; the decoder runs in `fp32`.
+- `--codec-precision bf16` and `--codec-precision fp16` apply to the encoder only. The decoder runs in `fp32`.
 
 On NVIDIA GPUs, `synthesize_batch` can decode requests of different lengths together
 with the fast decoder. Graph replay packs clips into one sequence with gaps that

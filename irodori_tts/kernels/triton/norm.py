@@ -103,24 +103,61 @@ def bert_rope(qkv, cos, sin):
 
 @triton.jit
 def _modulated_rms(
-    X, Shift, Scale, Y, Update, Gate, EPS: tl.constexpr, DIM: tl.constexpr, BLOCK: tl.constexpr
+    X,
+    Shift,
+    Scale,
+    Y,
+    Update,
+    Gate,
+    Groups: tl.constexpr,
+    Prescaled: tl.constexpr,
+    EPS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     col = tl.arange(0, BLOCK)
     offset = tl.program_id(0) * DIM + col
     x = tl.load(X + offset, col < DIM, 0.0).to(tl.float32)
     if Update is not None:
         update = tl.load(Update + offset, col < DIM, 0.0).to(tl.float32)
-        gate = tl.load(Gate + col, col < DIM, 0.0).to(tl.float32)
-        # Match the two rounding points of the separate product and residual add.
-        delta = (update * gate).to(X.dtype.element_ty)
-        x = (x + delta.to(tl.float32)).to(X.dtype.element_ty).to(tl.float32)
+        if Gate is not None:
+            gate = tl.load(Gate + col, col < DIM, 0.0).to(tl.float32)
+            update *= gate
+            if not Prescaled:
+                # Standard graph projections round the gate product before addition.
+                update = update.to(X.dtype.element_ty).to(tl.float32)
+        x = (x + update).to(X.dtype.element_ty).to(tl.float32)
         tl.store(X + offset, x, col < DIM)
-    shift = tl.load(Shift + col, col < DIM, 0.0).to(tl.float32)
-    scale = tl.load(Scale + col, col < DIM, 0.0)
     inv = tl.rsqrt(tl.sum(x * x, axis=0) / DIM + EPS)
-    # AdaLN adds 1 in the projection dtype before the float32 multiplication.
-    factor = (1.0 + scale).to(scale.dtype).to(tl.float32)
-    tl.store(Y + offset, x * inv * factor + shift, col < DIM)
+    scale = tl.load(Scale + (tl.program_id(0) % Groups) * DIM + col, col < DIM, 0.0)
+    if not Prescaled:
+        scale = (1.0 + scale).to(scale.dtype)
+    result = x * inv * scale.to(tl.float32)
+    if Shift is not None:
+        result += tl.load(Shift + col, col < DIM, 0.0).to(tl.float32)
+    tl.store(Y + offset, result, col < DIM)
+
+
+def norm(x, w, eps, *, mod=False, residual=None, gate=None):
+    """Fused graph weights contain the complete scale, including the AdaLN offset."""
+    x = x.contiguous()
+    dim = x.shape[-1]
+    out = torch.empty_like(x)
+    _modulated_rms[(x.numel() // dim,)](
+        x if residual is None else residual,
+        w[0] if mod else None,
+        w[1] if mod else w,
+        out,
+        None if residual is None else x,
+        gate,
+        1 if mod else w.numel() // dim,
+        True,
+        eps,
+        dim,
+        triton.next_power_of_2(dim),
+        num_warps=1 if dim <= 128 else 4,
+    )
+    return out
 
 
 def modulated_rms(x, shift, scale, eps, update=None, gate=None):
@@ -133,6 +170,8 @@ def modulated_rms(x, shift, scale, eps, update=None, gate=None):
         out,
         update,
         gate,
+        1,
+        False,
         eps,
         dim,
         triton.next_power_of_2(dim),
@@ -148,6 +187,10 @@ def _norm_rope(
     V,
     Keys,
     Values,
+    OutQ,
+    Start,
+    Time,
+    Length,
     STRIDE: tl.constexpr,
     Wq,
     Wk,
@@ -172,23 +215,33 @@ def _norm_rope(
     squares = tl.reshape(x * x, (BLOCK // D, D))
     inv = tl.rsqrt(tl.sum(squares, axis=1) / D + EPS)
     y = tl.reshape(tl.reshape(x, (BLOCK // D, D)) * inv[:, None], (BLOCK,)) * weight
-    y = y.to(X.dtype.element_ty).to(tl.float32)
+    if Start is None:
+        y = y.to(X.dtype.element_ty).to(tl.float32)
     even, odd = tl.split(tl.reshape(y, (BLOCK // 2, 2)))
     pair = tl.arange(0, BLOCK // 2)
     angle = row * (D // 2) + pair % (D // 2)
     rotate = pair < ((HEADS + 1) // 2) * (D // 2)
-    c = tl.load(Cos + angle, rotate, 1.0)
-    s = tl.load(Sin + angle, rotate, 0.0)
+    if Start is None:
+        c = tl.load(Cos + angle, rotate, 1.0)
+        s = tl.load(Sin + angle, rotate, 0.0)
+    else:
+        pos = tl.load(Start + row // Time) + row % Time
+        theta = pos.to(tl.float32) * tl.exp2((-2.0 * 13.28771237955 / D) * (pair % (D // 2)))
+        c = tl.where(rotate, tl.cos(theta), 1.0)
+        s = tl.where(rotate, tl.sin(theta), 0.0)
     result = tl.join(even * c - odd * s, even * s + odd * c)
     if Keys is not None and tl.program_id(1) == 1:
-        slot = row * HEADS * D + col
+        slot = (row + (row // Time) * (Length - Time)) * HEADS * D + col
         tl.store(Keys + slot, tl.reshape(result, (BLOCK,)), valid)
-        tl.store(Values + slot, tl.load(V + offset, valid, 0.0), valid)
+        if Values is not None:
+            tl.store(Values + slot, tl.load(V + offset, valid, 0.0), valid)
+    elif OutQ is not None:
+        tl.store(OutQ + row * HEADS * D + col, tl.reshape(result, (BLOCK,)), valid)
     else:
         tl.store(X + offset, tl.reshape(result, (BLOCK,)), valid)
 
 
-def norm_rope(q, k, attention, cos, sin, v=None, keys=None, values=None):
+def norm_rope(q, k, attention, cos, sin, v=None, keys=None, values=None, *, out_q=None, start=None):
     heads, d = attention.heads, attention.head_dim
     _norm_rope[(q.shape[0] * q.shape[1], 2)](
         q,
@@ -196,6 +249,10 @@ def norm_rope(q, k, attention, cos, sin, v=None, keys=None, values=None):
         v,
         keys,
         values,
+        out_q,
+        start,
+        q.shape[1],
+        keys.shape[1] if start is not None else q.shape[1],
         q.stride(1),
         attention.q_norm.weight,
         attention.k_norm.weight,
@@ -206,3 +263,13 @@ def norm_rope(q, k, attention, cos, sin, v=None, keys=None, values=None):
         d,
         triton.next_power_of_2(heads * d),
     )
+
+
+def qk(x, attn, start, kv=None):
+    """Write contiguous queries and place target keys before each row's context."""
+    b, t, _ = x.shape
+    q = x.new_empty(b, t, attn.heads, attn.head_dim)
+    k, v = (torch.empty_like(q), None) if kv is None else kv
+    q_in, k_in, v_in, _ = x.chunk(4, -1)
+    norm_rope(q_in, k_in, attn, None, None, v_in, k, v, out_q=q, start=start.contiguous())
+    return q, k

@@ -109,9 +109,31 @@ class GradioAppTests(unittest.TestCase):
     def test_parser_defaults_and_no_abbreviations(self):
         args = gradio_app.build_parser().parse_args([])
         self.assertEqual(args.checkpoint, gradio_app.DEFAULT_HF_CHECKPOINT)
+        self.assertTrue(args.model_fp16_accum)
+        self.assertFalse(args.decoder_fp16_accum)
         self.assertEqual((args.server_name, args.share), ("127.0.0.1", False))
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             gradio_app.build_parser().parse_args(["--server", "0.0.0.0"])
+
+    def test_fp16_selection_tracks_component_device_support(self):
+        args = gradio_app.build_parser().parse_args(
+            [
+                "--model-precision",
+                "fp16",
+                "--codec-precision",
+                "bf16",
+                "--no-model-fp16-accum",
+                "--decoder-fp16-accum",
+            ]
+        )
+        self.assertEqual((args.model_precision, args.codec_precision), ("fp16", "bf16"))
+        self.assertFalse(args.model_fp16_accum)
+        self.assertTrue(args.decoder_fp16_accum)
+        with patch.object(
+            gradio_app, "list_available_runtime_precisions", return_value=["fp32", "bf16", "fp16"]
+        ):
+            self.assertEqual(gradio_app._precision_choices("cuda", "fp16")["value"], "fp16")
+        self.assertEqual(gradio_app._precision_choices("cpu", "fp16")["value"], "fp32")
 
     def test_tag_buttons_cover_the_scoped_tags(self):
         self.assertEqual(len(gradio_app.SCOPED_TAGS), 7)
@@ -150,6 +172,8 @@ class GradioAppTests(unittest.TestCase):
                 pin_memory=False,
                 codec_device="cpu",
                 codec_repo="weights.pth",
+                model_fp16_accum=False,
+                decoder_fp16_accum=True,
                 codec_deterministic_decode=False,
                 split_rare_tokens=True,
             ),
@@ -163,6 +187,8 @@ class GradioAppTests(unittest.TestCase):
                 pin_memory=False,
                 model_device="cpu",
                 codec_repo="weights.pth",
+                model_fp16_accum=False,
+                decoder_fp16_accum=True,
                 codec_device="cpu",
                 codec_deterministic_decode=False,
                 split_rare_tokens=True,

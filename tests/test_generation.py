@@ -11,6 +11,7 @@ from irodori_tts import attention, generation
 from irodori_tts.config import TrainConfig
 from irodori_tts.generation import generate_latents
 from irodori_tts.guidance import DEFAULT_TAG_SCALE, CfgGuidance
+from irodori_tts.kernels import fa3, fa4
 from irodori_tts.layers import half_rotary
 from irodori_tts.model import JointAttention, TextToLatentRFDiT
 from irodori_tts.rf import _time_schedule, sample_euler_rf_cfg
@@ -42,7 +43,7 @@ class GuidanceTests(unittest.TestCase):
         torch.manual_seed(17)
 
     @patch.dict("os.environ", IRODORI_ATTENTION_BACKEND="")
-    @patch.object(attention, "_fa3_varlen_func", object())
+    @patch.object(fa3, "_varlen_func", object())
     def test_fa3_varlen_dispatch_requires_ampere_and_a_working_kernel(self):
         for capability, working, expected in (
             ((7, 5), True, False),
@@ -55,11 +56,11 @@ class GuidanceTests(unittest.TestCase):
         ):
             with (
                 self.subTest(capability=capability, working=working),
-                patch.dict(attention._fa3_device_ok_cache, clear=True),
+                patch.dict(fa3._device_ok_cache, clear=True),
                 patch.object(torch.cuda, "get_device_capability", return_value=capability),
-                patch.object(attention, "_fa3_probe", return_value=working) as probe,
+                patch.object(fa3, "_probe", return_value=working) as probe,
             ):
-                usable = attention.fa3_usable(torch.device("cuda:0"), torch.bfloat16)
+                usable = fa3.usable(torch.device("cuda:0"), torch.bfloat16)
                 self.assertEqual(usable, expected)
                 if capability[0] not in (8, 9):
                     probe.assert_not_called()
@@ -74,11 +75,9 @@ class GuidanceTests(unittest.TestCase):
                 with (
                     self.subTest(major=major, installed=installed),
                     patch.object(torch.cuda, "get_device_capability", return_value=(major, 0)),
-                    patch.dict(attention._fa3_device_ok_cache, clear=True),
-                    patch.object(attention, "_fa3_probe") as probe,
-                    patch.object(
-                        attention, "_load_fa4", return_value=object() if installed else None
-                    ),
+                    patch.dict(fa3._device_ok_cache, clear=True),
+                    patch.object(fa3, "_probe") as probe,
+                    patch.object(fa4, "load", return_value=object() if installed else None),
                 ):
                     graphs = VelocityGraphs(model)
                     self.assertEqual(graphs.paged, installed)
@@ -159,12 +158,35 @@ class GuidanceTests(unittest.TestCase):
     @requires_graphs
     @torch.inference_mode()
     def test_packed_graph_refreshes_unequal_lengths_and_cfg_masks(self):
-        model = tiny_model().cuda().bfloat16().eval()
-        make_nonzero(model)
-        graphs = VelocityGraphs(model)
+        self._check_cfg_replay(tiny_model().cuda().bfloat16().eval(), fused=False)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_fused_graph_refreshes_unequal_lengths_and_cfg_masks(self):
+        for dtype, accum in ((torch.float16, True), (torch.float16, False), (torch.bfloat16, True)):
+            with self.subTest(dtype=dtype, fp16_accum=accum):
+                model = tiny_model(model_dim=1280, num_heads=20, num_layers=1, mlp_ratio=2.875)
+                self._check_cfg_replay(model.cuda().to(dtype).eval(), fused=True, fp16_accum=accum)
+
+    def _check_cfg_replay(self, model, *, fused, fp16_accum=True):
+        if fused:
+            model.out_proj.weight.normal_(std=model.cfg.model_dim**-0.5)
+        else:
+            make_nonzero(model)
+        projections = None
+        if fused:
+            from irodori_tts.packed_weights import join_projections
+
+            projections = join_projections(model.blocks)
+            self.assertEqual(
+                projections[0][0].data_ptr(), model.blocks[0].attention.wq.weight.data_ptr()
+            )
+        graphs = VelocityGraphs(model, projections=projections, model_fp16_accum=fp16_accum)
+        self.assertEqual(graphs.model_fp16_accum, fp16_accum and model.dtype == torch.float16)
+        self.assertEqual(graphs.fused, fused)
         inputs = batch("cuda")
-        inputs["prefix_latent"] = inputs["prefix_latent"].bfloat16()
-        inputs["ref_latent"] = inputs["ref_latent"].bfloat16()
+        inputs["prefix_latent"] = inputs["prefix_latent"].to(model.dtype)
+        inputs["ref_latent"] = inputs["ref_latent"].to(model.dtype)
         cond = model.encode_conditions(inputs)
         stripped = cond.text_mask.clone()
         stripped[0] = False
@@ -182,7 +204,13 @@ class GuidanceTests(unittest.TestCase):
                 actual = sample_euler_rf_cfg(
                     model, cond, mask, **args, velocity_graphs=graphs, rf_cuda_graph=True
                 )
-                torch.testing.assert_close(actual, expected, atol=0.04, rtol=0.02)
+                if fused and model.dtype == torch.bfloat16:
+                    # CFG amplifies rounding differences across three Euler updates.
+                    delta = actual.float() - expected.float()
+                    self.assertLess(delta.norm() / expected.float().norm(), 0.015)
+                    torch.testing.assert_close(actual, expected, atol=0.09, rtol=0.02)
+                else:
+                    torch.testing.assert_close(actual, expected, atol=0.04, rtol=0.02)
                 outputs.append(actual)
             torch.testing.assert_close(outputs[-1], outputs[0], atol=0, rtol=0)
 
@@ -217,10 +245,7 @@ class GuidanceTests(unittest.TestCase):
     @torch.inference_mode()
     def test_pages_share_context_and_keep_each_branch_mask(self):
         device = torch.device("cuda")
-        if not (
-            attention.fa3_usable(device, torch.bfloat16)
-            or attention.fa4_usable(device, torch.bfloat16)
-        ):
+        if not (fa3.usable(device, torch.bfloat16) or fa4.usable(device, torch.bfloat16)):
             self.skipTest("requires paged attention")
         lengths = torch.tensor([2, 11, 2, 11], device="cuda")
         mask = torch.arange(12, device="cuda")[None] < lengths[:, None]
@@ -249,9 +274,7 @@ class GuidanceTests(unittest.TestCase):
     @requires_fa3
     @torch.inference_mode()
     def test_packed_modernbert_matches_padded_attention(self):
-        with patch(
-            "flash_attn_interface.flash_attn_varlen_func", wraps=attention._fa3_varlen_func
-        ) as attend:
+        with patch("irodori_tts.kernels.fa3._varlen_func", wraps=fa3._varlen_func) as attend:
             self._check_modernbert(paged=True)
         calls = {call.args[0].shape[0]: call.args for call in attend.call_args_list}
         # Short batches pay for at most one extra sequence.
@@ -268,7 +291,7 @@ class GuidanceTests(unittest.TestCase):
         device = torch.device("cuda")
         if torch.cuda.get_device_capability()[0] not in (10, 11, 12):
             self.skipTest("requires Blackwell")
-        if attention.fa4_usable(device, torch.bfloat16):
+        if fa4.usable(device, torch.bfloat16):
             self._check_modernbert(paged=True)
         q, k, v = torch.randn(3, 3, 64, 2, 64, device=device, dtype=torch.bfloat16)
         mask = torch.arange(64, device=device) < torch.tensor([64, 21, 0], device=device)[:, None]
@@ -283,7 +306,14 @@ class GuidanceTests(unittest.TestCase):
     def test_torch_modernbert_observes_short_and_sliding_windows(self):
         self._check_modernbert(paged=False)
 
-    def _check_modernbert(self, *, paged):
+    @requires_graphs
+    @torch.inference_mode()
+    def test_dense_modernbert(self):
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                self._check_modernbert(paged=False, dense=True, dtype=dtype)
+
+    def _check_modernbert(self, *, paged, dense=False, dtype=torch.bfloat16):
         from transformers import ModernBertConfig, ModernBertModel
 
         cfg = ModernBertConfig(
@@ -299,7 +329,7 @@ class GuidanceTests(unittest.TestCase):
             sep_token_id=2,
             sliding_window=8,
         )
-        model = ModernBertModel(cfg).eval().cuda().bfloat16()
+        model = ModernBertModel(cfg).eval().cuda().to(dtype)
         for width, lengths in (
             (8, [8, 8, 3]),
             (32, [31, 12, 3]),
@@ -310,7 +340,7 @@ class GuidanceTests(unittest.TestCase):
             valid = (
                 torch.arange(width, device="cuda") < torch.tensor(lengths, device="cuda")[:, None]
             )
-            actual = _modernbert(model, tokens, valid, paged=paged)
+            actual = _modernbert(model, tokens, valid, paged=paged, dense=dense)
             expected = model(input_ids=tokens, attention_mask=valid).last_hidden_state
             torch.testing.assert_close(actual[valid], expected[valid], atol=0.04, rtol=0.02)
             self.assertEqual(int(actual[~valid].count_nonzero()), 0)
@@ -352,7 +382,7 @@ class GuidanceTests(unittest.TestCase):
     @requires_graphs
     @torch.inference_mode()
     def test_packed_gates_round_the_activation_before_multiplication(self):
-        from irodori_tts.cuda_norm import gated_product
+        from irodori_tts.kernels.triton.norm import gated_product
 
         left, right = torch.randn(1, 73, 7360, device="cuda", dtype=torch.bfloat16).chunk(2, -1)
         for silu, activation in ((False, torch.sigmoid), (True, torch.nn.functional.silu)):
@@ -363,7 +393,7 @@ class GuidanceTests(unittest.TestCase):
     @requires_graphs
     @torch.inference_mode()
     def test_bf16_graph_norms_with_partial_rotary_heads(self):
-        from irodori_tts.cuda_norm import modulated_rms, norm_rope
+        from irodori_tts.kernels.triton.norm import modulated_rms, norm_rope
 
         attn = JointAttention(tiny_config(model_dim=192, num_heads=3)).cuda().bfloat16()
         x = torch.randn(2, 11, 192, device="cuda", dtype=torch.bfloat16)

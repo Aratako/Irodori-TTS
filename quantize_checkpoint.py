@@ -5,7 +5,6 @@ exported checkpoint, which inference loads like any other."""
 from __future__ import annotations
 
 import argparse
-import shutil
 from pathlib import Path
 
 import torch
@@ -13,7 +12,7 @@ from safetensors.torch import save_file
 
 from irodori_tts.checkpoint import (
     build_model,
-    find_bundled_tokenizer,
+    copy_bundled_tokenizer,
     load_exported_checkpoint,
     read_safetensors_metadata,
 )
@@ -52,16 +51,6 @@ def _resolve_device(raw: str) -> torch.device:
     if device.type not in {"cpu", "cuda", "xpu"}:
         raise ValueError("Quantization device must be one of: auto, cpu, cuda, xpu.")
     return device
-
-
-def _copy_bundled_tokenizer(input_path: Path, output_path: Path) -> Path | None:
-    source = find_bundled_tokenizer(input_path, search_parent_dir=False)
-    if source is None:
-        return None
-    destination = output_path.parent / "tokenizer"
-    if source.resolve() != destination.resolve():
-        shutil.copytree(source, destination, dirs_exist_ok=True)
-    return destination
 
 
 def parse_args() -> argparse.Namespace:
@@ -159,7 +148,7 @@ def main() -> None:
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     save_file(flattened_state, str(output_path), metadata=metadata)
-    tokenizer_dir = _copy_bundled_tokenizer(input_path, output_path)
+    tokenizer_dir = copy_bundled_tokenizer(input_path, output_path)
 
     tensor_bytes = sum(
         tensor.numel() * tensor.element_size() for tensor in flattened_state.values()

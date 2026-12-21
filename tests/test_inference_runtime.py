@@ -15,6 +15,7 @@ import torch
 from irodori_tts.audio_io import find_flattening_point
 from irodori_tts.checkpoint import InferenceDefaults, LoadedCheckpoint, build_model
 from irodori_tts.codec import DACVAECodec
+from irodori_tts.devices import resolve_runtime_dtype
 from irodori_tts.generation import generate_latents
 from irodori_tts.guidance import DEFAULT_TAG_SCALE
 from irodori_tts.inference_runtime import (
@@ -22,6 +23,7 @@ from irodori_tts.inference_runtime import (
     RuntimeKey,
     SamplingRequest,
     batch_compatibility_key,
+    list_available_runtime_precisions,
 )
 from irodori_tts.lfm_decoder import LFMDecoder
 from irodori_tts.quantization import quantize_model
@@ -34,7 +36,7 @@ from tests.support import tiny_model
 class TailTrimmingTests(unittest.TestCase):
     def test_first_flat_window_including_zero_padded_tail(self):
         for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
-            for dtype in (torch.float32, torch.bfloat16):
+            for dtype in (torch.float32, torch.bfloat16, torch.float16):
                 with self.subTest(device=device, dtype=dtype):
                     latent = torch.tensor(
                         [[1, -1], [1, 1], [0, 0], [0, 0], [1, 1], [0, 0]],
@@ -63,6 +65,32 @@ class RuntimeTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(2)
         torch.manual_seed(17)
+
+    def test_fp16_availability_and_runtime_agree(self):
+        for major, cuda, supported in (
+            (7, "12.8", True),
+            (8, "12.8", True),
+            (12, "13.0", True),
+            (12, None, False),
+        ):
+            with (
+                self.subTest(major=major, cuda=cuda),
+                patch.object(torch.version, "cuda", cuda),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.cuda, "get_device_capability", return_value=(major, 0)),
+            ):
+                device = torch.device("cuda:0")
+                self.assertEqual("fp16" in list_available_runtime_precisions(device), supported)
+                if supported:
+                    self.assertIs(
+                        resolve_runtime_dtype(precision="fp16", device=device), torch.float16
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, "CUDA"):
+                        resolve_runtime_dtype(precision="fp16", device=device)
+        self.assertEqual(list_available_runtime_precisions("cpu"), ["fp32"])
+        with self.assertRaisesRegex(ValueError, "fp16"):
+            resolve_runtime_dtype(precision="fp16", device=torch.device("cpu"))
 
     def test_low_vram_requires_a_cuda_device(self):
         key = RuntimeKey(checkpoint="unused", model_device="cpu", low_vram=True)

@@ -169,3 +169,6 @@ pythonpath = ["."]
 
 [tool.setuptools.packages.find]
 include = ["irodori_tts*"]
+
+[tool.setuptools.package-data]
+"irodori_tts.kernels.tuning" = ["profiles/*.json"]
