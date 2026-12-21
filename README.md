@@ -19,6 +19,7 @@ The released weights are at
 
 For an OpenAI-compatible inference API server, see
 [Irodori-TTS-Server](https://github.com/Aratako/Irodori-TTS-Server).
+For continuous batching on NVIDIA GPUs, see [Serving with SGLang-Omni](#serving-with-sglang-omni).
 
 ## Features
 
@@ -35,7 +36,7 @@ For an OpenAI-compatible inference API server, see
   recording and its transcript.
 - **Automatic duration**: a Duration Predictor estimates the length of the output from the
   text and the conditions; it can be scaled or overridden.
-- **Up to 60 seconds per generation**, in a single pass.
+- **Long text** — synthesize up to 60 seconds per pass and automatically join longer readings.
 - **MeanFlow**: a distilled variant of the model generates in a few sampling steps.
 - **Fine-tuning**: full fine-tuning, LoRA adapters (PEFT), and Speaker Inversion, which
   learns a reusable speaker embedding for one voice.
@@ -85,6 +86,9 @@ Select the PyTorch backend with one of the extras:
 # NVIDIA CUDA 12.8 on Linux/Windows
 uv sync --extra cu128
 
+# NVIDIA CUDA 13.2 on Linux/Windows, including PyTorch FlashAttention 2 on Windows
+uv sync --extra cu132
+
 # AMD ROCm on Linux/WSL
 uv sync --extra rocm
 
@@ -95,13 +99,17 @@ uv sync --extra xpu
 uv sync --extra cpu
 ```
 
-The backend extras are mutually exclusive. `cu128` uses the PyTorch CUDA 12.8 index, `rocm`
+The backend extras are mutually exclusive. `cu128` and `cu132` use the matching PyTorch CUDA indexes, `rocm`
 the PyTorch ROCm index on Linux, and `xpu` the PyTorch XPU index on Linux/Windows. `cpu`
 uses the CPU PyTorch index on Linux/Windows and falls back to the standard PyPI wheels on
 macOS. Add `--extra dev` to install `ruff`.
 
 After syncing with a backend extra, run the commands below with `uv run --no-sync ...`, so
 that the environment is not re-synced without the selected backend.
+
+For [CUDA graph inference](docs/inference.md#cuda-graphs) on Windows x64 with an
+Ampere or newer GPU and a compatible driver, use `cu132` (PyTorch 2.15).
+The `cu128` extra uses PyTorch 2.10.
 
 The `rocm` extra includes `pytorch-triton-rocm` because `triton-rocm` alone does not provide
 `triton.language` for the `transformers` to `torch._dynamo` import path.
@@ -149,6 +157,48 @@ Open `http://localhost:7860`. The page loads `Aratako/Irodori-TTS-v5-Small` by d
 (`--checkpoint` selects another repository or a local file) and exposes the same settings
 as the command line, with tag buttons and tag suggestions for the text and inputs for continuation, LoRA
 adapters and Speaker Inversion embeddings.
+
+### Serving with SGLang-Omni
+
+[SGLang-Omni](https://github.com/sgl-project/sglang-omni) loads the v5 Small and Small-MF
+checkpoints directly. On Linux with an NVIDIA GPU, follow the
+[CUDA prerequisites](https://github.com/sgl-project/sglang-omni/blob/main/docs/get_started/installation.md#pip--uv)
+and install SGLang-Omni from source in a separate environment with `uv`.
+
+```bash
+git clone --depth 1 https://github.com/sgl-project/sglang-omni.git
+cd sglang-omni
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install --prerelease=allow -e .
+```
+
+Start the server with one checkpoint. For MeanFlow, replace the model path with
+`Aratako/Irodori-TTS-v5-Small-MF`.
+
+```bash
+sgl-omni serve --model-path Aratako/Irodori-TTS-v5-Small --host 127.0.0.1 --port 8000
+```
+
+The first launch downloads the checkpoint and the fast decoder. In another terminal,
+wait for `curl -fsS http://127.0.0.1:8000/health` to report `"status":"healthy"`.
+The same request works with either checkpoint and saves a 24 kHz WAV.
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "input": "こんにちは、私はAIです。これは音声合成のテストです。",
+    "instructions": "穏やかに、ゆっくりと話す",
+    "response_format": "wav",
+    "seed": 1234
+  }' --output speech.wav
+```
+
+`instructions` sets the Style caption. SGLang-Omni uses 24 RF steps or 4 MeanFlow
+steps by default and does not apply the SilentCipher watermark. See the
+[Irodori-TTS cookbook](https://github.com/sgl-project/sglang-omni/blob/main/docs/cookbook/irodori_tts.md)
+for reference audio, Voice captions (RF only) and the 40-step RF schedule.
 
 ## Inference
 
@@ -209,12 +259,12 @@ only the most recent part of the existing audio is given to the model, while
 
 ### Output length
 
-Without `--seconds`, the Duration Predictor sets the length; `--duration-scale` multiplies
-its estimate (above 1 for slower speech). `--seconds` sets the length directly. One
-generation is at most as long as a training clip, 60 seconds for the released
-configuration; `--max-seconds` can lower that bound. `--predict-seconds` prints the length
-that would be generated for the given inputs and exits without generating, which helps to
-fit a text to a target length.
+In automatic mode, pass the entire text as usual. If it exceeds the text token limit
+or the predicted duration exceeds one pass (60 seconds for the released models),
+the runtime [splits the text and joins the audio](docs/inference.md#long-text).
+Use `--duration-scale` to change the pace and `--predict-seconds` to estimate the length.
+To keep a single pass, use `--no-split-long-text`. A manual duration (`--seconds`),
+an explicit cap (`--max-seconds`) or a continuation also keeps the single-pass limit.
 
 ### Agent skill
 

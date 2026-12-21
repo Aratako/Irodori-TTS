@@ -87,8 +87,10 @@ together are the text of **one** utterance. Write them that way.
 
 ## Long texts
 
-One request generates at most 60 seconds. Anything longer is generated in pieces, each a
-continuation of the previous piece:
+With automatic duration, pass the full text. The runtime splits it at the transcript
+token limit or when the scaled prediction exceeds 60 seconds per pass. It returns one
+recording with 300 ms pauses. To control the transitions manually with continuation,
+plan each pass yourself.
 
 1. Split the text at sentence boundaries into pieces of about 30 seconds, never inside a
    tag or a scoped tag pair. Predict every piece with `--predict-seconds` on its own text

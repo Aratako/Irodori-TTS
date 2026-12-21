@@ -12,6 +12,7 @@ from weakref import WeakValueDictionary
 
 import torch
 
+from irodori_tts.audio_io import find_flattening_point
 from irodori_tts.checkpoint import InferenceDefaults, LoadedCheckpoint, build_model
 from irodori_tts.codec import DACVAECodec
 from irodori_tts.generation import generate_latents
@@ -22,10 +23,40 @@ from irodori_tts.inference_runtime import (
     SamplingRequest,
     batch_compatibility_key,
 )
+from irodori_tts.lfm_decoder import LFMDecoder
 from irodori_tts.quantization import quantize_model
 from irodori_tts.reference import ReferenceWavCache
-from irodori_tts.request import check_condition_inputs, resolve_token_limits
+from irodori_tts.request import check_condition_inputs, resolve_schedule, resolve_token_limits
+from irodori_tts.watermark import IRODORI_WATERMARK_PAYLOAD, SilentCipherWatermarker
 from tests.support import tiny_model
+
+
+class TailTrimmingTests(unittest.TestCase):
+    def test_first_flat_window_including_zero_padded_tail(self):
+        for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(device=device, dtype=dtype):
+                    latent = torch.tensor(
+                        [[1, -1], [1, 1], [0, 0], [0, 0], [1, 1], [0, 0]],
+                        device=device,
+                        dtype=dtype,
+                    )
+                    self.assertEqual(find_flattening_point(latent, window_size=2), 2)
+                    self.assertEqual(find_flattening_point(latent, window_size=8), 5)
+                    self.assertEqual(find_flattening_point(latent[:2], window_size=1), 2)
+                    self.assertEqual(find_flattening_point(latent[2:4]), 0)
+                    self.assertEqual(find_flattening_point(latent[:0]), 0)
+                    self.assertEqual(find_flattening_point(latent, window_size=0), 6)
+
+    def test_flat_window_uses_population_std_and_strict_thresholds(self):
+        latent = torch.tensor([[0.0, 1.0], [1.0, 1.0], [0.5, 0.5]])
+        for std, expected in [(0.5, 2), (0.6, 0)]:
+            self.assertEqual(
+                find_flattening_point(
+                    latent, target_value=0.5, window_size=1, std_threshold=std, mean_threshold=0.5
+                ),
+                expected,
+            )
 
 
 class RuntimeTests(unittest.TestCase):
@@ -37,6 +68,29 @@ class RuntimeTests(unittest.TestCase):
         key = RuntimeKey(checkpoint="unused", model_device="cpu", low_vram=True)
         with self.assertRaisesRegex(ValueError, "low_vram.*CUDA"):
             InferenceRuntime.from_key(key)
+
+    def test_watermark_blocks_stay_in_phase_and_trim_short_tail(self):
+        calls = []
+
+        def encode(block, rate, message, *, calc_sdr):
+            calls.append(len(block))
+            self.assertEqual(message, list(IRODORI_WATERMARK_PAYLOAD))
+            self.assertFalse(calc_sdr)
+            if len(block) == 2 * rate:
+                self.assertTrue((block[rate:] == 0).all())
+            return block + 1, None
+
+        backend = SimpleNamespace(device="cpu", encode_wav=encode)
+        with patch.object(SilentCipherWatermarker, "_load_backend", return_value=backend):
+            marker = SilentCipherWatermarker(device="cpu")
+        for rate, size in ((24000, 327680), (48000, 655360)):
+            calls.clear()
+            audio = torch.randn(1, 2 * size + rate)
+            result = marker.encode_one(
+                audio, sample_rate=rate, payload=iter(IRODORI_WATERMARK_PAYLOAD)
+            )
+            self.assertEqual(calls, [size, size, 2 * rate])
+            torch.testing.assert_close(result, audio + 1)
 
     def test_cached_reference_does_not_activate_codec_weights(self):
         cache = ReferenceWavCache()
@@ -223,7 +277,7 @@ class RuntimeTests(unittest.TestCase):
             InferenceRuntime._pin_for_upload(module)
         self.assertEqual(module.weight.data_ptr(), original_storage)
 
-    def test_continuation_and_duration_inputs_of_a_request(self):
+    def _runtime(self, **config):
         class Tokens:
             pad_token_id = 0
 
@@ -246,8 +300,7 @@ class RuntimeTests(unittest.TestCase):
         )
         runtime.codec_device = torch.device("cpu")
         runtime._select_lora_adapter = lambda *args, **kwargs: nullcontext()
-        runtime._load_speaker_embedding_condition = lambda **kwargs: (None, None)
-        runtime.model = tiny_model(use_duration_predictor=True).eval()
+        runtime.model = tiny_model(use_duration_predictor=True, **config).eval()
         runtime.model_cfg = runtime.model.cfg
         runtime.model_device = torch.device("cpu")
         runtime._model_dtype = torch.float32
@@ -269,6 +322,324 @@ class RuntimeTests(unittest.TestCase):
             torch.zeros(batch_size, 4, 4),
             torch.zeros(batch_size, 4, dtype=torch.bool),
         )
+        return runtime
+
+    def test_long_reference_text_matches_joined_batches_and_preserves_short_rows(self):
+        for flow in ("rf_velocity", "meanflow"):
+            runtime = self._runtime(flow_parameterization=flow)
+            runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+                c.text_mask.sum(1).float() * 4
+            )
+            sentences = ["one " * 29 + word + "." for word in ("red", "tan", "end")]
+            req = SamplingRequest(
+                text=" ".join(sentences), ref_wav="ref", seed=7, num_steps=1, trim_tail=False
+            )
+            short = replace(req, text="short", seconds=0.5)
+            calls = []
+            a, long, b = runtime.synthesize_batch(
+                [short, req, short], step_callback=lambda i, n, calls=calls: calls.append((i, n))
+            )
+            torch.testing.assert_close(a.audio, b.audio)
+            self.assertEqual(a.audio.shape[-1], 25)
+            self.assertEqual(calls, [(0, 1), (1, 1)] * 2)
+            pieces = runtime.synthesize_batch(
+                [replace(req, text=t, seed=7 + i) for i, t in enumerate(sentences)]
+            )
+            pause = torch.zeros(1, 15)
+            expected = torch.cat(
+                [pieces[0].audio, pause, pieces[1].audio, pause, pieces[2].audio], 1
+            )
+            torch.testing.assert_close(long.audio, expected, rtol=0, atol=0)
+            self.assertEqual(runtime.predict_seconds(req), expected.shape[-1] / 50)
+            self.assertEqual(long.used_seed, 7)
+            self.assertTrue(any("3 chunks" in m for m in long.messages))
+            for options in ({"split_long_text": False}, {"seconds": 12}, {"max_seconds": 8}):
+                self.assertEqual(runtime.synthesize(replace(req, **options)).audio.shape[-1], 400)
+
+    def test_long_text_respects_resolved_rf_modes_and_per_chunk_seeds(self):
+        for flow in ("rf_velocity", "meanflow"):
+            runtime = self._runtime(flow_parameterization=flow)
+            runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+                c.text_mask.sum(1).float() * 4
+            )
+            req = SamplingRequest(
+                text=("one " * 29 + "end. ") * 4,
+                ref_wav="ref",
+                seed=7,
+                num_steps=1,
+                trim_tail=False,
+            )
+            for field, mode in (
+                ("speaker_uncond_mode", "noise"),
+                ("cfg_guidance_mode", "alternating"),
+            ):
+                with (
+                    self.subTest(flow=flow, field=field),
+                    patch.object(runtime, "_generate", wraps=runtime._generate) as generate,
+                ):
+                    expected = runtime.synthesize(replace(req, **{field: mode}))
+                    actual = runtime.synthesize(replace(req, **{field: f" {mode.upper()} "}))
+                    batches = [[p.used_seed for p in c.args[0]] for c in generate.call_args_list]
+                    groups = [[7, 8, 9, 10]] if flow == "meanflow" else [[7], [8], [9], [10]]
+                    self.assertEqual(batches, groups * 2)
+                    torch.testing.assert_close(actual.audio, expected.audio, rtol=0, atol=0)
+
+    def test_long_text_reuses_speaker_embedding_for_both_split_triggers(self):
+        runtime = self._runtime()
+        runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+            c.text_mask.sum(1).float() * 4
+        )
+        embedding = torch.randn(4, runtime.model_cfg.speaker_dim)
+        for limit in (31, 512):
+            req = SamplingRequest(
+                text=("one " * 29 + "end. ") * 4,
+                ref_embed="voice.speaker.safetensors",
+                max_text_len=limit,
+                num_candidates=2,
+                num_steps=1,
+                seed=7,
+            )
+            with (
+                self.subTest(limit=limit),
+                patch(
+                    "irodori_tts.inference_runtime.load_speaker_inversion_payload",
+                    return_value={"speaker_embedding": embedding},
+                ) as load,
+                patch.object(runtime, "_generate", wraps=runtime._generate) as generate,
+            ):
+                runtime.synthesize(req)
+                load.assert_called_once_with(req.ref_embed)
+                states = generate.call_args.kwargs["batch"]["speaker_state_override"]
+                torch.testing.assert_close(states, embedding.expand(8, -1, -1))
+
+    def test_long_voice_uses_first_latents_per_candidate_and_keeps_style(self):
+        runtime = self._runtime()
+        runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+            c.text_mask.sum(1).float() * 4
+        )
+        req = SamplingRequest(
+            text=("one " * 29 + "end. ") * 3,
+            voice_caption="bright",
+            style_caption="warm",
+            num_candidates=2,
+            num_steps=1,
+            seed=3,
+            trim_tail=False,
+        )
+        calls = []
+
+        def generate(model, inputs, lengths, **options):
+            result = generate_latents(model, inputs, lengths, **options)
+            calls.append((inputs, options, result))
+            return result
+
+        with patch("irodori_tts.inference_runtime.generate_latents", side_effect=generate):
+            result = runtime.synthesize(req)
+        self.assertEqual(len(result.audios), 2)
+        self.assertEqual([r.shape[-1] for r in result.audios], [750, 750])
+        self.assertEqual(len(calls), 2)
+        first, rest = calls
+        self.assertEqual(rest[1]["seed"], [4, 100004, 5, 100005])
+        self.assertTrue(first[0]["voice_mask"].any())
+        self.assertFalse(rest[0]["voice_mask"].any())
+        self.assertTrue(rest[0]["style_mask"].any())
+        self.assertTrue(rest[0]["ref_mask"].any(1).all())
+        self.assertGreater(rest[1]["guidance"].scale_speaker, 0)
+        torch.testing.assert_close(rest[0]["ref_latent"], first[2].repeat(2, 1, 1))
+
+    def test_overflow_retries_smaller_chunks_without_relaxing_caption_limits(self):
+        runtime = self._runtime()
+        runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+            c.text_mask.sum(1).float() * 15
+        )
+        req = SamplingRequest(
+            text="one two three four five six seven eight",
+            max_text_len=2,
+            num_steps=1,
+            seed=2,
+            trim_tail=False,
+        )
+        short = replace(req, text="one")
+        a, b = runtime.synthesize_batch([req, short])
+        self.assertGreater(a.audio.shape[-1], 8 * 15 * 2)
+        self.assertEqual(b.audio.shape[-1], 30)
+        with self.assertRaisesRegex(ValueError, "tokens outside"):
+            runtime.synthesize(replace(req, split_long_text=False))
+        with self.assertRaisesRegex(ValueError, "style"):
+            runtime.synthesize(replace(req, style_caption="many words", max_style_len=1))
+        with self.assertRaisesRegex(ValueError, "tag"):
+            runtime.synthesize(replace(req, text="<slow>one two three</slow>"))
+        with patch("irodori_tts.inference_runtime.MAX_TEXT_CHUNKS", 2):
+            with self.assertRaisesRegex(ValueError, "2 chunks"):
+                runtime.synthesize(req)
+
+    def test_automatic_split_checks_scaled_frames_and_never_generates_for_prediction(self):
+        runtime = self._runtime()
+        runtime.model.duration_log_frames = lambda c, ids: torch.log1p(
+            c.text_mask.sum(1).float() * 25
+        )
+        req = SamplingRequest(text="one two three four five six seven eight", seed=2, num_steps=1)
+        with patch("irodori_tts.inference_runtime.generate_latents") as sample:
+            self.assertEqual(runtime.predict_seconds(req), 8.0)
+            self.assertGreater(runtime.predict_seconds(replace(req, duration_scale=1.1)), 8.0)
+            self.assertEqual(runtime.predict_seconds(replace(req, seconds=9.0)), 8.0)
+            sample.assert_not_called()
+
+    def test_automatic_duration_reuses_the_transcript_and_encoded_conditions(self):
+        for flow in ("rf_velocity", "meanflow"):
+            with self.subTest(flow=flow):
+                runtime = self._runtime(flow_parameterization=flow)
+                req = SamplingRequest(
+                    text="new words", style_caption="calm", seed=2, num_steps=2, trim_tail=False
+                )
+                with patch.object(
+                    runtime.model, "encode_conditions", wraps=runtime.model.encode_conditions
+                ) as encode:
+                    automatic = runtime.synthesize(req)
+                self.assertEqual(encode.call_count, 1)
+                self.assertEqual(runtime.tokenizer.seen, ["new words"])
+                seconds = runtime.predict_seconds(req)
+                fixed = runtime.synthesize(replace(req, seconds=seconds))
+                torch.testing.assert_close(automatic.audio, fixed.audio, rtol=0, atol=0)
+
+    def test_absent_conditions_keep_their_masked_shape_without_running_encoders(self):
+        runtime = self._runtime()
+        req = SamplingRequest(
+            text="plain speech", seconds=0.8, num_steps=1, seed=11, trim_tail=False
+        )
+        model = runtime.model
+        with (
+            patch.object(model, "encode_prefix", wraps=model.encode_prefix) as prefix,
+            patch.object(
+                model.speaker_encoder, "forward", wraps=model.speaker_encoder.forward
+            ) as speaker,
+            patch.object(
+                model.pretrained_caption_backbone,
+                "forward",
+                wraps=model.pretrained_caption_backbone.forward,
+            ) as caption,
+            patch(
+                "irodori_tts.inference_runtime.generate_latents", wraps=generate_latents
+            ) as sample,
+        ):
+            out = runtime.synthesize(req)
+        prefix.assert_not_called()
+        speaker.assert_not_called()
+        caption.assert_not_called()
+        self.assertEqual(out.audio.shape, (1, 40))
+        inputs = sample.call_args.args[1]
+        actual = sample.call_args.kwargs["conditions"]
+        with torch.inference_mode():
+            expected = model.encode_conditions(inputs)
+        for name in ("voice", "style", "speaker", "prefix"):
+            torch.testing.assert_close(getattr(actual, name), getattr(expected, name))
+            self.assertTrue(
+                torch.equal(getattr(actual, name + "_mask"), getattr(expected, name + "_mask"))
+            )
+
+    def test_tail_trimming_groups_only_matching_requests_and_respects_row_lengths(self):
+        runtime = self._runtime()
+        req = SamplingRequest(text="one", tail_window_size=2)
+        requests = [req, req, replace(req, trim_tail=False), replace(req, tail_window_size=3), req]
+        plans = [
+            SimpleNamespace(req=r, target_samples=n)
+            for r, n in zip(requests, (12, 5, 12, 12, 9), strict=True)
+        ]
+        latents = torch.ones(5, 6, 4, dtype=torch.bfloat16)
+        latents[0, 2:4] = 0
+        latents[1, 3:] = 0
+        latents[2, 1:] = 0
+        latents[3, 1:3] = 0
+        latents[3, 4:] = 0
+        latents[4] = 0
+        for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+            self.assertEqual(runtime._kept_samples(plans, latents.to(device)), [4, 5, 12, 8, 9])
+
+    def test_duration_batch_preserves_candidate_groups_and_per_request_limits(self):
+        runtime = self._runtime()
+        first = SamplingRequest(
+            text="two words",
+            num_candidates=2,
+            duration_scale=1.2,
+            num_steps=1,
+            trim_tail=False,
+            seed=9,
+        )
+        manual = replace(first, text="fixed", seconds=0.6, num_candidates=1)
+        last = replace(first, text="one", num_candidates=1, max_seconds=1.25)
+        with patch.object(
+            runtime.model,
+            "duration_log_frames",
+            return_value=torch.log1p(torch.tensor([20.0, 30.0, 40.0])),
+        ) as predict:
+            results = runtime.synthesize_batch([first, manual, last])
+        predict.assert_called_once()
+        self.assertEqual(predict.call_args.args[0].text_mask.sum(1).tolist(), [2, 2, 1])
+        self.assertEqual(
+            [[audio.shape[-1] for audio in r.audios] for r in results], [[60, 60], [30], [62]]
+        )
+        self.assertEqual(
+            ["predict_duration" in dict(r.stage_timings) for r in results], [True, False, True]
+        )
+
+    def test_batch_encodes_once_and_keeps_continuation_transcripts_separate(self):
+        runtime = self._runtime()
+        req = SamplingRequest(text="one", num_steps=1, trim_tail=False, seed=2)
+        second = replace(req, text="two words", seed=3)
+        with patch.object(
+            runtime.model, "encode_conditions", wraps=runtime.model.encode_conditions
+        ) as encode:
+            runtime.synthesize_batch([req, second])
+            encode.assert_called_once()
+            with tempfile.TemporaryDirectory() as tmp:
+                history = Path(tmp) / "history.pt"
+                torch.save(torch.randn(4, 4), history)
+                continuation = replace(
+                    second, original_text="three old words ", continuation_latent=str(history)
+                )
+                runtime.synthesize_batch([req, continuation])
+        self.assertEqual(
+            [c.args[0]["text_mask"].sum(1).tolist() for c in encode.call_args_list],
+            [[1, 2], [1, 2], [1, 5]],
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.version.cuda, "requires NVIDIA CUDA")
+    def test_fast_decoder_batches_different_lengths_in_request_order(self):
+        runtime = self._runtime()
+        decoder = (
+            LFMDecoder(
+                latent_dim=4,
+                dim=16,
+                num_heads=2,
+                num_kv_heads=1,
+                num_layers=3,
+                attention_layers=[1],
+                upsample=1,
+                n_fft=8,
+                hop_length=2,
+                sample_rate=50,
+            )
+            .cuda()
+            .eval()
+        )
+        runtime.codec_device = torch.device("cuda")
+        runtime.codec.model.decoder = decoder
+        runtime.codec.decode_latent = lambda z: decoder(z.transpose(1, 2).cuda())
+        requests = [
+            SamplingRequest(text="one", seconds=s, seed=i, num_steps=1, trim_tail=False)
+            for i, s in enumerate([0.9, 3.5, 1.2])
+        ]
+        # The longest row is 88 frames. Only two fit the 200-frame budget together.
+        with patch.object(decoder, "decode_frames", wraps=decoder.decode_frames) as decode:
+            results = runtime.synthesize_batch(requests)
+        self.assertEqual([c.args[0].shape[0] for c in decode.call_args_list], [2, 1])
+        self.assertEqual([r.audio.shape[-1] for r in results], [45, 175, 60])
+        for req, result in zip(requests, results, strict=True):
+            expected = runtime.synthesize(req)
+            torch.testing.assert_close(result.audio, expected.audio, atol=1e-5, rtol=1e-5)
+
+    def test_continuation_and_duration_inputs_of_a_request(self):
+        runtime = self._runtime()
         # Force 25 frames; inspect that the predictor is called on the additional
         # text while diffusion receives the full transcript.
         runtime.model.duration_log_frames = lambda conditions, text_ids: torch.log1p(
@@ -536,6 +907,17 @@ class RuntimeTests(unittest.TestCase):
 
 
 class RequestValidationTests(unittest.TestCase):
+    def test_short_rf_schedule_is_opt_in(self):
+        def schedule(meanflow=False, **kwargs):
+            return resolve_schedule(SamplingRequest(text="test", **kwargs), is_meanflow=meanflow)
+
+        self.assertEqual(schedule(), (40, "linear"))
+        self.assertEqual(schedule(rf_cuda_graph=False), (40, "linear"))
+        self.assertEqual(schedule(num_steps=24), (24, "linear"))
+        self.assertEqual(schedule(t_schedule_mode="sway"), (40, "sway"))
+        self.assertEqual(schedule(t_schedule_mode="nonuniform"), (24, "nonuniform"))
+        self.assertEqual(schedule(meanflow=True), (4, "linear"))
+
     def test_reference_cap_must_be_finite(self):
         for value in (float("nan"), float("inf"), -float("inf")):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "max_ref_seconds"):

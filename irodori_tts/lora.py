@@ -304,6 +304,27 @@ def load_lora_adapter(
     )
 
 
+@torch.no_grad()
+def apply_lora_in_place(model, name: str, originals: dict[torch.Tensor, torch.Tensor]) -> None:
+    """Put a standard PEFT adapter into the storage already read by CUDA graphs."""
+    from peft.tuners.lora import LoraLayer
+    from peft.utils.other import ModulesToSaveWrapper
+
+    for layer in model.modules():
+        if isinstance(layer, LoraLayer) and (
+            name in layer.lora_A or name in layer.lora_embedding_A
+        ):
+            weight = layer.get_base_layer().weight
+            originals[weight] = weight.detach().clone()
+            weight.add_(layer.get_delta_weight(name))
+        elif isinstance(layer, ModulesToSaveWrapper) and name in layer.modules_to_save:
+            # The default v5 adapter also saves a fully trained Duration Predictor.
+            original = layer.original_module
+            for weight in original.state_dict(keep_vars=True).values():
+                originals[weight] = weight.detach().clone()
+            original.load_state_dict(layer.modules_to_save[name].state_dict())
+
+
 def count_parameters(model: torch.nn.Module) -> tuple[int, int]:
     trainable = sum(int(param.numel()) for param in model.parameters() if param.requires_grad)
     total = sum(int(param.numel()) for param in model.parameters())

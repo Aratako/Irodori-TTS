@@ -2,23 +2,428 @@
 
 import unittest
 from dataclasses import replace
+from importlib.util import find_spec
 from unittest.mock import patch
 
 import torch
 
-from irodori_tts import generation
+from irodori_tts import attention, generation
 from irodori_tts.config import TrainConfig
 from irodori_tts.generation import generate_latents
 from irodori_tts.guidance import DEFAULT_TAG_SCALE, CfgGuidance
-from irodori_tts.model import TextToLatentRFDiT
-from irodori_tts.rf import sample_euler_rf_cfg
-from tests.support import batch, make_nonzero, tiny_config
+from irodori_tts.layers import half_rotary
+from irodori_tts.model import JointAttention, TextToLatentRFDiT
+from irodori_tts.rf import _time_schedule, sample_euler_rf_cfg
+from irodori_tts.velocity_graphs import VelocityGraphs, _modernbert, _PackedFrames
+from tests.support import batch, make_nonzero, tiny_config, tiny_model
+from tests.test_codec import tiny_decoder
+
+requires_graphs = unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.version.cuda
+    and find_spec("triton")
+    and torch.cuda.get_device_capability()[0] >= 8,
+    "requires NVIDIA Ampere or newer and Triton",
+)
+
+requires_fa3 = unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.version.cuda
+    and torch.cuda.get_device_capability()[0] in (8, 9)
+    and find_spec("flash_attn_3")
+    and find_spec("triton"),
+    "requires Ampere, Ada or Hopper and flash-attn-3",
+)
 
 
 class GuidanceTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(2)
         torch.manual_seed(17)
+
+    @patch.dict("os.environ", IRODORI_ATTENTION_BACKEND="")
+    @patch.object(attention, "_fa3_varlen_func", object())
+    def test_fa3_varlen_dispatch_requires_ampere_and_a_working_kernel(self):
+        for capability, working, expected in (
+            ((7, 5), True, False),
+            ((8, 0), True, True),
+            ((8, 9), True, True),
+            ((8, 6), False, False),
+            ((9, 0), True, True),
+            ((10, 0), True, False),
+            ((12, 0), True, False),
+        ):
+            with (
+                self.subTest(capability=capability, working=working),
+                patch.dict(attention._fa3_device_ok_cache, clear=True),
+                patch.object(torch.cuda, "get_device_capability", return_value=capability),
+                patch.object(attention, "_fa3_probe", return_value=working) as probe,
+            ):
+                usable = attention.fa3_usable(torch.device("cuda:0"), torch.bfloat16)
+                self.assertEqual(usable, expected)
+                if capability[0] not in (8, 9):
+                    probe.assert_not_called()
+
+    @requires_graphs
+    @unittest.skipUnless(torch.backends.cuda.is_flash_attention_available(), "requires FA2")
+    @torch.inference_mode()
+    def test_blackwell_sampling_uses_optional_fa4_or_torch(self):
+        model = tiny_model(model_dim=128, num_heads=2).cuda().bfloat16().eval()
+        for major in (10, 12):
+            for installed in (True, False):
+                with (
+                    self.subTest(major=major, installed=installed),
+                    patch.object(torch.cuda, "get_device_capability", return_value=(major, 0)),
+                    patch.dict(attention._fa3_device_ok_cache, clear=True),
+                    patch.object(attention, "_fa3_probe") as probe,
+                    patch.object(
+                        attention, "_load_fa4", return_value=object() if installed else None
+                    ),
+                ):
+                    graphs = VelocityGraphs(model)
+                    self.assertEqual(graphs.paged, installed)
+                    self.assertTrue(graphs.packed)
+                    probe.assert_not_called()
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_reference_padding_does_not_change_noise_scale(self):
+        model = tiny_model().cuda().eval()
+        graphs = VelocityGraphs(model)
+        inputs = batch("cuda")
+        for width in (7, 3, 8):
+            inputs["ref_latent"] = torch.randn(2, width, model.cfg.latent_dim, device="cuda")
+            inputs["ref_mask"] = torch.ones(2, width, dtype=torch.bool, device="cuda")
+            expected = model.encode_conditions(inputs)
+            actual, _ = graphs.encode(inputs, has_reference=True, has_voice=True, has_style=True)
+            torch.testing.assert_close(actual.speaker_mask, expected.speaker_mask)
+            torch.testing.assert_close(actual.speaker.std(), expected.speaker.std())
+        self.assertEqual(len(graphs.encoders), 1)
+
+    def test_nonuniform_rf_schedule_preserves_the_guidance_boundaries(self):
+        device = torch.device("cpu")
+        full = _time_schedule(40, "linear", -1.0, device)
+        fast = _time_schedule(24, "nonuniform", -1.0, device)
+        indices = [*range(15), 17, 20, 23, 26, 29, 32, 35, 38, 39, 40]
+        torch.testing.assert_close(fast, full[indices], atol=0, rtol=0)
+        self.assertEqual(int((fast >= 0.7).sum()), 12)
+        self.assertEqual(int((fast >= 0.5).sum()), 16)
+        with self.assertRaisesRegex(ValueError, "num_steps=24"):
+            _time_schedule(40, "nonuniform", -1.0, device)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_graph_setup_keeps_no_sampler_copies_before_first_bind(self):
+        for dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                model = tiny_model().to(device="cuda", dtype=dtype).eval()
+                before = torch.cuda.memory_allocated()
+                graphs = VelocityGraphs(model)
+                allocated = torch.cuda.memory_allocated() - before
+                del graphs
+                self.assertEqual(allocated, 0)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_duration_graph_refreshes_brackets_scopes_and_padding(self):
+        model = tiny_model(use_duration_predictor=True).cuda().eval()
+        predictor = model.duration_predictor
+        for head in (
+            predictor.token_out_proj,
+            predictor.unit_out_proj,
+            predictor.scope_rate_out_proj,
+        ):
+            head.weight.normal_(std=0.2)
+        graphs = VelocityGraphs(model)
+        inputs = batch("cuda")
+        for rows in (
+            [[2, 3, 0], [10, 11, 4]],
+            [[32, 34, 2, 35, 33], [5, 10, 6, 3, 0]],
+            [[4, 5, 11, 6], [32, 4, 33, 0]],
+            [[4, 2, 11, 10], [3, 0, 0, 0]],
+        ):
+            ids = torch.tensor(rows)
+            mask = ids != 0
+            inputs.update(text_ids=ids.cuda(), text_mask=mask.cuda())
+            conditions, frames = graphs.encode(
+                inputs,
+                has_reference=True,
+                has_voice=True,
+                has_style=True,
+                duration_text=(ids, mask),
+            )
+            expected = model.duration_log_frames(conditions, inputs["text_ids"])
+            torch.testing.assert_close(frames, expected)
+        self.assertEqual(len(graphs.encoders), 2)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_packed_graph_refreshes_unequal_lengths_and_cfg_masks(self):
+        model = tiny_model().cuda().bfloat16().eval()
+        make_nonzero(model)
+        graphs = VelocityGraphs(model)
+        inputs = batch("cuda")
+        inputs["prefix_latent"] = inputs["prefix_latent"].bfloat16()
+        inputs["ref_latent"] = inputs["ref_latent"].bfloat16()
+        cond = model.encode_conditions(inputs)
+        stripped = cond.text_mask.clone()
+        stripped[0] = False
+        stripped[1, -2:] = False
+        plain = model.encode_text(inputs["text_ids"], stripped), stripped
+        noise = torch.randn(2, 32, model.cfg.latent_dim, device="cuda", dtype=model.dtype)
+        for tag in (None, plain):
+            outputs = []
+            for lengths in ([8, 29], [31, 4], [8, 29]):
+                mask = (
+                    torch.arange(32, device="cuda") < torch.tensor(lengths, device="cuda")[:, None]
+                )
+                args = {"initial_noise": noise, "untagged_text": tag, "num_steps": 3}
+                expected = sample_euler_rf_cfg(model, cond, mask, **args)
+                actual = sample_euler_rf_cfg(
+                    model, cond, mask, **args, velocity_graphs=graphs, rf_cuda_graph=True
+                )
+                torch.testing.assert_close(actual, expected, atol=0.04, rtol=0.02)
+                outputs.append(actual)
+            torch.testing.assert_close(outputs[-1], outputs[0], atol=0, rtol=0)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_decoder_graph_reuses_buffers_without_leaking_the_padded_tail(self):
+        graphs = VelocityGraphs(tiny_model().cuda().eval())
+        decoder = tiny_decoder().cuda()
+        for length in (31, 5, 33, 9, 31):
+            clips = torch.randn(1, length, 8, device="cuda")
+            expected = decoder(clips.transpose(1, 2)).cpu()
+            torch.testing.assert_close(graphs.decode(decoder, clips, [length])[0], expected[0])
+        self.assertEqual(len(graphs.decoders), 2)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_packed_decoder_resets_positions_and_isolates_neighbours(self):
+        decoder = tiny_decoder().cuda()
+        graphs = VelocityGraphs(tiny_model().cuda().eval())
+        clips = torch.randn(3, 57, 8, device="cuda")
+        for lengths in ([7, 43, 9], [37, 1, 6], [12, 23, 57]):
+            actual = graphs.decode(decoder, clips, lengths)
+            for i, length in enumerate(lengths):
+                expected = decoder(clips[i : i + 1, :length].transpose(1, 2)).cpu()
+                torch.testing.assert_close(actual[i], expected[0])
+            clips[0].normal_(std=3)
+            clips[2].zero_()
+            changed = graphs.decode(decoder, clips, lengths)
+            torch.testing.assert_close(changed[1], actual[1], atol=0, rtol=0)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_pages_share_context_and_keep_each_branch_mask(self):
+        device = torch.device("cuda")
+        if not (
+            attention.fa3_usable(device, torch.bfloat16)
+            or attention.fa4_usable(device, torch.bfloat16)
+        ):
+            self.skipTest("requires paged attention")
+        lengths = torch.tensor([2, 11, 2, 11], device="cuda")
+        mask = torch.arange(12, device="cuda")[None] < lengths[:, None]
+        context = torch.rand(4, 7, device="cuda") > 0.4
+        context[-1] = False
+        valid = torch.cat((mask, context), dim=1)
+        layout = _PackedFrames(mask, valid, 64, 2, paged_layers=2)
+        opts = {"device": "cuda", "dtype": torch.bfloat16}
+        keys, values = torch.randn(2, 2, 7, 2, 3, 64, **opts)
+        layout.prepare_pages(keys, values)
+        for layer in range(2):
+            q, k, v = torch.randn(3, 4, 12, 3, 64, **opts)
+            layout.keys[:64, 0].copy_(k.flatten(0, 1)[layout.take])
+            layout.values[:64, 0].copy_(v.flatten(0, 1)[layout.take])
+            actual = layout.paged_attention(q.flatten(0, 1)[layout.take][None], layer)
+            expected = torch.nn.functional.scaled_dot_product_attention(
+                q.float().transpose(1, 2),
+                torch.cat((k, keys[:, :, layer].repeat(2, 1, 1, 1)), 1).float().transpose(1, 2),
+                torch.cat((v, values[:, :, layer].repeat(2, 1, 1, 1)), 1).float().transpose(1, 2),
+                attn_mask=valid[:, None, None, :],
+            ).transpose(1, 2)
+            torch.testing.assert_close(
+                actual[layout.restore][mask].float(), expected[mask], atol=0.015, rtol=0.015
+            )
+
+    @requires_fa3
+    @torch.inference_mode()
+    def test_packed_modernbert_matches_padded_attention(self):
+        with patch(
+            "flash_attn_interface.flash_attn_varlen_func", wraps=attention._fa3_varlen_func
+        ) as attend:
+            self._check_modernbert(paged=True)
+        calls = {call.args[0].shape[0]: call.args for call in attend.call_args_list}
+        # Short batches pay for at most one extra sequence.
+        short_offsets = calls[12 * 64][3]
+        self.assertLessEqual(short_offsets.numel() - 1, 12 + 1)
+        # Padding in a mixed batch must not create a longer sequence than the text.
+        _, _, _, offsets, _, max_q, max_k = calls[8 * 512]
+        self.assertLessEqual(int(offsets.diff().max()), 512)
+        self.assertEqual((max_q, max_k), (512, 512))
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_blackwell_prefix_and_window_attention(self):
+        device = torch.device("cuda")
+        if torch.cuda.get_device_capability()[0] not in (10, 11, 12):
+            self.skipTest("requires Blackwell")
+        if attention.fa4_usable(device, torch.bfloat16):
+            self._check_modernbert(paged=True)
+        q, k, v = torch.randn(3, 3, 64, 2, 64, device=device, dtype=torch.bfloat16)
+        mask = torch.arange(64, device=device) < torch.tensor([64, 21, 0], device=device)[:, None]
+        actual = attention.prefix_key_mask_attention(q, k, v, mask)
+        expected = attention.masked_sdpa(q.float(), k.float(), v.float(), mask[:, None, None, :])
+        torch.testing.assert_close(actual[mask].float(), expected[mask], atol=0.015, rtol=0.015)
+        self.assertTrue((actual[~mask] == 0).all())
+
+    @requires_graphs
+    @unittest.skipUnless(torch.backends.cuda.is_flash_attention_available(), "requires FA2")
+    @torch.inference_mode()
+    def test_torch_modernbert_observes_short_and_sliding_windows(self):
+        self._check_modernbert(paged=False)
+
+    def _check_modernbert(self, *, paged):
+        from transformers import ModernBertConfig, ModernBertModel
+
+        cfg = ModernBertConfig(
+            vocab_size=64,
+            hidden_size=128,
+            intermediate_size=160,
+            num_attention_heads=2,
+            num_hidden_layers=2,
+            pad_token_id=0,
+            bos_token_id=1,
+            eos_token_id=2,
+            cls_token_id=1,
+            sep_token_id=2,
+            sliding_window=8,
+        )
+        model = ModernBertModel(cfg).eval().cuda().bfloat16()
+        for width, lengths in (
+            (8, [8, 8, 3]),
+            (32, [31, 12, 3]),
+            (64, [64] + [32] * 11),
+            (512, [512] + [32] * 7),
+        ):
+            tokens = torch.randint(1, 64, (len(lengths), width), device="cuda")
+            valid = (
+                torch.arange(width, device="cuda") < torch.tensor(lengths, device="cuda")[:, None]
+            )
+            actual = _modernbert(model, tokens, valid, paged=paged)
+            expected = model(input_ids=tokens, attention_mask=valid).last_hidden_state
+            torch.testing.assert_close(actual[valid], expected[valid], atol=0.04, rtol=0.02)
+            self.assertEqual(int(actual[~valid].count_nonzero()), 0)
+
+    @requires_graphs
+    @unittest.skipUnless(torch.backends.cuda.is_flash_attention_available(), "requires FA2")
+    @torch.inference_mode()
+    def test_torch_packed_kv_keeps_cfg_masks_and_distinct_tag_rows(self):
+        opts = {"device": "cuda", "dtype": torch.bfloat16}
+        lengths = torch.tensor([160, 273, 160, 273, 160], device="cuda")
+        mask = torch.arange(288, device="cuda") < lengths[:, None]
+        context = torch.rand(5, 192, device="cuda") > 0.5
+        context[2] = False
+        valid = torch.cat((mask, context), 1)
+        tokens = 1088
+        layout = _PackedFrames(mask, valid, tokens, 2, tag_rows=1)
+        q, k, v, _ = torch.randn(1, tokens, 4, 3, 64, **opts).unbind(2)
+        keys, values = torch.randn(2, 3, 192, 2, 3, 64, **opts)
+        rows = [0, 1, 0, 1, 2]
+        for layer in range(2):
+            key, value = keys[:, :, layer], values[:, :, layer]
+            actual = layout.attend(q, k, v, key, value)
+            start = 0
+            for i, length in enumerate(lengths.tolist()):
+                stop = start + length
+                query = q[0, start:stop].float().transpose(0, 1)
+                joint = [
+                    torch.cat((frames[0, start:stop], state[rows[i], context[i]]))
+                    .float()
+                    .transpose(0, 1)
+                    for frames, state in ((k, key), (v, value))
+                ]
+                expected = torch.nn.functional.scaled_dot_product_attention(query, *joint)
+                torch.testing.assert_close(
+                    actual[start:stop].float(), expected.transpose(0, 1), atol=0.015, rtol=0.015
+                )
+                start = stop
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_packed_gates_round_the_activation_before_multiplication(self):
+        from irodori_tts.cuda_norm import gated_product
+
+        left, right = torch.randn(1, 73, 7360, device="cuda", dtype=torch.bfloat16).chunk(2, -1)
+        for silu, activation in ((False, torch.sigmoid), (True, torch.nn.functional.silu)):
+            expected = activation(left) * right
+            actual = gated_product(left, right, silu=silu)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_bf16_graph_norms_with_partial_rotary_heads(self):
+        from irodori_tts.cuda_norm import modulated_rms, norm_rope
+
+        attn = JointAttention(tiny_config(model_dim=192, num_heads=3)).cuda().bfloat16()
+        x = torch.randn(2, 11, 192, device="cuda", dtype=torch.bfloat16)
+        shift, scale = torch.randn_like(x[0, :2])
+        h = x.float()
+        h = h * torch.rsqrt(h.square().mean(-1, keepdim=True) + 1e-6)
+        expected = (h * (1 + scale) + shift).to(x.dtype)
+        torch.testing.assert_close(modulated_rms(x, shift, scale, 1e-6), expected)
+        positions = torch.arange(22, device=x.device).view(2, 11)
+        angle = positions[..., None] * 10000.0 ** (-torch.arange(0, 64, 2, device=x.device) / 64)
+        q, k = attn.wq(x), attn.wk(x)
+        expected_q = half_rotary(attn.q_norm(q.view(2, 11, 3, 64)), positions)
+        expected_k = half_rotary(attn.k_norm(k.view(2, 11, 3, 64)), positions)
+        norm_rope(q, k, attn, angle.cos(), angle.sin())
+        torch.testing.assert_close(q, expected_q.flatten(-2), atol=0.016, rtol=0.016)
+        torch.testing.assert_close(k, expected_k.flatten(-2), atol=0.016, rtol=0.016)
+        update = torch.randn_like(x)
+        gate = torch.randn_like(shift)
+        residual = x + update * gate
+        expected = modulated_rms(residual, shift, scale, 1e-6)
+        actual = modulated_rms(x, shift, scale, 1e-6, update, gate)
+        torch.testing.assert_close(x, residual, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected)
+
+    @requires_graphs
+    @torch.inference_mode()
+    def test_graph_replay_refreshes_conditions_masks_schedule_and_rotary_tables(self):
+        for flow in ("rf_velocity", "meanflow"):
+            model = TextToLatentRFDiT(tiny_config(flow_parameterization=flow)).cuda().eval()
+            make_nonzero(model)
+            graphs = VelocityGraphs(model)
+            first, short, long = (batch(device="cuda") for _ in range(3))
+            short["text_ids"] = short["text_ids"][:, :3]
+            short["text_mask"] = short["text_mask"][:, :3]
+            # A longer reference replaces the speaker encoder's rotary table.
+            long["ref_latent"] = long["ref_latent"].repeat(1, 6, 1)
+            long["ref_mask"] = long["ref_mask"].repeat(1, 6)
+            cases = [(first, 19, 5), (short, 9, 4), (long, 35, 6), (first, 19, 5)]
+            outputs = []
+            for inputs, frames, steps in cases:
+                with self.subTest(flow=flow, frames=frames):
+                    args = {"num_steps": steps, "seed": [1, 2], "max_clip_frames": 64}
+                    lengths = [frames, frames - 2]
+                    expected = generate_latents(model, inputs, lengths, **args)
+                    conditions, _ = graphs.encode(
+                        inputs, has_reference=True, has_voice=True, has_style=True
+                    )
+                    actual = generate_latents(
+                        model,
+                        inputs,
+                        lengths,
+                        **args,
+                        conditions=conditions,
+                        velocity_graphs=graphs,
+                        rf_options={"rf_cuda_graph": True},
+                    )
+                    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+                    outputs.append(actual)
+            self.assertEqual(len(graphs.encoders), 2)
+            torch.testing.assert_close(outputs[-1], outputs[0], rtol=0, atol=0)
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.version.hip is None, "requires CUDA")
     @torch.inference_mode()

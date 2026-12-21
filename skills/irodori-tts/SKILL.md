@@ -17,7 +17,7 @@ the same places, a similar number of tags.
 
 | Input | Controls | Notes |
 | --- | --- | --- |
-| Text | What is spoken | Required. Japanese; up to about 60 seconds of speech per request. |
+| Text | What is spoken | Required. Japanese. Long text can span multiple 60-second passes. |
 | Tags, written inside the text | Delivery from a point on, sounds at a point | Written in English. See below. |
 | Reference audio | Who speaks (cloned from a recording) | One voice source per request: |
 | Voice caption | Who speaks (described in words) | reference audio **or** Voice caption, never both. |
@@ -160,7 +160,8 @@ When the user asks for "about N seconds", measure instead of estimating:
 2. Ask the model how long it would be, without generating:
    `infer.py ... --predict-seconds` prints `Predicted: 12.34 s` (or
    `runtime.predict_seconds(request)` from Python, or `POST /v1/audio/speech/duration` on
-   the server; `references/running.md`). This is the length the generation will have.
+   the server, see `references/running.md`). For long text, this estimate includes the
+   pauses between segments.
 3. If it is more than about 10 % off, lengthen or shorten the spoken text (a sentence, a
    clause) and predict again. Removing tags is not a way to shorten: a tag's share of the
    time is not fixed. `--duration-scale` (0.9 to 1.1) is for small corrections only; it
@@ -168,7 +169,7 @@ When the user asks for "about N seconds", measure instead of estimating:
 4. Generate.
 
 Force a length (`--seconds`) only when the user needs an exact duration: too short rushes
-or cuts words, too long adds silence. One request is at most 60 seconds.
+or cuts words, too long adds silence. Manual duration is limited to 60 seconds.
 
 ## Guidance scales
 
@@ -221,9 +222,11 @@ files.
   (binaural) effects; those are post-processing.
 - Write half-width `!` and `?` or full-width ones; both work. Write unusual names and
   words in kana if they are misread.
-- More than 60 seconds: split at sentence boundaries and generate the pieces in order,
-  each as a continuation of the previous one (`references/voice.md`). The server splits
-  long text by itself.
+- With automatic duration, pass the full text. RF and MeanFlow split it if the
+  transcript exceeds the token limit or the scaled prediction exceeds 60 seconds.
+  They keep tags together and join the segments with 300 ms pauses. Captions must
+  fit their own token limits. Using `--seconds`, `--max-seconds`, continuation or
+  `--no-split-long-text` keeps the request to one pass (`references/voice.md`).
 - The MeanFlow model (`Aratako/Irodori-TTS-v5-Small-MF`, a faster distilled model) takes no
   Voice caption and has no adjustable guidance; everything else is the same
   (`references/running.md`).

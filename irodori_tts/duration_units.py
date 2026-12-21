@@ -150,37 +150,36 @@ def build_duration_token_layout(
         silent = silent | member
 
     num_pairs = 0 if scope_open_ids is None else int(scope_open_ids.numel())
-    flat_index = (mask.reshape(-1).long().cumsum(0) - 1).reshape(batch_size, seq_len)
-    sources = []
     if num_pairs:
-        open_ids = scope_open_ids.to(device=device)
-        close_ids = scope_close_ids.to(device=device)
-        for k in range(num_pairs):
-            is_open = mask & (ids == open_ids[k])
-            is_close = mask & (ids == close_ids[k])
-            silent = silent | is_open | is_close
-            # Nesting depth with unmatched closes ignored: a running sum clamped at 0
-            # is the raw sum minus its running minimum (when that is negative).
-            raw = (is_open.long() - is_close.long()).cumsum(dim=1)
-            depth = raw - raw.cummin(dim=1).values.clamp_max(0)
-            inside = mask & (depth > 0) & ~is_open & ~is_close
+        # Scan all tag types together so reading the nesting depth synchronizes once.
+        valid = mask.unsqueeze(-1)
+        is_open = valid & (ids.unsqueeze(-1) == scope_open_ids.to(device))
+        is_close = valid & (ids.unsqueeze(-1) == scope_close_ids.to(device))
+        silent = silent | (is_open | is_close).any(-1)
+        # Subtract the negative running minimum to ignore unmatched closes.
+        raw = (is_open.long() - is_close.long()).cumsum(dim=1)
+        depth = raw - raw.cummin(dim=1).values.clamp_max(0)
+        levels = int(depth.max()) if depth.numel() else 0
+        source = torch.full_like(depth, -1)
+        if levels:
+            flat_index = (mask.reshape(-1).long().cumsum(0) - 1).reshape(batch_size, seq_len, 1)
+            flat_index = flat_index.expand_as(depth)
+            inside = valid & ~is_open & ~is_close
             # The enclosing open tag of a token at depth d is the last open tag that
             # brought the depth to d: any later close below d needs a new open to return.
-            levels = int(depth.max()) if depth.numel() else 0
-            source = torch.full_like(pos, -1)
             for level in range(1, levels + 1):
-                last = torch.where(is_open & (depth == level), pos, -1).cummax(dim=1).values
+                opening = torch.where(is_open & (depth == level), pos.unsqueeze(-1), -1)
+                last = opening.cummax(dim=1).values
                 at_level = inside & (depth == level) & (last >= 0)
                 source = torch.where(at_level, flat_index.gather(1, last.clamp_min(0)), source)
-            sources.append(source)
 
     flat_member = member[mask]
     unit = flat_member.new_full(flat_member.shape, -1, dtype=torch.long)
     if bracket_codes is not None:
         unit_index = start[mask].long().cumsum(0) - 1
         unit = torch.where(flat_member, unit_index, unit)
-    if sources:
-        scope_source = torch.stack(sources, dim=-1)[mask]
+    if num_pairs:
+        scope_source = source[mask]
     else:
         scope_source = unit.new_zeros(unit.shape[0], 0)
     return DurationTokenLayout(silent=silent[mask], unit=unit, scope_source=scope_source)

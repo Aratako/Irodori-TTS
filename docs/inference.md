@@ -32,6 +32,7 @@ The examples use `infer.py`. The Gradio web UI (`gradio_app.py`) and the Python 
 - [Reference audio](#reference-audio)
 - [Guidance: how strongly each input acts](#guidance-how-strongly-each-input-acts)
 - [Length and speed](#length-and-speed)
+  - [Long text](#long-text)
 - [Fast decoder](#fast-decoder)
 - [MeanFlow model](#meanflow-model)
 - [When the result is not what you wanted](#when-the-result-is-not-what-you-wanted)
@@ -426,8 +427,12 @@ guiding all of them at every step (tags are guided together with the text). Each
 differs from the default `independent`; scales found for one mode do not carry over to the
 other.
 
-`--num-steps` (default 40) trades speed for quality. Fewer steps are faster; more steps
-rarely help beyond the default.
+RF defaults to 40 uniform Euler steps on every device. MeanFlow uses four steps.
+For faster RF sampling, pass `--t-schedule-mode nonuniform` or choose **nonuniform**
+in Gradio and leave the step count blank. This keeps the first 14 and last two
+intervals of the original grid and combines the middle 24 into eight larger steps.
+The voice and pronunciation can change. Passing only `--num-steps 24` gives 24
+uniform steps.
 
 ## Length and speed
 
@@ -442,17 +447,80 @@ rarely help beyond the default.
   exits without generating audio. It runs only the Duration Predictor, so it takes a
   fraction of a second once the model is loaded: use it to fit a text to a target length
   before generating. From Python, `InferenceRuntime.predict_seconds(request)` returns the
-  same number.
-- One generation is at most as long as a training clip, 60 seconds for the released model.
-  Split longer texts at sentence boundaries, and
-  use [continuation](#continuation) to keep the pieces coherent.
-- `--num-candidates N` generates several candidates in one pass; `--seed` reproduces a
-  result.
+  same number for a single request.
+- `InferenceRuntime.synthesize_batch` predicts durations together for requests without
+  `seconds`. Batch composition can affect rounding, especially in BF16. A difference of
+  one frame changes the duration by 40 ms and can also change the generated voice.
+  Set `seconds` when you need a fixed duration.
+- `--num-candidates N` generates several candidates. Use `--seed` to reproduce a result.
 
-For faster RF inference on an NVIDIA GPU, try `--rf-cuda-graph` with `--show-timings`.
-This replays the velocity network at successive sampling steps. Capture takes place inside
-each request, so compare the full synthesis time for the text and step count you use.
-Graph capture uses additional GPU memory and is intended for a single active inference.
+### Long text
+
+Pass the whole text to `--text`, `SamplingRequest(text=...)` or Gradio with automatic
+length. RF and MeanFlow keep the text together when it fits. If the transcript exceeds
+the token limit or the scaled prediction exceeds the checkpoint window (60 seconds
+for v5), the runtime returns one joined waveform per candidate.
+
+The runtime prefers sentence boundaries outside quotes, then shorter phrases and
+word boundaries. It targets 100 spoken characters per chunk, fewer for slower speech.
+It keeps bracketed annotations and scoped tags together. A chunk that still exceeds
+the window is split again. Shorten a tagged span that cannot fit on its own.
+The limit is 512 chunks per request.
+
+Chunks share the supplied voice reference and Style caption. Without a reference,
+the first chunk establishes each candidate's voice, including a voice designed with
+a Voice caption. The remaining chunks use that candidate's first audio latents as
+their reference. Each chunk advances the seed by one. Tail trimming applies per
+chunk when enabled. A 300 ms pause separates adjacent chunks. SilentCipher marks
+the joined recording in blocks aligned to its message period to limit peak GPU memory.
+
+`--predict-seconds` sums the chunk estimates and the pauses without generating audio.
+It cannot account for the first chunk's generated voice or for tail trimming.
+
+To keep the single-pass behavior, use `--no-split-long-text`,
+`SamplingRequest(..., split_long_text=False)` or uncheck **Split long text automatically**.
+Manual duration, an explicit `--max-seconds` and [continuation](#continuation) always
+use one pass. Caption token limits still apply in both modes.
+
+### CUDA graphs
+
+CUDA graphs are enabled by default for BF16 and FP32 on NVIDIA Ampere or newer GPUs
+with Triton. Recording a graph adds time to the first request for each input shape.
+Keep the runtime alive to reuse graphs across requests.
+
+Padding can change the predicted duration or voice even with the same seed. To disable
+replay, pass `--no-rf-cuda-graph` for RF or `--no-mf-cuda-graph` for MeanFlow, or
+uncheck **CUDA Graph replay** in Gradio.
+
+Standard LoRA adapters reuse the same graphs as the base model for matching input
+shapes. Switching adapters updates the weights in place and keeps a copy of the
+affected base weights on the GPU. BF16 rounding can differ from unmerged inference.
+Loading adapters with trained biases, DoRA or other unsupported targets disables
+replay for the rest of the runtime, even after switching back to the base model.
+
+### PyTorch FlashAttention 2
+
+BF16 sampling can use PyTorch's built-in FlashAttention 2 on NVIDIA Ampere and newer GPUs.
+On Linux, run `uv sync --extra cu128` or `uv sync --extra cu132`.
+On Windows x64, run `uv sync --extra cu132`.
+
+### FlashAttention 3
+
+On Linux x86-64, both `cu128` and `cu132` install FlashAttention 3 automatically.
+On Ampere, Ada and Hopper, the audio encoders and BF16 sampling graphs use it when
+available. Set `IRODORI_ATTENTION_BACKEND=sdpa` before creating the runtime to disable it.
+
+On **Windows x64**, use `cu132` for FlashAttention 2. [PyTorch's Windows wheel for
+FlashAttention 3.0.1](https://download.pytorch.org/whl/cu128/flash-attn-3/) targets
+`sm_90a` even for its SM8x kernels, so it cannot run on Ampere or Ada GPUs.
+
+### FlashAttention 4 on Blackwell
+
+Blackwell skips FA3 and uses PyTorch FA2 by default. To try FA4 on Linux, run
+`uv pip install flash-attn-4==4.0.0b44` after syncing `cu128`, or
+`uv pip install 'flash-attn-4[cu13]==4.0.0b44'` for `cu132`. Use `uv run --no-sync`
+to keep the optional package installed. The first request can take several extra
+seconds to compile kernels.
 
 ## Fast decoder
 
@@ -480,11 +548,17 @@ uv run --no-sync python infer.py --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
   where the speech is loud; a 16-bit file clips there. This is rarely audible.
 - `--codec-precision bf16` applies to the encoder only; the decoder runs in `fp32`.
 
+On NVIDIA GPUs, `synthesize_batch` can decode requests of different lengths together
+with the fast decoder. Graph replay packs clips into one sequence with gaps that
+isolate neighbouring clips and resets the rotary positions for each clip. Each group
+fits within one clip's frame budget including gaps or padding.
+Continuations, requests with multiple candidates and low-VRAM mode keep per-request decoding.
+
 ## MeanFlow model
 
 [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) is
-a distilled model that generates in 4 steps by default instead of 40 (`--num-steps` changes
-the number). It is used the same way, with these differences:
+a distilled model that generates in 4 steps by default. Use `--num-steps` to change
+the number of steps. The following options apply to MeanFlow.
 
 - **No voice design.** It does not accept a Voice caption. Choose the voice with reference
   audio (or leave it unconstrained).

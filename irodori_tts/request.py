@@ -22,6 +22,7 @@ from .guidance import DEFAULT_TAG_SCALE, CfgGuidance
 from .text_normalization import normalize_text, tag_dropout_text
 
 DEFAULT_RF_STEPS = 40
+NONUNIFORM_RF_STEPS = 24
 DEFAULT_MEANFLOW_STEPS = 4
 # Flow time down to which speaker_kv_scale applies when a request sets no speaker_kv_min_t.
 DEFAULT_SPEAKER_KV_MIN_T = 0.9
@@ -82,7 +83,7 @@ class SamplingRequest:
     max_seconds: float | None = None
 
     # --- sampling
-    # None: 40 steps for an RF model, 4 for a MeanFlow model.
+    # An explicit step count uses a linear grid unless a schedule is also supplied.
     num_steps: int | None = None
     # None draws a random seed; candidate i uses seed + 100000 * i.
     seed: int | None = None
@@ -122,8 +123,12 @@ class SamplingRequest:
     tail_std_threshold: float = 0.05
     tail_mean_threshold: float = 0.1
 
-    # Opt-in NVIDIA CUDA Graph replay of RF velocity evaluations.
-    rf_cuda_graph: bool = False
+    # NVIDIA CUDA Graph replay of the selected sampler.
+    rf_cuda_graph: bool = True
+    mf_cuda_graph: bool = True
+
+    # Split only automatic, unbounded utterances that exceed a single pass.
+    split_long_text: bool = True
 
     @property
     def speaker_kind(self) -> str:
@@ -139,6 +144,10 @@ class SamplingRequest:
     def uses_speaker(self) -> bool:
         """Whether the request is conditioned on a speaker."""
         return self.speaker_kind != "none"
+
+    @property
+    def uses_speaker_noise(self) -> bool:
+        return str(self.speaker_uncond_mode).strip().lower() == "noise"
 
     @property
     def lora_adapter_dir(self) -> str | None:
@@ -231,7 +240,7 @@ def batch_compatibility_key(
     ``plain_tag_scale`` is the batch's tag scale (:func:`shared_tag_scale`), which a
     request without tags adopts.
     """
-    if str(req.speaker_uncond_mode).strip().lower() == "noise":
+    if req.uses_speaker_noise:
         return None
     # With only tag guidance enabled on the text axis, alternating CFG has a
     # text turn only for transcripts with droppable tags.
@@ -264,6 +273,7 @@ def batch_compatibility_key(
         req.rescale_sigma,
         req.context_kv_cache,
         req.rf_cuda_graph,
+        req.mf_cuda_graph,
         req.speaker_kv_scale,
         req.speaker_kv_min_t,
         req.speaker_kv_max_layers,
@@ -333,6 +343,17 @@ class RequestPlan:
     history_latent: torch.Tensor | None = None
     target_frames: int = 0
     target_samples: int = 0
+    chunks: list[str] | None = None
+    speaker_inputs: dict[str, torch.Tensor] | None = None
+
+    @property
+    def can_split(self) -> bool:
+        return (
+            self.req.split_long_text
+            and self.manual_seconds is None
+            and self.req.max_seconds is None
+            and not self.req.original_text
+        )
 
 
 def check_condition_inputs(req: SamplingRequest) -> None:
@@ -357,13 +378,16 @@ def check_condition_inputs(req: SamplingRequest) -> None:
         )
 
 
-def resolve_num_steps(req: SamplingRequest, *, is_meanflow: bool) -> int:
-    """The number of sampling steps: the request's, else the default of the model kind."""
-    default = DEFAULT_MEANFLOW_STEPS if is_meanflow else DEFAULT_RF_STEPS
+def resolve_schedule(req: SamplingRequest, *, is_meanflow: bool) -> tuple[int, str]:
+    if is_meanflow:
+        default, mode = DEFAULT_MEANFLOW_STEPS, "linear"
+    else:
+        mode = req.t_schedule_mode.strip().lower()
+        default = NONUNIFORM_RF_STEPS if mode == "nonuniform" else DEFAULT_RF_STEPS
     num_steps = default if req.num_steps is None else int(req.num_steps)
     if num_steps <= 0:
         raise ValueError(f"num_steps must be > 0, got {req.num_steps}")
-    return num_steps
+    return num_steps, mode
 
 
 def resolve_duration_bounds(
@@ -371,8 +395,8 @@ def resolve_duration_bounds(
 ) -> tuple[float | None, float, float, float]:
     """``(manual_seconds, duration_scale, min_seconds, max_seconds)`` of a request.
 
-    Generation is one pass, so ``max_seconds`` never exceeds ``clip_seconds``, the length
-    of a training clip.
+    These bounds apply to one pass. The runtime checks whether automatic speech
+    needs several passes before applying the clip limit.
     """
     manual_seconds = None if req.seconds is None else float(req.seconds)
     if manual_seconds is not None and (not math.isfinite(manual_seconds) or manual_seconds <= 0):

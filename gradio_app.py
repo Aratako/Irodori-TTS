@@ -80,6 +80,7 @@ KEY_DEFAULTS = {f.name: f.default for f in fields(RuntimeKey) if f.default is no
 REQUEST_DEFAULTS = {f.name: f.default for f in fields(SamplingRequest) if f.default is not MISSING}
 
 # Request fields that a control of the same name sets directly.
+MF_ONLY_FIELDS = ("mf_cuda_graph",)
 RF_ONLY_FIELDS = (
     "rf_cuda_graph",
     "cfg_guidance_mode",
@@ -107,6 +108,7 @@ COMMON_FIELDS = (
     "style_caption",
     "lora_adapter",
     "duration_scale",
+    "split_long_text",
     "max_seconds",
     "num_steps",
     "num_candidates",
@@ -246,7 +248,7 @@ def build_request(values: Values, *, is_meanflow: bool = False) -> SamplingReque
     A MeanFlow checkpoint has its guidance distilled in, so the RF-only controls (hidden
     for it) are left out and keep their defaults.
     """
-    names = COMMON_FIELDS if is_meanflow else COMMON_FIELDS + RF_ONLY_FIELDS
+    names = COMMON_FIELDS + (MF_ONLY_FIELDS if is_meanflow else RF_ONLY_FIELDS)
     settings = {name: _setting(values, name) for name in names}
     manual = values["duration_mode"] == DURATION_MANUAL
     return SamplingRequest(
@@ -341,7 +343,7 @@ def describe_runtime(runtime: InferenceRuntime, *, loaded_now: bool) -> str:
         "Loaded." if loaded_now else "Already loaded.",
         f"checkpoint: {key.checkpoint}",
         f"model: {traits.kind}, default steps {traits.default_steps}, "
-        f"up to {traits.max_seconds:g} s per generation",
+        f"up to {traits.max_seconds:g} s per pass",
         f"devices: model {key.model_device} ({key.model_precision}), "
         f"codec {key.codec_device} ({key.codec_precision})",
         "length: "
@@ -869,6 +871,11 @@ def _build_length_section(c: dict[str, Any]) -> None:
         outputs=[c["seconds"], c["duration_scale"]],
         api_visibility="private",
     )
+    c["split_long_text"] = gr.Checkbox(
+        label="Split long text automatically",
+        value=REQUEST_DEFAULTS["split_long_text"],
+        info="Use automatic length and leave Max seconds blank. Continuations stay in one pass.",
+    )
 
 
 def _steps_placeholder(traits: CheckpointTraits) -> str:
@@ -893,16 +900,18 @@ def _build_rf_section(c: dict[str, Any], w: dict[str, Any]) -> None:
     def flow_time(name: str, label: str):
         return gr.Slider(label=label, minimum=0.0, maximum=1.0, value=d[name], step=0.01)
 
-    w["meanflow_note"] = gr.Markdown(
-        "This MeanFlow checkpoint has its guidance distilled in: there are no guidance or "
-        "sampler settings, only the number of steps.",
-        visible=False,
-    )
+    with gr.Group(visible=False) as w["meanflow_note"]:
+        gr.Markdown("This MeanFlow checkpoint has its guidance distilled into the weights.")
+        c["mf_cuda_graph"] = gr.Checkbox(
+            label="CUDA Graph replay",
+            info="Reuse MeanFlow graphs on NVIDIA GPUs. Uses additional GPU memory.",
+            value=d["mf_cuda_graph"],
+        )
     with gr.Group(visible=True) as w["rf_panel"]:
         gr.Markdown("**Guidance and sampler (RF checkpoints)**")
         c["rf_cuda_graph"] = gr.Checkbox(
             label="CUDA Graph replay",
-            info="Replay the RF velocity network on NVIDIA GPUs. Uses additional GPU memory.",
+            info="Reuse RF graphs on NVIDIA GPUs. Uses additional GPU memory.",
             value=d["rf_cuda_graph"],
         )
         with gr.Row():
@@ -929,7 +938,10 @@ def _build_rf_section(c: dict[str, Any], w: dict[str, Any]) -> None:
             c["cfg_min_t_tag"] = flow_time("cfg_min_t_tag", "Tag guidance from t")
         with gr.Row():
             c["t_schedule_mode"] = gr.Dropdown(
-                label="Time schedule", choices=["linear", "sway"], value=d["t_schedule_mode"]
+                label="Time schedule",
+                info="RF defaults to 40 uniform steps. Choose nonuniform for 24 steps.",
+                choices=["linear", "nonuniform", "sway"],
+                value=d["t_schedule_mode"],
             )
             c["sway_coeff"] = gr.Slider(
                 label="Sway coefficient",

@@ -127,6 +127,13 @@ class PretrainedTextTokenizer:
         ``add_bos`` (default: the tokenizer's setting) says so."""
         if self.rare_token_splitter is not None:
             token_ids = self.rare_token_splitter.encode(text)
+        elif (
+            torch.is_inference_mode_enabled()
+            and self.tokenizer.is_fast
+            and self.tokenizer.backend_tokenizer.truncation is None
+            and self.tokenizer.backend_tokenizer.padding is None
+        ):
+            token_ids = self.tokenizer.backend_tokenizer.encode(text, add_special_tokens=False).ids
         else:
             token_ids = self.tokenizer.encode(text, add_special_tokens=False)
         use_bos = self.add_bos if add_bos is None else bool(add_bos)
@@ -136,6 +143,10 @@ class PretrainedTextTokenizer:
                 raise ValueError("Tokenizer has no bos_token_id but BOS prepend was requested.")
             token_ids.insert(0, int(bos_id))
         return torch.tensor(token_ids, dtype=torch.long)
+
+
+class TranscriptTooLong(ValueError):
+    """Only the spoken text can be split. Captions must fit as supplied."""
 
 
 def encode_strict(
@@ -151,9 +162,17 @@ def encode_strict(
     encoded = [tokenizer.encode(text) for text in texts]
     for row, ids in enumerate(encoded):
         if ids.numel() == 0 or ids.numel() > limit:
-            raise ValueError(
+            error = (
+                TranscriptTooLong
+                if ids.numel() > limit and name in ("text", "untagged text")
+                else ValueError
+            )
+            raise error(
                 f"{name} row {row}: {ids.numel()} tokens outside [1,{limit}]; truncation is disabled"
             )
+    if len(encoded) == 1:
+        ids = encoded[0].unsqueeze(0)
+        return ids, torch.ones_like(ids, dtype=torch.bool)
     ids = pad_sequence(encoded, batch_first=True, padding_value=tokenizer.pad_token_id)
     mask = torch.arange(ids.shape[1])[None] < torch.tensor([len(x) for x in encoded])[:, None]
     return ids, mask

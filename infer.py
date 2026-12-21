@@ -253,6 +253,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add(continuation, "continuation_latent")
 
     length = parser.add_argument_group("length")
+    _add_flag(
+        length,
+        "split_long_text",
+        help="Automatically split text that exceeds one pass in automatic duration mode.",
+    )
     _add(
         length,
         "seconds",
@@ -266,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
         length,
         "max_seconds",
         type=float,
-        help="Upper bound for generated audio (default and maximum: the training clip length).",
+        help="Bound the output to one pass of at most this many seconds.",
     )
     _add(
         length,
@@ -280,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
         sampling,
         "num_steps",
         type=int,
-        help="Sampling steps. Defaults to 40 for RF and 4 for MeanFlow checkpoints.",
+        help="Defaults to 40 steps for RF and 4 for MeanFlow.",
     )
     _add(
         sampling,
@@ -297,8 +302,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add(
         sampling,
         "t_schedule_mode",
-        choices=["linear", "sway"],
-        help="Timestep schedule for RF Euler sampling.",
+        choices=["linear", "nonuniform", "sway"],
+        help="RF uses uniform steps by default. Select nonuniform for the 24-step schedule.",
     )
     _add(
         sampling,
@@ -345,7 +350,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_flag(
         sampling,
         "rf_cuda_graph",
-        help="Replay RF velocity evaluations with CUDA Graphs on NVIDIA GPUs (default: off).",
+        help="Reuse CUDA Graphs for RF inference on NVIDIA GPUs (default: on).",
+    )
+    _add_flag(
+        sampling,
+        "mf_cuda_graph",
+        help="Reuse CUDA Graphs for MeanFlow inference on NVIDIA GPUs (default: on).",
     )
 
     guidance = parser.add_argument_group("classifier-free guidance (RF checkpoints)")

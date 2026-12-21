@@ -8,8 +8,11 @@ module that is renamed or added drops out of a preset silently otherwise.
 import hashlib
 import tempfile
 import unittest
+from copy import deepcopy
 from dataclasses import asdict
+from importlib.util import find_spec
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from safetensors.torch import save_file
@@ -17,6 +20,7 @@ from safetensors.torch import save_file
 from convert_checkpoint_to_safetensors import _load_adapter_source, _load_merge_base
 from irodori_tts.checkpoint import build_export_config, build_export_metadata
 from irodori_tts.config import TrainConfig
+from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
 from irodori_tts.lora import (
     LORA_TARGET_PRESETS,
     apply_lora,
@@ -359,6 +363,76 @@ class LoraTrainableParameterTests(unittest.TestCase):
 
 
 class LoraInferenceTests(unittest.TestCase):
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and torch.version.cuda
+        and find_spec("triton")
+        and torch.cuda.get_device_capability()[0] >= 8,
+        "requires NVIDIA Ampere or newer and Triton",
+    )
+    def test_graph_switches_adapter_and_restores_base_without_recapture(self):
+        model = tiny_model(use_duration_predictor=True).eval()
+        make_nonzero(model)
+        adapter = apply_preset(
+            deepcopy(model), ["blocks.0.attention.wq", "blocks.0.attention.wk_text"], "auto"
+        )
+        with torch.no_grad():
+            for name, param in adapter.named_parameters():
+                if "lora_B" in name:
+                    param.fill_(0.1)
+            adapter.duration_predictor.token_out_proj.bias.add_(2)
+        with (
+            tempfile.TemporaryDirectory() as path,
+            patch("irodori_tts.inference_runtime.SilentCipherWatermarker"),
+        ):
+            adapter.save_pretrained(path)
+            runtime = InferenceRuntime(
+                key=RuntimeKey(checkpoint="unused", model_device="cuda", model_precision="bf16"),
+                model_cfg=model.cfg,
+                train_cfg=None,
+                model=model.cuda().bfloat16(),
+                tokenizer=None,
+                codec=None,
+            )
+            inputs = batch("cuda")
+            inputs["ref_latent"] = inputs["ref_latent"].bfloat16()
+            mask = torch.ones(2, 8, device="cuda", dtype=torch.bool)
+
+            def run(directory):
+                req = SamplingRequest(text="test", lora_adapter=directory)
+                with (
+                    runtime._select_lora_adapter(
+                        req, messages=[], stage_timings=[], log_fn=lambda _: None
+                    ),
+                    torch.inference_mode(),
+                ):
+                    graphs = runtime._graphs_for(req)
+                    states, frames = graphs.encode(
+                        inputs,
+                        has_reference=True,
+                        has_voice=True,
+                        has_style=True,
+                        duration_text=(inputs["text_ids"].cpu(), inputs["text_mask"].cpu()),
+                    )
+                    entry = graphs.bind(states, mask)
+                    return (
+                        entry,
+                        frames.clone(),
+                        graphs.projections[0][0].clone(),
+                        graphs.context_weights["text"][0].clone(),
+                    )
+
+            base = run(None)
+            with patch(
+                "irodori_tts.velocity_graphs._capture", side_effect=AssertionError("recaptured")
+            ):
+                active = run(path)
+                restored = run(None)
+            self.assertIs(active[0], base[0])
+            for before, changed, after in zip(base[1:], active[1:], restored[1:], strict=True):
+                self.assertFalse(torch.equal(changed, before))
+                self.assertTrue(torch.equal(after, before))
+
     @torch.no_grad()
     def test_load_adapter_on_int8_weight_only_base(self):
         # Dynamic inference never merges the adapter into the packed weight.

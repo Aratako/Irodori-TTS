@@ -53,6 +53,21 @@ def tiny_decoder(**changes):
 
 class LFMDecoderTests(unittest.TestCase):
     @torch.no_grad()
+    def test_right_padding_cannot_change_attention_convolutions_or_last_samples(self):
+        decoder = tiny_decoder().double()
+        lengths = torch.tensor([1, 7, 19, 4])
+        latent = torch.randn(4, 8, 19, dtype=torch.float64)
+        # Nonzero padding makes leakage into a short row's last window visible.
+        padded = decoder.decode_frames(latent, lengths=lengths)
+        self.assertTrue(torch.isfinite(padded).all())
+        for row, length in enumerate(lengths.tolist()):
+            expected = decoder(latent[row : row + 1, :, :length])
+            samples = length * decoder.samples_per_frame
+            torch.testing.assert_close(
+                padded[row : row + 1, :, :samples], expected, atol=1e-10, rtol=0
+            )
+
+    @torch.no_grad()
     def test_chunked_decoding_equals_one_pass(self):
         decoder = tiny_decoder().double()
         latent = torch.randn(2, 8, 41, dtype=torch.float64)

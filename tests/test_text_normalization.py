@@ -2,10 +2,48 @@
 
 import unittest
 
-from irodori_tts.text_normalization import normalize_text
+from irodori_tts.text_normalization import normalize_text, split_long_text
 
 
 class TextNormalizationTests(unittest.TestCase):
+    def test_split_prefers_sentences_and_keeps_tags_and_quotes(self):
+        parts = [
+            "[calm, slow]今日は晴れ。",
+            "「明日は雨だ!」と彼は言った。",
+            "<whisper>これは秘密、誰にも言わないで。</whisper>",
+            "本当に?",
+        ]
+        self.assertEqual(split_long_text("".join(parts), 7.5), parts)
+        self.assertEqual(
+            split_long_text("今日は晴れ。" * 3, 10), ["今日は晴れ。今日は晴れ。", "今日は晴れ。"]
+        )
+        self.assertEqual(
+            split_long_text("あいうえお、かきくけこ、さしすせそ。", 10),
+            ["あいうえお、かきくけこ、", "さしすせそ。"],
+        )
+        self.assertEqual(
+            split_long_text("あいうえおかきくけこさしすせそ。", 20),
+            ["あいうえお", "かきくけこ", "さしすせそ。"],
+        )
+
+    def test_split_protects_nested_scopes_and_english_word_boundaries(self):
+        span = "<slow>静かに、<soft>ゆっくり。</soft>次も。</slow>"
+        self.assertEqual(split_long_text("前。" + span + "後。", 20), ["前。", span, "後。"])
+        self.assertEqual(split_long_text("Only 3.14. One more.", 12), ["Only 3.14.", "One more."])
+        with self.assertRaisesRegex(ValueError, "tag"):
+            split_long_text(span, 20)
+
+    def test_split_keeps_delivery_tags_with_the_following_words(self):
+        for tags in ("[whispering]", "[pause] [whispering]", "[whispering]\n"):
+            with self.subTest(tags=tags):
+                self.assertEqual(
+                    split_long_text(f"He said. {tags} I agree.", 1),
+                    ["He said.", f"{tags} I agree."],
+                )
+        self.assertEqual(
+            split_long_text("He said. I agree. [sigh]", 1), ["He said.", "I agree. [sigh]"]
+        )
+
     def test_english_word_boundaries_and_dashes_in_both_paths(self):
         text = "A well‑known e‐mail: I—really—don't know. 3–5 days, −5°C. Wait―what?"
         expected = "A well-known e-mail: I—really—don't know. 3–5 days, -5°C. Wait—what?"

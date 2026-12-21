@@ -516,7 +516,7 @@ class TextToLatentRFDiT(nn.Module):
         return conditions, text, mask
 
     def _encode_speaker(
-        self, batch: Mapping[str, torch.Tensor], text: torch.Tensor
+        self, batch: Mapping[str, torch.Tensor], text: torch.Tensor, *, has_reference: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Speaker states and mask from, in this order of precedence: states given in the
         batch, the Speaker Inversion embedding, the encoded reference latents."""
@@ -531,6 +531,12 @@ class TextToLatentRFDiT(nn.Module):
             return speaker.to(text), speaker_mask.to(device=text.device)
         if isinstance(inversion, SpeakerInversionEmbedding):
             return inversion(batch_size=text.shape[0], device=text.device, dtype=text.dtype)
+        if not has_reference:
+            # One masked summary token followed by the runtime's single masked patch.
+            return (
+                text.new_zeros(text.shape[0], 2, self.cfg.speaker_dim),
+                batch["ref_mask"].new_zeros(text.shape[0], 2),
+            )
         ref, speaker_mask = patch_sequence_with_mask(
             batch["ref_latent"], batch["ref_mask"], self.cfg.speaker_patch_size
         )
@@ -557,7 +563,13 @@ class TextToLatentRFDiT(nn.Module):
         return state, patch_mask, positions, target_start
 
     def encode_conditions(
-        self, batch: Mapping[str, torch.Tensor], *, include_prefix: bool = True
+        self,
+        batch: Mapping[str, torch.Tensor],
+        *,
+        include_prefix: bool = True,
+        has_reference: bool = True,
+        has_voice: bool = True,
+        has_style: bool = True,
     ) -> Conditions:
         """Encode a collated batch.
 
@@ -569,22 +581,48 @@ class TextToLatentRFDiT(nn.Module):
         With ``include_prefix=False`` the preceding audio is left out (one masked
         placeholder patch) and the target start is the batch's ``target_start``: the
         Duration Predictor does not use it, and the sampler encodes it separately.
+
+        The runtime knows which conditions are absent from the entire batch before any
+        device transfers. Keep their masked shapes without running the corresponding
+        encoders. Training always runs all condition encoders, including for empty rows.
         """
         text = self.encode_text(batch["text_ids"], batch["text_mask"])
-        voice = self._encode_tokens(
-            self.caption_encoder,
-            self.pretrained_caption_backbone,
-            batch["voice_ids"],
-            batch["voice_mask"],
+        if has_voice:
+            voice = self._encode_tokens(
+                self.caption_encoder,
+                self.pretrained_caption_backbone,
+                batch["voice_ids"],
+                batch["voice_mask"],
+            )
+            voice = self.caption_norm(voice)
+        else:
+            voice = text.new_zeros(*batch["voice_mask"].shape, self.cfg.caption_dim)
+        if has_style:
+            style = self._encode_tokens(
+                self.style_encoder,
+                self.pretrained_caption_backbone,
+                batch["style_ids"],
+                batch["style_mask"],
+            )
+            style = self.style_norm(style)
+        else:
+            style = text.new_zeros(*batch["style_mask"].shape, self.cfg.caption_dim)
+        return self.assemble_conditions(
+            batch, text, voice, style, has_reference=has_reference, include_prefix=include_prefix
         )
-        style = self._encode_tokens(
-            self.style_encoder,
-            self.pretrained_caption_backbone,
-            batch["style_ids"],
-            batch["style_mask"],
-        )
-        voice, style = self.caption_norm(voice), self.style_norm(style)
-        speaker, speaker_mask = self._encode_speaker(batch, text)
+
+    def assemble_conditions(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        text: torch.Tensor,
+        voice: torch.Tensor,
+        style: torch.Tensor,
+        *,
+        has_reference: bool,
+        include_prefix: bool,
+    ) -> Conditions:
+        """Combine the projected token states with the reference and history."""
+        speaker, speaker_mask = self._encode_speaker(batch, text, has_reference=has_reference)
         if include_prefix:
             prefix, prefix_mask, prefix_positions, target_start = self.encode_prefix(
                 batch["prefix_latent"], batch["prefix_mask"]

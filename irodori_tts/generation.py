@@ -9,12 +9,14 @@ from typing import Any
 
 import torch
 
+from .conditions import Conditions
 from .config import SamplingConfig
 from .dataset import pad_latents
 from .guidance import CfgGuidance
 from .meanflow import sample_euler_meanflow
 from .model import TextToLatentRFDiT
 from .rf import draw_initial_noise, sample_euler_rf_cfg
+from .velocity_graphs import VelocityGraphs
 
 
 def _crop_histories(
@@ -45,6 +47,9 @@ def generate_latents(
     batch: Mapping[str, torch.Tensor],
     total_frames: int | Sequence[int],
     *,
+    conditions: Conditions | None = None,
+    velocity_graphs: VelocityGraphs | None = None,
+    has_history: bool = True,
     seed: int | Sequence[int] = 0,
     num_steps: int = 40,
     max_prefix_frames: int = SamplingConfig.max_prefix_frames,
@@ -71,6 +76,10 @@ def generate_latents(
     in the batch remove a condition from their rows (``Conditions.drop_rows``); a row
     whose text is dropped gets no tag branch.
 
+    When supplied, ``conditions`` holds the same batch encoded without the prefix,
+    before condition dropout. The runtime sets ``has_history=False`` only for batches
+    without continuation audio, which already have a masked placeholder prefix.
+
     Returns latents (B, max(total_frames), latent_dim), zero beyond each row's length.
     """
     bsz = batch["text_ids"].shape[0]
@@ -90,7 +99,9 @@ def generate_latents(
     meanflow = model.cfg.flow_parameterization == "meanflow"
     guidance = CfgGuidance() if guidance is None else guidance
     with torch.inference_mode():
-        conditions = model.encode_conditions(batch, include_prefix=False).drop_rows(batch)
+        if conditions is None:
+            conditions = model.encode_conditions(batch, include_prefix=False)
+        conditions = conditions.drop_rows(batch)
         # Re-encode only the changed transcripts. Align text widths for packed CFG
         # even if retokenization grows a sequence.
         untagged_mask = batch.get("untagged_mask")
@@ -109,20 +120,21 @@ def generate_latents(
             text[tag_rows], text_mask[tag_rows] = state, mask
             untagged = (text, text_mask)
 
-        histories = _crop_histories(
-            batch, lengths, max_prefix_frames=max_prefix_frames, max_clip_frames=max_clip_frames
-        )
-        history, history_mask = pad_latents(histories)
-        prefix, prefix_mask, prefix_positions, target_start = model.encode_prefix(
-            history.to(device), history_mask.to(device)
-        )
-        conditions = replace(
-            conditions,
-            prefix=prefix,
-            prefix_mask=prefix_mask,
-            prefix_positions=prefix_positions,
-            target_start=target_start,
-        )
+        if has_history:
+            histories = _crop_histories(
+                batch, lengths, max_prefix_frames=max_prefix_frames, max_clip_frames=max_clip_frames
+            )
+            history, history_mask = pad_latents(histories)
+            prefix, prefix_mask, prefix_positions, target_start = model.encode_prefix(
+                history.to(device), history_mask.to(device)
+            )
+            conditions = replace(
+                conditions,
+                prefix=prefix,
+                prefix_mask=prefix_mask,
+                prefix_positions=prefix_positions,
+                target_start=target_start,
+            )
 
         width = max(lengths)
         latent_mask = (
@@ -132,6 +144,8 @@ def generate_latents(
             "num_steps": num_steps,
             "use_context_kv_cache": use_context_kv_cache,
         }
+        if velocity_graphs is not None:
+            common["velocity_graphs"] = velocity_graphs
         if step_callback is not None:
             common["step_callback"] = step_callback
         if str(speaker_uncond_mode).strip().lower() == "noise" and not meanflow:
@@ -139,14 +153,15 @@ def generate_latents(
             # sampler draws both, from the first row's seed.
             common["seed"] = seeds[0]
         else:
-            common["initial_noise"] = pad_latents(
+            common["initial_noise"] = torch.nn.utils.rnn.pad_sequence(
                 [
                     draw_initial_noise(
                         seeds[i], (1, n, model.cfg.latent_dim), device=device, dtype=model.dtype
                     )[0][0]
                     for i, n in enumerate(lengths)
-                ]
-            )[0]
+                ],
+                batch_first=True,
+            )
         if meanflow:
             x = sample_euler_meanflow(model, conditions, latent_mask, **common)
         else:
@@ -160,7 +175,4 @@ def generate_latents(
                 **common,
                 **dict(rf_options or {}),
             )
-        result = x.new_zeros(bsz, width, model.cfg.latent_dim)
-        for i, n in enumerate(lengths):
-            result[i, :n] = x[i, :n]
-        return result
+        return x.masked_fill(~latent_mask[..., None], 0)

@@ -53,9 +53,18 @@ class InferCliTests(unittest.TestCase):
         self.seen = seen
         return seen["key"], seen.get("request")
 
+    def test_explicit_rf_steps_and_schedule_reach_the_runtime(self):
+        _, request = self.run_cli("--num-steps", "24", "--t-schedule-mode", "nonuniform")
+        self.assertEqual(request.num_steps, 24)
+        self.assertEqual(request.t_schedule_mode, "nonuniform")
+        _, uniform = self.run_cli("--num-steps", "24")
+        self.assertEqual(uniform.t_schedule_mode, "linear")
+
     def test_defaults_are_those_of_the_request(self):
         key, request = self.run_cli()
-        self.assertFalse(request.rf_cuda_graph)
+        self.assertTrue(request.rf_cuda_graph)
+        self.assertTrue(request.mf_cuda_graph)
+        self.assertTrue(request.split_long_text)
         self.assertIs(key.split_rare_tokens, False)
         defaults = SamplingRequest(text="hi")
         for name in (
@@ -138,6 +147,7 @@ class InferCliTests(unittest.TestCase):
     def test_options_reach_the_field_of_the_same_name(self):
         key, request = self.run_cli(
             "--rf-cuda-graph",
+            "--no-split-long-text",
             "--voice-caption",
             "low",
             "--max-seconds",
@@ -154,6 +164,7 @@ class InferCliTests(unittest.TestCase):
         self.assertEqual(request.text, "hi")
         self.assertEqual(request.voice_caption, "low")
         self.assertTrue(request.rf_cuda_graph)
+        self.assertFalse(request.split_long_text)
         self.assertEqual(request.max_seconds, 12.5)
         self.assertIsNone(request.ref_normalize_db)
         self.assertIs(request.ref_ensure_max, False)
@@ -173,6 +184,11 @@ class InferCliTests(unittest.TestCase):
         self.assertTrue(enabled.pin_memory)
         self.assertTrue(pageable.low_vram)
         self.assertFalse(pageable.pin_memory)
+
+    def test_disable_cuda_graphs(self):
+        _, req = self.run_cli("--no-rf-cuda-graph", "--no-mf-cuda-graph")
+        self.assertFalse(req.rf_cuda_graph)
+        self.assertFalse(req.mf_cuda_graph)
 
     def test_unknown_and_abbreviated_options_are_rejected(self):
         for options in (
