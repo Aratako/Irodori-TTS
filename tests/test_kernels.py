@@ -3,6 +3,7 @@
 import importlib.util
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -10,6 +11,42 @@ import torch.nn.functional as F
 from irodori_tts.duration_predictor import DurationPredictor
 from irodori_tts.duration_units import build_duration_token_layout
 from irodori_tts.layers import half_rotary, masked_mean
+
+
+class BlasLoaderTests(unittest.TestCase):
+    def test_cuda_library_names(self):
+        from irodori_tts.kernels import blas
+
+        for platform, loader, cuda, name, filename in (
+            ("linux", "CDLL", "12.8", "cublas", "libcublas.so.12"),
+            ("linux", "CDLL", "13.2", "cublas", "libcublas.so.13"),
+            ("linux", "CDLL", "13.2", "cublasLt", "libcublasLt.so.13"),
+            ("win32", "WinDLL", "13.2", "cublas", "cublas64_13.dll"),
+            ("win32", "WinDLL", "13.2", "cublasLt", "cublasLt64_13.dll"),
+        ):
+            with (
+                self.subTest(filename=filename),
+                patch.object(blas, "sys", SimpleNamespace(platform=platform)),
+                patch.object(torch.version, "cuda", cuda),
+                patch.object(blas.ct, loader, create=True) as load,
+            ):
+                self.assertIs(blas._load_library(name), load.return_value)
+                load.assert_called_once_with(filename)
+
+    def test_linux_unavailable_libraries(self):
+        from irodori_tts.kernels import blas
+
+        with (
+            patch.object(blas, "sys", SimpleNamespace(platform="linux")),
+            patch.object(blas.ct, "CDLL", side_effect=OSError) as load,
+        ):
+            with patch.object(torch.version, "cuda", None):
+                self.assertIsNone(blas._load_library("cublas"))
+            with patch.object(torch.version, "cuda", "12.8"):
+                self.assertIsNone(blas._load_library("cublasLt"))
+                load.assert_not_called()
+                self.assertIsNone(blas._load_library("cublas"))
+                load.assert_called_once_with("libcublas.so.12")
 
 
 def capture(fn, args, stream):
@@ -46,8 +83,6 @@ class KernelTests(unittest.TestCase):
         "requires CuTe DSL and TVM FFI",
     )
     def test_cute_fusions_and_triton_fallback(self):
-        from unittest.mock import patch
-
         from irodori_tts.kernels import f16_dispatcher as f16
 
         def choose(x, signature, options, run):
@@ -297,8 +332,6 @@ class KernelTests(unittest.TestCase):
         self.assertTrue((project(x, w) == 61440).all())
 
     def test_wide_accumulation_avoids_intermediate_overflow(self):
-        from unittest.mock import patch
-
         from irodori_tts.kernels import f16_dispatcher as f16
 
         # The first half of the dot product exceeds FP16 range before cancellation.
@@ -516,8 +549,6 @@ class BF16KernelTests(KernelTests):
     dtype = torch.bfloat16
 
     def test_projection_preserves_bf16_range(self):
-        from unittest.mock import patch
-
         from irodori_tts.kernels import f16_dispatcher as f16
 
         x = torch.full((35, 128), 2**17, device="cuda", dtype=self.dtype)

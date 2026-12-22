@@ -1,7 +1,7 @@
-"""cuBLAS HGEMM and workspace-free cuBLASLt projections on Windows."""
+"""cuBLAS HGEMM and workspace-free cuBLASLt projections on Windows and Linux."""
 
 import ctypes as ct
-import os
+import sys
 import weakref
 from contextlib import ExitStack
 from functools import cache, lru_cache
@@ -29,12 +29,30 @@ class _Result(ct.Structure):
     ]
 
 
-@cache
-def _library():
-    if not torch.version.cuda or torch.version.cuda.split(".")[0] != "13":
+def _load_library(name):
+    if not torch.version.cuda:
+        return None
+    major = torch.version.cuda.split(".")[0]
+    if name == "cublasLt" and major != "13":
         return None
     try:
-        dll = ct.WinDLL("cublasLt64_13.dll")
+        if sys.platform == "win32":
+            return ct.WinDLL(f"{name}64_{major}.dll")
+        if sys.platform == "linux":
+            # The versioned SONAME reuses the library loaded by PyTorch, including
+            # wheel installations where the CUDA libraries are off the system path.
+            return ct.CDLL(f"lib{name}.so.{major}")
+    except OSError:
+        return None
+    return None
+
+
+@cache
+def _library():
+    dll = _load_library("cublasLt")
+    if dll is None:
+        return None
+    try:
         dll.cublasLtGetVersion.restype = ct.c_size_t
         dll.cublasLtMatmul.argtypes = [_P] * 14 + [ct.c_size_t, _P]
         return dll
@@ -223,11 +241,11 @@ def try_matmul(x, weight, y, param, *, fp16_accum):
 @cache
 def _hgemm():
     # Use the PyTorch stream's cuBLAS handle without changing process-wide math flags.
-    if os.name != "nt" or not torch.version.cuda:
+    dll = _load_library("cublas")
+    if dll is None:
         return None
-    major = torch.version.cuda.split(".")[0]
     try:
-        fn = ct.WinDLL(f"cublas64_{major}.dll").cublasHgemm
+        fn = dll.cublasHgemm
     except (OSError, AttributeError):
         return None
     ptr, i = ct.c_void_p, ct.c_int

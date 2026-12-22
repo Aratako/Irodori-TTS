@@ -113,7 +113,9 @@ weight. Tune all three model modes using the same database before exporting.
 | `--model-precision bf16` | BF16 | FP32 |
 
 The `torch` backend calls PyTorch linear. The `triton` parameters are the
-tile height and width. On Windows, `cublas` calls HGEMM for FP16 accumulation.
+tile height and width. On Linux and Windows, `cublas` calls HGEMM for FP16
+accumulation using PyTorch's current cuBLAS handle. Both platforms load
+libraries matching PyTorch's CUDA major version.
 With CUDA 13, `cublaslt` can select an explicit algorithm for any of the three
 modes. Its four parameters are the algorithm ID, tile ID, custom option and
 stage ID. Each such rule must specify `dtype`, `fp16_accum` and the exact
