@@ -606,6 +606,11 @@ Set `IRODORI_TUNING_DIR` to a directory of local JSON profiles to try them
 before bundled ones. See the [tuning guide](tuning.md) for profiling,
 export and validation.
 
+By default, the projection tuner can use non-deterministic kernels, so
+the same seed can produce different waveforms. Enable **Deterministic
+model inference** in Gradio or pass `--model-deterministic` to exclude
+these reductions.
+
 ## Fast decoder
 
 The codec turns the generated latents into a waveform. `--codec-repo` selects it, and

@@ -144,6 +144,7 @@ class RuntimeKey:
     pin_memory: bool = True
     model_fp16_accum: bool = True
     decoder_fp16_accum: bool = False
+    model_deterministic: bool = False
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
@@ -792,6 +793,7 @@ class InferenceRuntime:
                 self.model,
                 projections=self._packed_projections,
                 model_fp16_accum=self.key.model_fp16_accum,
+                model_deterministic=self.key.model_deterministic,
             )
         return self._velocity_graphs
 

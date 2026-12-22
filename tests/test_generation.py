@@ -181,7 +181,10 @@ class GuidanceTests(unittest.TestCase):
             self.assertEqual(
                 projections[0][0].data_ptr(), model.blocks[0].attention.wq.weight.data_ptr()
             )
-        graphs = VelocityGraphs(model, projections=projections, model_fp16_accum=fp16_accum)
+        # Replaying the same mask checks exact equality after other masks use the buffers.
+        graphs = VelocityGraphs(
+            model, projections=projections, model_fp16_accum=fp16_accum, model_deterministic=True
+        )
         self.assertEqual(graphs.model_fp16_accum, fp16_accum and model.dtype == torch.float16)
         self.assertEqual(graphs.fused, fused)
         inputs = batch("cuda")

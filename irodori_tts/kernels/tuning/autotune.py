@@ -10,9 +10,10 @@ from contextlib import closing
 from dataclasses import asdict
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
+from itertools import cycle
 from pathlib import Path
 from statistics import median
-from threading import Lock
+from threading import RLock
 
 import torch
 import triton
@@ -21,9 +22,10 @@ from triton.runtime.errors import OutOfResources
 from .profile import SCHEMA, document, identify, lookup
 
 _log = logging.getLogger(__name__)
-_lock = Lock()
+# Timing separate GEMM and SwiGLU launches can itself tune the GEMM.
+_lock = RLock()
 # Increment when the implementation changes without a change in shape or choices.
-KERNEL_REVISION = 10
+KERNEL_REVISION = 12
 _DTYPES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
 
 
@@ -119,18 +121,88 @@ def _results(device):
     return Results(device)
 
 
-def _measure(run, option):
-    run(option)
+class ProjectionTrial:
+    """Rotate through layer-sized weights when timing short GEMMs."""
+
+    def __init__(self, run, weight, rows):
+        self.run = run
+        self.weight = weight
+        self.rows = rows
+        self.weights = None
+        self.repeats = 8
+
+    def _prepare(self):
+        weight = self.weight
+        size = weight.nbytes
+        if self.rows > 512 or not size or size % 256 or weight.data_ptr() % 256:
+            return (weight,)
+        # Consecutive DiT blocks read different weights. Reusing a single
+        # matrix in L2 overestimates the benefit of parallel K partitions.
+        props = torch.cuda.get_device_properties(weight.device)
+        target = min(2 * props.L2_cache_size, 128 << 20)
+        count = min(48, target // size)
+        if count < 2 or torch.cuda.mem_get_info(weight.device)[0] < target + (256 << 20):
+            return (weight,)
+        copies = weight.detach().expand(count, -1, -1).contiguous()
+        self.repeats = count
+        return copies.unbind()
+
+    def __call__(self, option):
+        if self.weights is None:
+            self.weights = cycle(self._prepare())
+        return self.run(option, next(self.weights))
+
+
+def _time_launches(launch):
     events = [torch.cuda.Event(enable_timing=True) for _ in range(6)]
     for event in events:
         event.record()
         if event is not events[-1]:
             for _ in range(3):
-                run(option)
+                launch()
     events[-1].synchronize()
     return (
         median(begin.elapsed_time(end) for begin, end in zip(events, events[1:], strict=False)) / 3
     )
+
+
+@cache
+def _projection_resources(device):
+    # Trials run serially under the tuning lock and complete before returning.
+    # Reuse a single graph pool for all projection scratch allocations.
+    stream = torch.cuda.Stream(device=device)
+    # The allocator retires a pool when its last captured graph is destroyed.
+    with torch.cuda.stream(stream):
+        owner = torch.cuda.CUDAGraph()
+        owner.capture_begin(capture_error_mode="thread_local")
+        try:
+            torch.zeros(1, device=device)
+        finally:
+            owner.capture_end()
+    return stream, owner
+
+
+def _measure(run, option, *, projection=False):
+    if not projection:
+        run(option)
+        return _time_launches(lambda: run(option))
+
+    # Small GEMMs can finish faster than a Python call to cuBLASLt. Include
+    # initialization and reduction kernels in every replay of a split plan.
+    stream, owner = _projection_resources(torch.cuda.current_device())
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(option)
+        repeats = run.repeats if isinstance(run, ProjectionTrial) else 8
+        graph = torch.cuda.CUDAGraph()
+        graph.capture_begin(pool=owner.pool(), capture_error_mode="thread_local")
+        try:
+            for _ in range(repeats):
+                run(option)
+        finally:
+            graph.capture_end()
+        graph.replay()
+        return _time_launches(graph.replay) / repeats
 
 
 def _choose(device, signature, options, run, dynamic):
@@ -152,7 +224,10 @@ def _choose(device, signature, options, run, dynamic):
     timings = {}
     for option in options:
         try:
-            timings[option] = _measure(run, option)
+            if signature[0] in ("gemm", "swiglu", "qkvg"):
+                timings[option] = _measure(run, option, projection=True)
+            else:
+                timings[option] = _measure(run, option)
         except (OutOfResources, UnsupportedCandidate):
             continue
     if not timings:

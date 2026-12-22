@@ -43,6 +43,12 @@ def main():
             action=argparse.BooleanOptionalAction,
             default=getattr(RuntimeKey, f"{name}_fp16_accum"),
         )
+    parser.add_argument(
+        "--model-deterministic",
+        action=argparse.BooleanOptionalAction,
+        default=RuntimeKey.model_deterministic,
+        help="Exclude atomic split-K reductions from fused DiT projections.",
+    )
     parser.add_argument("--ref-wav")
     parser.add_argument(
         "--save", type=Path, help="Save raw waveform tensors for regression checks."
@@ -62,6 +68,7 @@ def main():
         "cuda",
         args.codec_precision,
         model_fp16_accum=args.model_fp16_accum,
+        model_deterministic=args.model_deterministic,
         decoder_fp16_accum=args.decoder_fp16_accum,
     )
     print(
@@ -69,6 +76,8 @@ def main():
         torch.__version__,
         "model_fp16_accum",
         args.model_fp16_accum,
+        "model_deterministic",
+        args.model_deterministic,
         "decoder_fp16_accum",
         args.decoder_fp16_accum,
     )

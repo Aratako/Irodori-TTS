@@ -221,6 +221,7 @@ class _Velocity:
         paged: bool,
         fused: bool,
         model_fp16_accum: bool,
+        model_deterministic: bool,
         projections,
         project_context,
         warmup: bool,
@@ -252,6 +253,7 @@ class _Velocity:
                     context_rows,
                     tag_rows,
                     fp16_accum=model_fp16_accum,
+                    deterministic=model_deterministic,
                 )
             head_dim = model.cfg.model_dim // model.cfg.num_heads
             pos = self.conditions.target_start[:, None] + torch.arange(
@@ -307,10 +309,18 @@ class VelocityGraphs:
     is copied out before the next replay.
     """
 
-    def __init__(self, model: TextToLatentRFDiT, *, projections=None, model_fp16_accum=True):
+    def __init__(
+        self,
+        model: TextToLatentRFDiT,
+        *,
+        projections=None,
+        model_fp16_accum=True,
+        model_deterministic=False,
+    ):
         self.model = model
         self.fused = supports_fused_f16(model)
         self.model_fp16_accum = model_fp16_accum and model.dtype == torch.float16
+        self.model_deterministic = model_deterministic
         flash = not self.fused and model.dtype in (torch.bfloat16, torch.float16)
         self.paged = flash and (
             fa3.usable(model.device, model.dtype)
@@ -729,6 +739,7 @@ class VelocityGraphs:
                     paged=self.paged,
                     fused=self.fused,
                     model_fp16_accum=self.model_fp16_accum,
+                    model_deterministic=self.model_deterministic,
                     projections=self.projections,
                     project_context=self._project_context,
                     warmup=not self.entries,

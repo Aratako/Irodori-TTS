@@ -90,6 +90,7 @@ def _attention_values(
     ENCODER: tl.constexpr,
     FP16_ACCUM: tl.constexpr,
     PREFIX: tl.constexpr,
+    GATE_STRIDE: tl.constexpr,
 ):
     D: tl.constexpr = HEADS * 64
     pid = tl.program_id(1)
@@ -136,7 +137,7 @@ def _attention_values(
                 tl.float32
             )
         top = mx
-    gate = tl.load(Gate + (batch * T + m[:, None]) * (4 * D) + d[None, :], m[:, None] < T, 0.0)
+    gate = tl.load(Gate + (batch * T + m[:, None]) * GATE_STRIDE + d[None, :], m[:, None] < T, 0.0)
     y = (acc / tl.maximum(denom, 1.0)[:, None]).to(gate.dtype)
     y *= tl.sigmoid(gate.to(tl.float32)).to(gate.dtype)
     return y
@@ -159,9 +160,10 @@ def _attention(
     ENCODER: tl.constexpr,
     FP16_ACCUM: tl.constexpr,
     PREFIX: tl.constexpr,
+    GATE_STRIDE: tl.constexpr,
 ):
     y = _attention_values(
-        Q, K, V, Mask, Gate, T, L, M, N, ALIGNED, HEADS, ENCODER, FP16_ACCUM, PREFIX
+        Q, K, V, Mask, Gate, T, L, M, N, ALIGNED, HEADS, ENCODER, FP16_ACCUM, PREFIX, GATE_STRIDE
     )
     m = tl.program_id(0) * M + tl.arange(0, M)
     offset = (tl.program_id(1) // HEADS * T + m) * HEADS * 64
@@ -174,7 +176,7 @@ def gated_attention(q, k, v, mask, gate, y, config, *, encoder, fp16_accum):
     d = heads * size
     assert size == 64 and q.is_contiguous() and k.is_contiguous() and mask.is_contiguous()
     assert v.stride(-3) == 4 * d if encoder else v.is_contiguous()
-    assert gate.stride(-2) == 4 * d and gate.stride(-1) == 1
+    assert gate.stride(-2) in (d, 4 * d) and gate.stride(-1) == 1
 
     prefix = 0
     if mask.dtype == torch.int32:
@@ -198,6 +200,7 @@ def gated_attention(q, k, v, mask, gate, y, config, *, encoder, fp16_accum):
         encoder,
         fp16_accum,
         prefix,
+        gate.stride(-2),
         num_warps=warps,
         num_stages=stages,
     )

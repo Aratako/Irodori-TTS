@@ -1,4 +1,4 @@
-"""cuBLAS HGEMM and workspace-free cuBLASLt projections on Windows and Linux."""
+"""cuBLAS HGEMM and cuBLASLt projections on Windows and Linux."""
 
 import ctypes as ct
 import sys
@@ -12,9 +12,13 @@ import torch
 # CUDA 13 cublasLt.h. Algorithm numbers and custom options are library-specific.
 _FLOAT, _HALF, _BFLOAT = 0, 2, 14
 _COMPUTE_16F, _COMPUTE_32F = 64, 68
-_ALGO_ID, _ALGO_SPLIT_K, _ALGO_SWIZZLE = 0, 2, 4
+_ALGO_ID, _ALGO_SPLIT_K, _ALGO_REDUCTION, _ALGO_SWIZZLE = 0, 2, 3, 4
 _ALGO_TILE, _ALGO_CUSTOM, _ALGO_STAGES = 1, 5, 6
 _CONFIG = (_ALGO_ID, _ALGO_TILE, _ALGO_CUSTOM, _ALGO_STAGES)
+_SPLIT = (_ALGO_SPLIT_K, _ALGO_REDUCTION)
+_MAX_WORKSPACE_BYTES = 1
+_WORKSPACE_LIMIT = 16 << 20
+_INPLACE = 1
 _TRANS_A = 3
 _P = ct.c_void_p
 
@@ -125,19 +129,24 @@ class LtProblem(NamedTuple):
     k: int
     dtype: torch.dtype
     fp16_accum: bool
+    allow_atomics: bool = True
 
     def supports(self, choice):
         backend, param = choice
-        return backend == "cublaslt" and _plan(*self, param) is not None
+        if backend != "cublaslt":
+            return False
+        if len(param) == 6 and param[-1] == _INPLACE and not self.allow_atomics:
+            return False
+        return _plan(*self[:-1], param) is not None
 
     def candidates(self):
-        choices = (("cublaslt", p) for p in candidates(*self))
+        choices = (("cublaslt", p) for p in candidates(*self[:-1]))
         return tuple(choice for choice in choices if self.supports(choice))
 
 
 @lru_cache(512)
 def candidates(device, m, n, k, dtype, fp16_accum, limit=8):
-    """Return reproducible zero-workspace algorithms in heuristic order."""
+    """Keep both shortlists so split-K cannot displace workspace-free plans."""
     with torch.cuda.device(device), ExitStack() as stack:
         problem = _problem(stack, device, m, n, k, dtype, fp16_accum)
         if problem is None:
@@ -146,27 +155,44 @@ def candidates(device, m, n, k, dtype, fp16_accum, limit=8):
         preference = _create(stack, dll, "MatmulPreference")
         results = (_Result * limit)()
         count = ct.c_int()
-        if dll.cublasLtMatmulAlgoGetHeuristic(
-            handle, desc, a, b, d, d, preference, limit, results, ct.byref(count)
-        ):
-            return ()
         choices = []
-        for result in results[: count.value]:
-            if result.state or result.workspace:
-                continue
-            algo = result.algorithm
-            if _attribute(dll, algo, _ALGO_SPLIT_K) not in (0, 1) or _attribute(
-                dll, algo, _ALGO_SWIZZLE
+        for budget in (0, _WORKSPACE_LIMIT):
+            if budget and dll.cublasLtMatmulPreferenceSetAttribute(
+                preference, _MAX_WORKSPACE_BYTES, ct.byref(ct.c_uint64(budget)), 8
             ):
                 continue
-            param = tuple(_attribute(dll, algo, key) for key in _CONFIG)
-            if all(v is not None and v >= 0 for v in param) and param not in choices:
-                choices.append(param)
+            if dll.cublasLtMatmulAlgoGetHeuristic(
+                handle, desc, a, b, d, d, preference, limit, results, ct.byref(count)
+            ):
+                continue
+            for result in results[: count.value]:
+                algo = result.algorithm
+                if (
+                    result.state
+                    or result.workspace > budget
+                    or _attribute(dll, algo, _ALGO_SWIZZLE)
+                ):
+                    continue
+                split = _attribute(dll, algo, _ALGO_SPLIT_K)
+                if split is None:
+                    continue
+                param = tuple(_attribute(dll, algo, key) for key in _CONFIG)
+                if split > 1:
+                    param += (split, _attribute(dll, algo, _ALGO_REDUCTION))
+                if all(v is not None and v >= 0 for v in param) and param not in choices:
+                    choices.append(param)
         return tuple(choices)
 
 
 @lru_cache(512)
 def _plan(device, m, n, k, dtype, fp16_accum, param):
+    if len(param) not in (4, 6) or (
+        len(param) == 6 and (param[4] < 2 or param[5] not in (1, 2, 4))
+    ):
+        return None
+    # In-place and output-type reductions can round partials to the output dtype.
+    if len(param) == 6 and not fp16_accum and param[5] != 2:
+        return None
     with ExitStack() as stack:
         problem = _problem(stack, device, m, n, k, dtype, fp16_accum)
         if problem is None:
@@ -175,18 +201,22 @@ def _plan(device, m, n, k, dtype, fp16_accum, param):
         algo = (ct.c_uint64 * 8)()
         if dll.cublasLtMatmulAlgoInit(handle, *types, param[0], algo):
             return None
-        for key, value in zip(_CONFIG[1:], param[1:], strict=True):
+        keys = _CONFIG + _SPLIT if len(param) == 6 else _CONFIG
+        for key, value in zip(keys[1:], param[1:], strict=True):
             if dll.cublasLtMatmulAlgoConfigSetAttribute(algo, key, ct.byref(ct.c_int(value)), 4):
                 return None
         result = _Result()
         status = dll.cublasLtMatmulAlgoCheck(handle, desc, a, b, d, d, algo, ct.byref(result))
-        if status or result.state or result.workspace:
+        size = result.workspace
+        if status or result.state or size > _WORKSPACE_LIMIT:
             return None
         one, zero = (
             (ct.c_uint16(0x3C00), ct.c_uint16(0)) if fp16_accum else (ct.c_float(1), ct.c_float(0))
         )
 
         def launch(x, weight, y):
+            # Allocate on the launch stream so graph capture owns the scratch storage.
+            scratch = torch.empty(size, dtype=torch.uint8, device=device) if size else None
             return dll.cublasLtMatmul(
                 handle,
                 desc,
@@ -201,8 +231,8 @@ def _plan(device, m, n, k, dtype, fp16_accum, param):
                 y,
                 d,
                 algo,
-                None,
-                0,
+                scratch.data_ptr() if scratch is not None else None,
+                size,
                 torch.cuda.current_stream().cuda_stream,
             )
 

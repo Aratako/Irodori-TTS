@@ -1,5 +1,6 @@
 """FP16 and BF16 projection candidates for the kernel tuner."""
 
+import torch
 import triton
 import triton.language as tl
 
@@ -73,4 +74,66 @@ def linear(x, weight, tile, *, fp16_accum, chunk_size=0, stages=3, unroll=1):
         num_warps=4,
         num_stages=stages,
     )
+    return y
+
+
+@triton.jit
+def _split_linear(
+    X,
+    W,
+    P,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    PARTS: tl.constexpr,
+    HALF: tl.constexpr,
+    ATOMIC: tl.constexpr,
+):
+    part = tl.program_id(2)
+    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+    cols = tl.program_id(1) * BN + tl.arange(0, BN)
+    ACC: tl.constexpr = tl.float16 if HALF else tl.float32
+    acc = tl.zeros((BM, BN), ACC)
+    # Partition whole K tiles so a 3680-channel projection needs no padded loads.
+    first = part * (K // 32) // PARTS
+    end = (part + 1) * (K // 32) // PARTS
+    for tile in range(first, end):
+        acc = _dot32(X, W, rows, cols, tile * 32, M, N, K, acc, ACC)
+    offset = rows[:, None] * N + cols[None, :]
+    mask = (rows[:, None] < M) & (cols[None, :] < N)
+    if ATOMIC:
+        tl.atomic_add(P + offset, acc, mask, sem="relaxed")
+    else:
+        tl.store(P + part * M * N + offset, acc, mask)
+
+
+@triton.jit
+def _reduce(P, Y, size, PARTS: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    total = tl.full((BLOCK,), 0, tl.float32)
+    for part in tl.static_range(PARTS):
+        total += tl.load(P + part * size + i, i < size, 0.0).to(tl.float32)
+    tl.store(Y + i, total, i < size)
+
+
+def split_linear(x, weight, tile, *, fp16_accum, atomic):
+    n, k = weight.shape
+    m = x.numel() // k
+    bm, bn, parts = tile
+    dtype = torch.float16 if fp16_accum else torch.float32
+    shape = (*x.shape[:-1], n)
+    if atomic:
+        partial = torch.zeros(shape, device=x.device, dtype=dtype)
+    else:
+        partial = torch.empty((parts, m, n), device=x.device, dtype=dtype)
+    grid = (triton.cdiv(m, bm), triton.cdiv(n, bn), parts)
+    _split_linear[grid](
+        x, weight, partial, m, n, k, bm, bn, parts, fp16_accum, atomic, num_warps=4, num_stages=3
+    )
+    if atomic:
+        return partial.to(x.dtype)
+    y = x.new_empty(shape)
+    _reduce[(triton.cdiv(m * n, 512),)](partial, y, m * n, parts, 512)
     return y

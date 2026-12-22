@@ -10,7 +10,8 @@ from cutlass.memory import SmemAllocator
 from . import element_type
 
 
-def build(warps, n, dtype, packed, major, fp16_accum):
+def build(warps, n, dtype, packed, major, fp16_accum, gate_width):
+    gate_stride = gate_width // 8
     split = packed and dtype == c.Float16
     accumulator = dtype if fp16_accum and dtype == c.Float16 else c.Float32
 
@@ -247,7 +248,9 @@ def build(warps, n, dtype, packed, major, fp16_accum):
                 row = base + r
                 if row < t:
                     dst = (batch * t + row) * 160 + head * 8 + lane % 8
-                    src = (batch * t + row) * 640 + 480 + head * 8 + lane % 8
+                    src = (
+                        (batch * t + row) * gate_stride + (gate_stride - 160) + head * 8 + lane % 8
+                    )
                     off = warp * 128 + r * 8 + ((lane % 8) ^ (r % 8))
                     vec_out = cute.make_rmem_tensor((8,), dtype)
                     gate_vec = cute.make_rmem_tensor((8,), dtype)
@@ -283,7 +286,7 @@ def build(warps, n, dtype, packed, major, fp16_accum):
 
 
 @cache
-def compiled(device, torch_dtype, warps, n, packed, fp16_accum):
+def compiled(device, torch_dtype, warps, n, packed, fp16_accum, gate_width):
     dtype = element_type(torch_dtype)
 
     def fake(dtype=dtype):
@@ -292,7 +295,15 @@ def compiled(device, torch_dtype, warps, n, packed, fp16_accum):
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     with torch.cuda.device(device):
         return cute.compile(
-            build(warps, n, dtype, packed, torch.cuda.get_device_capability(device)[0], fp16_accum),
+            build(
+                warps,
+                n,
+                dtype,
+                packed,
+                torch.cuda.get_device_capability(device)[0],
+                fp16_accum,
+                gate_width,
+            ),
             fake(),
             fake(),
             fake(),
@@ -311,7 +322,7 @@ def attention(q, k, v, mask, x, warps=4, n=32, *, y=None, fp16_accum=True):
     b, t, heads, d = q.shape
     length = k.size(1)
     assert warps in (1, 2, 4) and n in (16, 32, 64) and length > 0
-    assert (heads, d) == (20, 64) and length % n == 0 and x.shape == (b, t, 5120)
+    assert (heads, d) == (20, 64) and length % n == 0 and x.shape in ((b, t, 5120), (b, t, 1280))
     packed = mask.dtype == torch.int32
     if packed:
         assert n == 32 or (n == 64 and x.dtype == torch.bfloat16)
@@ -321,7 +332,7 @@ def attention(q, k, v, mask, x, warps=4, n=32, *, y=None, fp16_accum=True):
         mask = mask.view(torch.uint8)
     if y is None:
         y = x.new_empty(b, t, 1280)
-    compiled(x.device, x.dtype, warps, n, packed, fp16_accum)(
+    compiled(x.device, x.dtype, warps, n, packed, fp16_accum, x.size(-1))(
         q.view(-1),
         k.view(-1),
         v.view(-1),

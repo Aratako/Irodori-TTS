@@ -67,6 +67,27 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(profile.lookup(0, sig), ("cublaslt", (21, 15, 0, 12)))
                 self.assertEqual(profile.lookup(0, (*sig[:-2], 0, False))[0], "triton")
 
+    def test_split_k_profile_compatibility(self):
+        sig = ("gemm", "fp16", 128, 1280, 3680, 130800, True)
+        atomic = ("triton_atomic", (64, 128, 8))
+        fixed = ("triton_split", (128, 128, 8))
+        lt = ("cublaslt", (67, 28, 23, 35, 6, 2))
+        doc = profile.document(DESKTOP, {}, [(sig, c) for c in (atomic, fixed, lt)])
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "split.json"
+            path.write_text(json.dumps(doc), encoding="utf8")
+            gpu, rules = profile.read_profile(path)
+        with (
+            patch.object(profile, "identify", return_value=gpu),
+            patch.object(profile, "_profiles", return_value=({gpu: rules}, {})),
+        ):
+            self.assertEqual(profile.lookup(0, sig, (fixed, atomic, lt)), lt)
+            self.assertEqual(profile.lookup(0, sig, (fixed, atomic)), atomic)
+            self.assertEqual(profile.lookup(0, sig, (fixed,)), fixed)
+        for params in ((67, 28, 23, 35, 1, 2), (67, 28, 23, 35, 4, 0)):
+            with self.assertRaises(ValueError):
+                profile.document(DESKTOP, {}, [(sig, ("cublaslt", params))])
+
     def test_export_places_version_specific_plan_before_fallback(self):
         sig = ("gemm", "fp16", 1152, 7360, 1280)
         algo = ("cublaslt", (67, 202, 128, 35))
@@ -133,6 +154,52 @@ class ProfileTests(unittest.TestCase):
                 path.write_text(json.dumps(doc))
                 with self.assertRaisesRegex(ValueError, "Invalid profile"):
                     profile.read_profile(path)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.version.cuda and importlib.util.find_spec("triton"),
+    "requires CUDA and Triton",
+)
+class ProjectionTimingTests(unittest.TestCase):
+    def test_projection_timing_reuses_graph_pool(self):
+        from irodori_tts.kernels.tuning import autotune
+
+        x = torch.ones(64, 1280, device="cuda")
+        make_graph = torch.cuda.CUDAGraph
+        graphs = []
+
+        def record_graph():
+            graph = make_graph()
+            graphs.append(graph)
+            return graph
+
+        # Keep both captures alive so a released pool cannot be recycled between trials.
+        with patch.object(torch.cuda, "CUDAGraph", record_graph):
+            for option in (1, 2):
+                autotune._measure(lambda n: x + n, option, projection=True)
+        self.assertGreaterEqual(len(graphs), 2)
+        self.assertEqual(len({graph.pool() for graph in graphs}), 1)
+
+    def test_projection_trial_rotates_weights_when_memory_allows(self):
+        from irodori_tts.kernels.tuning.autotune import ProjectionTrial
+
+        weight = torch.randn(128, 1280, device="cuda", dtype=torch.float16)
+        trial = ProjectionTrial(lambda _, w: w, weight, 64)
+        props = SimpleNamespace(L2_cache_size=weight.nbytes * 2)
+        with (
+            patch.object(torch.cuda, "get_device_properties", return_value=props),
+            patch.object(torch.cuda, "mem_get_info", return_value=(1 << 30, 1 << 30)),
+        ):
+            first = trial(None)
+            copies = [first] + [trial(None) for _ in range(trial.repeats - 1)]
+            self.assertGreater(
+                len({w.data_ptr() for w in copies}) * weight.nbytes, props.L2_cache_size
+            )
+            self.assertTrue(all(torch.equal(w, weight) for w in copies))
+            self.assertEqual(trial(None).data_ptr(), first.data_ptr())
+        with patch.object(torch.cuda, "mem_get_info", return_value=(0, 1 << 30)):
+            low = ProjectionTrial(lambda _, w: w, weight, 64)
+            self.assertIs(low(None), weight)
 
 
 @unittest.skipUnless(importlib.util.find_spec("triton"), "requires Triton")

@@ -693,6 +693,7 @@ def _build_model_section(
     model_precision: str,
     codec_precision: str,
     model_fp16_accum: bool,
+    model_deterministic: bool,
     decoder_fp16_accum: bool,
 ) -> None:
     devices = list_available_runtime_devices()
@@ -743,6 +744,11 @@ def _build_model_section(
                 value=codec_repo,
             )
             with gr.Row():
+                c["model_deterministic"] = gr.Checkbox(
+                    label="Deterministic model inference",
+                    info="Avoid atomic split-K reductions that can vary between runs with the same seed.",
+                    value=model_deterministic,
+                )
                 c["codec_deterministic_encode"] = gr.Checkbox(
                     label="Deterministic codec encode",
                     value=KEY_DEFAULTS["codec_deterministic_encode"],
@@ -751,6 +757,7 @@ def _build_model_section(
                     label="Deterministic codec decode",
                     value=KEY_DEFAULTS["codec_deterministic_decode"],
                 )
+            with gr.Row():
                 c["low_vram"] = gr.Checkbox(
                     label="Low VRAM",
                     info="Keep idle CUDA model and codec weights in system RAM.",
@@ -1160,6 +1167,7 @@ def build_ui(
     model_precision: str = KEY_DEFAULTS["model_precision"],
     codec_precision: str = KEY_DEFAULTS["codec_precision"],
     model_fp16_accum: bool = KEY_DEFAULTS["model_fp16_accum"],
+    model_deterministic: bool = KEY_DEFAULTS["model_deterministic"],
     decoder_fp16_accum: bool = KEY_DEFAULTS["decoder_fp16_accum"],
 ) -> tuple[gr.Blocks, dict[str, Any]]:
     """The page and its named controls."""
@@ -1183,6 +1191,7 @@ def build_ui(
             model_precision=model_precision,
             codec_precision=codec_precision,
             model_fp16_accum=model_fp16_accum,
+            model_deterministic=model_deterministic,
             decoder_fp16_accum=decoder_fp16_accum,
         )
         _build_text_section(c)
@@ -1286,6 +1295,12 @@ def build_parser() -> argparse.ArgumentParser:
             action=argparse.BooleanOptionalAction,
             default=KEY_DEFAULTS[f"{name}_fp16_accum"],
         )
+    parser.add_argument(
+        "--model-deterministic",
+        action=argparse.BooleanOptionalAction,
+        default=KEY_DEFAULTS["model_deterministic"],
+        help="Start with deterministic model inference selected.",
+    )
     parser.add_argument("--server-name", default="127.0.0.1")
     parser.add_argument("--server-port", type=int, default=7860)
     parser.add_argument("--share", action="store_true")
@@ -1316,6 +1331,7 @@ def main() -> None:
         model_precision=args.model_precision,
         codec_precision=args.codec_precision,
         model_fp16_accum=args.model_fp16_accum,
+        model_deterministic=args.model_deterministic,
         decoder_fp16_accum=args.decoder_fp16_accum,
     )
     demo.queue(default_concurrency_limit=1)

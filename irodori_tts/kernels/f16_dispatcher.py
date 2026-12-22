@@ -11,7 +11,9 @@ from .triton import attention as triton_attention
 from .triton import codec, duration, gemm
 from .triton.norm import gated_product
 from .triton.norm import qk as triton_qk
-from .tuning.autotune import UnsupportedCandidate, dispatch
+from .triton.qkvg import project as triton_qkvg
+from .triton.swiglu import swiglu as triton_swiglu
+from .tuning.autotune import ProjectionTrial, UnsupportedCandidate, dispatch
 
 # Both vector kernels use the same CuTe thread counts.
 _VECTOR_OPTIONS = (("triton", ()), ("cutedsl", (64,)), ("cutedsl", (128,)))
@@ -33,7 +35,30 @@ def _vectorizable(first, *others):
     )
 
 
-def half_linear(x, weight, *, fp16_accum=True):
+@cache
+def _split_options(m, n, k, fp16_accum, allow_atomics):
+    if m > 512 or k < 1024 or n % 32 or (n > 1280 and m > 128):
+        return ()
+    # Each partition writes a full output tile. Bound the temporary storage
+    # and restrict the search to projections with few independent tiles.
+    if not fp16_accum:
+        tiles = ((32, 64), (64, 64))
+    elif m <= 64:
+        tiles = ((32, 64), (64, 64), (64, 128))
+    else:
+        tiles = ((64, 64), (64, 128), (128, 128))
+    parts = (2, 4, 8) if k >= 2048 else (2, 4)
+    backends = ("triton_split", "triton_atomic") if allow_atomics else ("triton_split",)
+    return tuple(
+        (backend, (bm, bn, count))
+        for count in parts
+        if count * m * n * (2 if fp16_accum else 4) <= 16 << 20
+        for bm, bn in tiles
+        for backend in backends
+    )
+
+
+def half_linear(x, weight, *, fp16_accum=True, deterministic=False):
     n, k = weight.shape
     if not (
         x.is_cuda
@@ -59,11 +84,15 @@ def half_linear(x, weight, *, fp16_accum=True):
         options = options[1:]
 
     m = x.numel() // k
+    allow_atomics = not deterministic and not torch.are_deterministic_algorithms_enabled()
+    options += _split_options(m, n, k, fp16_accum, allow_atomics)
     aligned = x.data_ptr() % 256 == 0 and weight.data_ptr() % 256 == 0
     version = blas.lt_version() if aligned else None
-    problem = blas.LtProblem(x.device, m, n, k, x.dtype, fp16_accum) if version else None
+    problem = (
+        blas.LtProblem(x.device, m, n, k, x.dtype, fp16_accum, allow_atomics) if version else None
+    )
 
-    def run(choice, *, trial=False):
+    def run(choice, weight=weight, *, trial=False):
         backend, param = choice
         if backend == "cublaslt":
             y = x.new_empty(*x.shape[:-1], n)
@@ -80,6 +109,10 @@ def half_linear(x, weight, *, fp16_accum=True):
             return F.linear(x, weight)
         if backend == "cublas":
             return blas.hgemm(x, weight, x.new_empty(*x.shape[:-1], n))
+        if backend in ("triton_split", "triton_atomic"):
+            return gemm.split_linear(
+                x, weight, param, fp16_accum=fp16_accum, atomic=backend == "triton_atomic"
+            )
         return gemm.linear(x, weight, param, fp16_accum=fp16_accum)
 
     return dispatch(
@@ -87,15 +120,77 @@ def half_linear(x, weight, *, fp16_accum=True):
         ("gemm", m, n, k, version or 0, fp16_accum),
         options,
         run,
-        trial=lambda choice: run(choice, trial=True),
+        trial=ProjectionTrial(lambda choice, w: run(choice, w, trial=True), weight, m),
         dynamic=problem,
     )
 
 
-def project(x, weight, glu=False, tune=False, *, fp16_accum=True):
+def project(x, weight, glu=False):
     if glu:
         x = gated_product(*x.chunk(2, -1), silu=True)
-    return half_linear(x, weight, fp16_accum=fp16_accum) if tune else F.linear(x, weight)
+    return F.linear(x, weight)
+
+
+@cache
+def _swiglu_options(device):
+    options = (("gemm", ()), ("triton", (128, 32, 3, 0)))
+    major = torch.cuda.get_device_capability(device)[0]
+    if major >= 9 and find_spec("triton.tools.tensor_descriptor") is not None:
+        options += tuple(
+            ("triton_tma", tile)
+            for tile in (
+                (128, 32, 3, 0),
+                (128, 32, 3, 1),
+                (128, 32, 3, 2),
+                (128, 32, 3, 4),
+                (128, 32, 3, 8),
+                (96, 32, 3, 1),
+                (64, 64, 3, 0),
+            )
+        )
+    if major >= 8 and _cute() is not None:
+        options += tuple(
+            ("cutedsl", tile)
+            for tile in (
+                (128, 96, 3, 1),
+                (128, 128, 3, 1),
+                (128, 128, 3, 2),
+                (64, 128, 3, 1),
+                (128, 64, 3, 2),
+                (128, 96, 4, 1),
+            )
+        )
+    return options
+
+
+def swiglu(x, weight, *, fp16_accum=True, deterministic=False):
+    """Apply the joined DiT gate/up projection and round SiLU before multiplying."""
+    fp16_accum = fp16_accum and x.dtype == torch.float16
+
+    def separate():
+        pair = half_linear(x, weight, fp16_accum=fp16_accum, deterministic=deterministic)
+        return gated_product(*pair.chunk(2, -1), silu=True)
+
+    if (
+        not x.is_cuda
+        or not torch.version.cuda
+        or x.size(-1) != 1280
+        or weight.shape != (7360, 1280)
+        or not _vectorizable(x, weight)
+    ):
+        return separate()
+
+    def run(choice):
+        backend, tile = choice
+        if backend == "gemm":
+            return separate()
+        if backend == "cutedsl":
+            from .cutedsl.swiglu import swiglu as cute_swiglu
+
+            return cute_swiglu(x, weight, tile, fp16_accum=fp16_accum)
+        return triton_swiglu(x, weight, tile, fp16_accum=fp16_accum, tma=backend == "triton_tma")
+
+    return dispatch(x, ("swiglu", x.numel() // 1280, fp16_accum), _swiglu_options(x.device), run)
 
 
 def qk(x, attn, start, kv=None):
@@ -117,6 +212,58 @@ def qk(x, attn, start, kv=None):
         return triton_qk(x, attn, start, kv)
 
     return dispatch(x, ("qk", x.numel() // 5120), _VECTOR_OPTIONS, run)
+
+
+@cache
+def _qkvg_options(device):
+    options = (("gemm", ()), ("triton", (64, 64, 32, 3, 1, 1)), ("triton", (128, 128, 32, 3, 1, 1)))
+    if (
+        torch.cuda.get_device_capability(device)[0] >= 9
+        and find_spec("triton.tools.tensor_descriptor") is not None
+    ):
+        options += tuple(
+            ("triton_tma", tile)
+            for tile in (
+                (64, 64, 32, 3, 1, 0),
+                (64, 64, 32, 3, 1, 1),
+                (64, 64, 32, 4, 2, 1),
+                (64, 64, 64, 3, 1, 1),
+                (64, 128, 32, 3, 1, 0),
+                (128, 128, 32, 3, 1, 0),
+                (128, 128, 32, 3, 1, 1),
+                (128, 128, 32, 4, 2, 1),
+            )
+        )
+    return options
+
+
+def qkvg(x, weight, attn, start, kv, *, fp16_accum, deterministic=False):
+    """Return Q, K and either a compact gate or the complete joined projection."""
+    half = fp16_accum and x.dtype == torch.float16
+
+    def run(choice, weight=weight):
+        backend, tile = choice
+        if backend == "gemm":
+            combined = half_linear(x, weight, fp16_accum=half, deterministic=deterministic)
+            q, k = qk(combined, attn, start, kv)
+            return q, k, combined
+        q, gate = triton_qkvg(
+            x, weight, attn, start, kv, tile, fp16_accum=half, tma=backend == "triton_tma"
+        )
+        return q, kv[0], gate
+
+    if (
+        kv is None
+        or x.size(-1) != 1280
+        or weight.shape != (5120, 1280)
+        or start.dtype != torch.long
+        or not _vectorizable(x, weight, *kv, attn.q_norm.weight, attn.k_norm.weight)
+    ):
+        return run(("gemm", ()))
+    m = x.numel() // 1280
+    return dispatch(
+        x, ("qkvg", m, half), _qkvg_options(x.device), run, trial=ProjectionTrial(run, weight, m)
+    )
 
 
 def _cute_attention_available(device):
@@ -143,7 +290,7 @@ def attention(q, k, v, mask, combined, *, packed_mask=None, encoder=False, fp16_
     if (
         not encoder
         and (heads, dim) == (20, 64)
-        and combined.shape == (b, t, 5120)
+        and combined.shape in ((b, t, 5120), (b, t, 1280))
         and length > 0
         and length % 32 == 0
         and mask.dtype == torch.bool
@@ -176,7 +323,7 @@ def attention(q, k, v, mask, combined, *, packed_mask=None, encoder=False, fp16_
             k,
             v,
             keys,
-            combined[..., 3 * heads * dim :],
+            combined[..., -heads * dim :],
             y,
             param,
             encoder=encoder,

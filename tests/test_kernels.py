@@ -169,6 +169,122 @@ class KernelTests(unittest.TestCase):
             target = F.linear(y, w)
             self.assertLess((actual - target).norm() / target.norm(), 0.005)
 
+    @torch.inference_mode()
+    def test_swiglu_joined_weights_and_replay(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+        from irodori_tts.kernels.triton.gemm import linear
+        from irodori_tts.kernels.triton.norm import gated_product
+
+        x = self.rand(3, 47, 1280)
+        weight = self.rand(7360, 1280) * 0.02
+        stream = torch.cuda.Stream()
+        options = f16._swiglu_options(x.device)
+        self.assertIn("triton", {name for name, _ in options})
+        for half in [True, False] if self.dtype == torch.float16 else [False]:
+            # Exercise partial M and N tiles with different data in each half of the weight.
+            for choice in options:
+                if choice[0] == "gemm":
+                    continue
+
+                def select(tensor, signature, candidates, run, choice=choice, half=half):
+                    self.assertEqual(signature, ("swiglu", 141, half))
+                    self.assertIn(choice, candidates)
+                    return run(choice)
+
+                def apply(x, weight, half=half):
+                    return f16.swiglu(x, weight, fp16_accum=half)
+
+                with self.subTest(choice=choice, half=half), patch.object(f16, "dispatch", select):
+                    graph, actual = capture(apply, (x, weight), stream)
+                    weight[3680:].neg_()
+                    x.neg_()
+                    graph.replay()
+                    ref = linear(x, weight, (128, 128), fp16_accum=half)
+                    expected = gated_product(*ref.chunk(2, -1), silu=True)
+                    self.assertEqual(actual.shape, (3, 47, 3680))
+                    self.assertEqual(actual.dtype, self.dtype)
+                    error = (actual.float() - expected.float()).norm() / expected.float().norm()
+                    self.assertLess(error, 1e-4)
+                    del graph, actual
+
+    def test_swiglu_fallback(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        def select(tensor, signature, candidates, run, **kwargs):
+            self.assertEqual(signature[0], "gemm")
+            return run(("torch", ()))
+
+        with patch.object(f16, "dispatch", select):
+            for n, offset in ((192, 0), (7360, 1)):
+                x = self.rand(1280 * 5 + offset)[offset:].view(5, 1280)
+                weight = self.rand(n, 1280) * 0.01
+                expected = f16.gated_product(*F.linear(x, weight).chunk(2, -1), silu=True)
+                actual = f16.swiglu(x, weight, fp16_accum=False)
+                self.assertTrue(torch.equal(actual, expected))
+
+    @torch.inference_mode()
+    def test_split_k_graph_replay(self):
+        from irodori_tts.kernels import blas
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        stream = torch.cuda.Stream()
+        x = self.rand(3, 41, 3680)
+        w = self.rand(1280, 3680) * 0.02
+        for half in [True, False] if self.dtype == torch.float16 else [False]:
+            options = f16._split_options(123, 1280, 3680, half, True)
+            choices = [
+                next(c for c in options if c[0] == name and c[1][-1] == 8)
+                for name in ("triton_split", "triton_atomic")
+            ]
+            problem = blas.LtProblem(x.device, 123, 1280, 3680, x.dtype, half)
+            choices += [c for c in problem.candidates() if len(c[1]) == 6][:1]
+            for choice in choices:
+
+                def select(x, sig, candidates, run, *, dynamic, choice=choice, **kwargs):
+                    self.assertTrue(choice in candidates or dynamic.supports(choice))
+                    return run(choice)
+
+                def apply(x, w, half=half):
+                    return f16.half_linear(x, w, fp16_accum=half)
+
+                with (
+                    self.subTest(choice=choice, half=half),
+                    patch.object(f16, "dispatch", select),
+                ):
+                    graph, y = capture(apply, (x, w), stream)
+                    x.neg_()
+                    graph.replay()
+                    first = y.clone()
+                    graph.replay()
+                    ref = x.float() @ w.float().T
+                    self.assertLess((y.float() - ref).norm() / ref.norm(), 0.005)
+                    if choice[0] == "triton_split":
+                        self.assertTrue(torch.equal(y, first))
+
+    def test_split_k_policy(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        x, w = self.rand(128, 3680), self.rand(1280, 3680)
+        for model, global_mode in ((False, False), (True, False), (False, True)):
+            with (
+                self.subTest(model=model, global_mode=global_mode),
+                patch.object(
+                    torch, "are_deterministic_algorithms_enabled", return_value=global_mode
+                ),
+                # Make both cuBLASLt reductions viable regardless of the installed library.
+                patch.object(f16.blas, "lt_version", return_value=130800),
+                patch.object(f16.blas, "_plan", return_value=object()),
+                patch.object(f16, "dispatch") as dispatch,
+            ):
+                f16.half_linear(x, w, deterministic=model)
+                candidates = dict(dispatch.call_args.args[2])
+                dynamic = dispatch.call_args.kwargs["dynamic"]
+                allow = not (model or global_mode)
+                self.assertIn("triton_split", candidates)
+                self.assertEqual("triton_atomic" in candidates, allow)
+                self.assertEqual(dynamic.supports(("cublaslt", (21, 15, 0, 12, 7, 1))), allow)
+                self.assertTrue(dynamic.supports(("cublaslt", (21, 15, 0, 12, 7, 2))))
+
     def test_tuned_gemm_graph_and_fallback(self):
         from irodori_tts.kernels.blas import LtProblem, lt_version, try_matmul
         from irodori_tts.kernels.f16_dispatcher import half_linear
@@ -378,6 +494,7 @@ class KernelTests(unittest.TestCase):
         combined = self.rand(3, 121, 5120)
         gate = combined[..., 3840:]
         y = gated_attention(q, k, v, mask, combined)
+        self.assertTrue(torch.equal(y, gated_attention(q, k, v, mask, gate.contiguous())))
         ref = F.scaled_dot_product_attention(
             q.transpose(1, 2),
             k.transpose(1, 2),
@@ -403,8 +520,62 @@ class KernelTests(unittest.TestCase):
                 if width % n == 0:
                     with self.subTest(tile=n):
                         actual = attention(q, k, v, mask, combined, n=n)
+                        self.assertTrue(
+                            torch.equal(actual, attention(q, k, v, mask, gate.contiguous(), n=n))
+                        )
                         torch.testing.assert_close(actual, ref, atol=tol, rtol=tol)
                         self.assertEqual(actual[0].count_nonzero(), 0)
+
+    @torch.inference_mode()
+    def test_qkvg_projection_replay(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        x = self.rand(3, 43, 1280)
+        weight = self.rand(5120, 1280) * 0.02
+        start = torch.tensor([0, 113, 402], device="cuda")
+        attn = SimpleNamespace(
+            heads=20,
+            head_dim=64,
+            q_norm=SimpleNamespace(weight=self.rand(20, 64), eps=1e-6),
+            k_norm=SimpleNamespace(weight=self.rand(20, 64), eps=1e-6),
+        )
+        kv = tuple(self.rand(3, 96, 20, 64) for _ in range(2))
+        context = [v[:, 43:].clone() for v in kv]
+        stream = torch.cuda.Stream()
+        opts = f16._qkvg_options(x.device)
+        # Each head tile width changes the indexing of the compact gate and K/V cache.
+        choices = {}
+        for backend, tile in opts:
+            if backend != "gemm":
+                choices.setdefault((backend, tile[1]), (backend, tile))
+        self.assertTrue(choices)
+        for choice in choices.values():
+
+            def select(x, signature, options, run, choice=choice, **kwargs):
+                self.assertIn(choice, options)
+                return run(choice)
+
+            def apply(x, start):
+                return f16.qkvg(x, weight, attn, start, kv, fp16_accum=True)
+
+            with self.subTest(choice=choice), patch.object(f16, "dispatch", select):
+                graph, (q, k, gate) = capture(apply, (x, start), stream)
+            x.neg_()
+            start.add_(91)
+            graph.replay()
+            combined = f16.half_linear(x, weight, deterministic=True)
+            expected = tuple(torch.empty_like(v) for v in kv)
+            q0, k0 = f16.qk(combined, attn, start, expected)
+            self.assertEqual(gate.shape, x.shape)
+            for actual, ref in (
+                (q, q0),
+                (k[:, :43], k0[:, :43]),
+                (kv[1][:, :43], expected[1][:, :43]),
+                (gate, combined[..., 3840:]),
+            ):
+                self.assertLess((actual.float() - ref.float()).norm() / ref.float().norm(), 0.006)
+            for dst, prior in zip(kv, context, strict=True):
+                self.assertTrue(torch.equal(dst[:, 43:], prior))
 
     def test_qk_rotates_only_the_first_ten_heads(self):
         from irodori_tts.kernels.triton.norm import qk

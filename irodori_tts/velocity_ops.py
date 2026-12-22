@@ -99,11 +99,12 @@ def supports_fused_f16(model):
 class FusedOps:
     """Contiguous target and context K/V with fused gating and tuned projections."""
 
-    def __init__(self, start, mask, valid, keys, values, rows, tags, *, fp16_accum):
+    def __init__(self, start, mask, valid, keys, values, rows, tags, *, fp16_accum, deterministic):
         from .kernels.f16_dispatcher import prepare_key_mask
 
         b, t = mask.shape
         self.fp16_accum = fp16_accum
+        self.deterministic = deterministic
         self.start = start
         self.valid = F.pad(valid, (0, -valid.size(1) % 32))
         self.packed_mask = prepare_key_mask(self.valid, keys.dtype)
@@ -149,9 +150,16 @@ class FusedOps:
     def attention(self, i, attn, h, qkvg):
         from .kernels import f16_dispatcher as f16
 
-        combined = f16.project(h, qkvg, tune=True, fp16_accum=self.fp16_accum)
         kv = self.kv[:, i].unbind()
-        q, k = f16.qk(combined, attn, self.start, kv if self.buffered else None)
+        q, k, combined = f16.qkvg(
+            h,
+            qkvg,
+            attn,
+            self.start,
+            kv if self.buffered else None,
+            fp16_accum=self.fp16_accum,
+            deterministic=self.deterministic,
+        )
         if self.buffered:
             v = kv[1]
         else:
@@ -160,10 +168,14 @@ class FusedOps:
         y = f16.attention(
             q, k, v, self.valid, combined, packed_mask=self.packed_mask, fp16_accum=self.fp16_accum
         )
-        return f16.project(y, attn.wo.weight, tune=True, fp16_accum=self.fp16_accum)
+        return f16.half_linear(
+            y, attn.wo.weight, fp16_accum=self.fp16_accum, deterministic=self.deterministic
+        )
 
     def mlp(self, mlp, h, up):
         from .kernels import f16_dispatcher as f16
 
-        y = f16.project(h, up, tune=True, fp16_accum=self.fp16_accum)
-        return f16.project(y, mlp.w2.weight, glu=True, tune=True, fp16_accum=self.fp16_accum)
+        y = f16.swiglu(h, up, fp16_accum=self.fp16_accum, deterministic=self.deterministic)
+        return f16.half_linear(
+            y, mlp.w2.weight, fp16_accum=self.fp16_accum, deterministic=self.deterministic
+        )

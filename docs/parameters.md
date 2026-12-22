@@ -387,6 +387,7 @@ reports that in the result's `messages`.
 | `codec_precision` | `--codec-precision` | `fp32` | `fp32`, `bf16` or `fp16`, with the same device requirements as the model. A packed codec requires CUDA, Triton and matching precision. The fast LFM decoder always runs in `fp32`. |
 | `model_fp16_accum` | `--model-fp16-accum` / `--no-model-fp16-accum` | `True` | Allow [FP16 accumulation](inference.md#fp16-accumulation) in fused FP16 DiT attention and projections. |
 | `decoder_fp16_accum` | `--decoder-fp16-accum` / `--no-decoder-fp16-accum` | `False` | Allow FP16 accumulation in selected full DACVAE synthesis kernels. Keeping this disabled reduces high-frequency rounding noise. BF16 always uses FP32 accumulation. |
+| `model_deterministic` | `--model-deterministic` / `--no-model-deterministic` | `False` | Exclude atomic split-K reductions from fused FP16 and BF16 DiT projections. Fixed-order split-K remains available. |
 | `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |
 | `codec_deterministic_decode` | `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Decode with the deterministic path of the codec. |
 | `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `False` | Encode the text without rare long tokens of the `sbintuitions/modernbert-ja-310m` tokenizer (an error for a checkpoint with another tokenizer). Captions and tags are not affected. Off by default: the rule has not been evaluated on v5. |
@@ -521,6 +522,7 @@ changes.
 | `--checkpoint` | `Aratako/Irodori-TTS-v5-Small` | Checkpoint the page starts with: a local path or a Hugging Face repository id. |
 | `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | Initial codec repository or local weights file. |
 | `--model-precision` | `fp32` | Initial model precision for the default device. |
+| `--model-deterministic` / `--no-model-deterministic` | `False` | Initial value of **Deterministic model inference**. |
 | `--codec-precision` | `fp32` | Initial codec precision for the default device. |
 | `--output-dir` | `gradio_outputs` | Directory the generated WAV files are saved to. |
 | `--server-name` | `127.0.0.1` | Address to bind. Use `0.0.0.0` to accept connections from other machines. |

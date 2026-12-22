@@ -11,6 +11,8 @@ import torch
 SCHEMA = 1
 FIELDS = {
     "gemm": "dtype m n k version fp16_accum",
+    "swiglu": "dtype m fp16_accum",
+    "qkvg": "dtype m fp16_accum",
     "duration_readout": "dtype rows d",
     "duration_modulation": "dtype n",
     "attention": "dtype batch time length heads encoder fp16_accum",
@@ -20,9 +22,18 @@ FIELDS = {
     "snake": "dtype rows c biased",
 }
 
-# Each backend has a fixed number of integer launch parameters per operation.
+# cuBLASLt split-K plans append the partition count and reduction scheme.
 PARAM_COUNTS = {
-    "gemm": {"torch": 0, "cublas": 0, "cublaslt": 4, "triton": 2},
+    "gemm": {
+        "torch": 0,
+        "cublas": 0,
+        "cublaslt": (4, 6),
+        "triton": 2,
+        "triton_split": 3,
+        "triton_atomic": 3,
+    },
+    "swiglu": {"gemm": 0, "triton": 4, "triton_tma": 4, "cutedsl": 4},
+    "qkvg": {"gemm": 0, "triton": 6, "triton_tma": 6},
     "duration_readout": {"triton": 1},
     "duration_modulation": {"triton": 1, "torch": 0},
     "attention": {"triton": 3, "cutedsl": 1},
@@ -85,11 +96,13 @@ def _validate(op, rule):
     count = PARAM_COUNTS[op][backend]
     if (
         not isinstance(param, list)
-        or len(param) != count
+        or len(param) not in (count if isinstance(count, tuple) else (count,))
         or any(type(v) is not int or not 0 <= v < 2**31 for v in param)
     ):
         raise ValueError(f"Expected {count} integer parameters for {op}/{backend}")
     if backend == "cublaslt":
+        if len(param) == 6 and (param[4] < 2 or param[5] not in (1, 2, 4)):
+            raise ValueError("Invalid cuBLASLt split count or reduction scheme")
         if type(when.get("version")) is not int or when["version"] <= 0:
             raise ValueError("cuBLASLt requires an exact library version")
         if "dtype" not in when or "fp16_accum" not in when:
@@ -98,6 +111,8 @@ def _validate(op, rule):
             raise ValueError("BF16 projections require FP32 accumulation")
     elif "version" in when:
         raise ValueError("Only cuBLASLt algorithms are pinned to a library version")
+    if backend in ("triton_split", "triton_atomic") and param[2] < 2:
+        raise ValueError("Split-K requires at least two partitions")
 
 
 def read_profile(path):

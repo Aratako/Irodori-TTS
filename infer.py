@@ -148,6 +148,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_flag(
         runtime,
+        "model_deterministic",
+        help="Exclude atomic split-K reductions from fused DiT projections.",
+    )
+    _add_flag(
+        runtime,
         "codec_deterministic_encode",
         help="Use deterministic DACVAE encode path (default: enabled).",
     )

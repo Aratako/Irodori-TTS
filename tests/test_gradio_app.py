@@ -8,7 +8,7 @@ import unittest
 from dataclasses import fields
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import gradio as gr
 import torch
@@ -110,25 +110,36 @@ class GradioAppTests(unittest.TestCase):
         args = gradio_app.build_parser().parse_args([])
         self.assertEqual(args.checkpoint, gradio_app.DEFAULT_HF_CHECKPOINT)
         self.assertTrue(args.model_fp16_accum)
+        self.assertFalse(args.model_deterministic)
         self.assertFalse(args.decoder_fp16_accum)
         self.assertEqual((args.server_name, args.share), ("127.0.0.1", False))
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             gradio_app.build_parser().parse_args(["--server", "0.0.0.0"])
 
+    def test_model_and_codec_startup_options(self):
+        argv = [
+            "gradio_app.py",
+            "--model-precision",
+            "fp16",
+            "--codec-precision",
+            "bf16",
+            "--no-model-fp16-accum",
+            "--model-deterministic",
+            "--decoder-fp16-accum",
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch.object(gradio_app, "build_ui", return_value=(Mock(), {})) as build,
+        ):
+            gradio_app.main()
+        options = build.call_args.kwargs
+        self.assertEqual(options["model_precision"], "fp16")
+        self.assertEqual(options["codec_precision"], "bf16")
+        self.assertFalse(options["model_fp16_accum"])
+        self.assertTrue(options["model_deterministic"])
+        self.assertTrue(options["decoder_fp16_accum"])
+
     def test_fp16_selection_tracks_component_device_support(self):
-        args = gradio_app.build_parser().parse_args(
-            [
-                "--model-precision",
-                "fp16",
-                "--codec-precision",
-                "bf16",
-                "--no-model-fp16-accum",
-                "--decoder-fp16-accum",
-            ]
-        )
-        self.assertEqual((args.model_precision, args.codec_precision), ("fp16", "bf16"))
-        self.assertFalse(args.model_fp16_accum)
-        self.assertTrue(args.decoder_fp16_accum)
         with patch.object(
             gradio_app, "list_available_runtime_precisions", return_value=["fp32", "bf16", "fp16"]
         ):
@@ -173,6 +184,7 @@ class GradioAppTests(unittest.TestCase):
                 codec_device="cpu",
                 codec_repo="weights.pth",
                 model_fp16_accum=False,
+                model_deterministic=True,
                 decoder_fp16_accum=True,
                 codec_deterministic_decode=False,
                 split_rare_tokens=True,
@@ -188,6 +200,7 @@ class GradioAppTests(unittest.TestCase):
                 model_device="cpu",
                 codec_repo="weights.pth",
                 model_fp16_accum=False,
+                model_deterministic=True,
                 decoder_fp16_accum=True,
                 codec_device="cpu",
                 codec_deterministic_decode=False,
