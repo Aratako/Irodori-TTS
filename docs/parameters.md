@@ -384,7 +384,7 @@ reports that in the result's `messages`.
 | `codec_precision` | `--codec-precision` | `fp32` | `fp32` or `bf16`. The decoder of a fast-decoder codec runs in `fp32` either way. |
 | `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |
 | `codec_deterministic_decode` | `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Decode with the deterministic path of the codec. |
-| `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `False` | Encode the text without rare long tokens of the `sbintuitions/modernbert-ja-310m` tokenizer (an error for a checkpoint with another tokenizer). Captions and tags are not affected. Off by default: the rule has not been evaluated on v5. |
+| `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `True` | Split the words of the v5 split dictionary, which v5 misreads as one token, into shorter tokens. The dictionary is downloaded on first use; see [Words that v5 misreads](inference.md#words-that-v5-misreads). Captions and tags are not affected. No effect for a checkpoint with another tokenizer than `sbintuitions/modernbert-ja-310m`. |
 
 ### `SamplingRequest`: text, captions and adapter
 

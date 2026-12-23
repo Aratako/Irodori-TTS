@@ -87,6 +87,7 @@ from .request import (
     shared_tag_scale,
 )
 from .speaker_inversion import load_speaker_inversion_payload, speaker_inversion_batch_tensors
+from .split_dictionary import TokenSplits, TokenSplitsLookup
 from .text_normalization import split_long_text
 from .token_split import SPLIT_TOKENIZER_REPO
 from .tokenizer import (
@@ -137,9 +138,9 @@ class RuntimeKey:
     codec_precision: str = "fp32"
     codec_deterministic_encode: bool = True
     codec_deterministic_decode: bool = True
-    # Encode reading text without rare long tokens (see token_split.py). The rule was tuned
-    # on v4.1 Small and is not evaluated on v5 yet.
-    split_rare_tokens: bool = False
+    # Split the words that v5 misreads as one token in reading text (see token_split.py). No
+    # effect for a checkpoint with another tokenizer than the one the dictionary is for.
+    split_rare_tokens: bool = True
     low_vram: bool = False
     pin_memory: bool = True
 
@@ -195,26 +196,31 @@ class InferenceRuntime:
         model: TextToLatentRFDiT,
         tokenizer: PretrainedTextTokenizer,
         codec: DACVAECodec,
+        token_splits: TokenSplits | None = None,
     ) -> None:
         """``train_cfg`` is the ``train_config`` of ``checkpoint.load_checkpoint``; the
-        limits of requests default to its values (``checkpoint.InferenceDefaults``)."""
+        limits of requests default to its values (``checkpoint.InferenceDefaults``).
+        ``token_splits`` are the words to split in reading text (see token_split.py)."""
         self.key = key
         self.model_device = resolve_runtime_device(key.model_device)
         self.codec_device = resolve_runtime_device(key.codec_device)
         self.model_cfg = model_cfg
         self.train_cfg = train_cfg
         self.model = model
-        # Captions always use the tokenizer as trained; reading text can avoid rare tokens.
+        # Captions always use the tokenizer as trained; reading text can split listed words.
         self.caption_tokenizer = tokenizer
         self.tokenizer = tokenizer
-        if key.split_rare_tokens:
-            if model_cfg.text_tokenizer_repo != SPLIT_TOKENIZER_REPO:
-                raise ValueError(
-                    "split_rare_tokens is only available for checkpoints that use the "
-                    f"{SPLIT_TOKENIZER_REPO} tokenizer (its thresholds are on that tokenizer's "
-                    f"score scale); this checkpoint uses {model_cfg.text_tokenizer_repo}."
+        self.split_word_count = 0
+        if token_splits:
+            self.tokenizer = tokenizer.with_rare_token_split(token_splits)
+            splitter = self.tokenizer.rare_token_splitter
+            self.split_word_count = len(splitter.splits)
+            if splitter.unusable:
+                print(
+                    f"[split-dict] ignored {len(splitter.unusable)} words that are not in the "
+                    f"tokenizer's vocabulary: {splitter.unusable[:5]}",
+                    flush=True,
                 )
-            self.tokenizer = tokenizer.with_rare_token_split()
         self.codec = codec
         self._host_parameters: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
         if key.low_vram:
@@ -287,6 +293,9 @@ class InferenceRuntime:
         model = move_module(build_model(checkpoint), device=load_device, dtype=model_dtype)
         model.eval()
         model_cfg = model.cfg
+        splits_lookup = None
+        if key.split_rare_tokens and model_cfg.text_tokenizer_repo == SPLIT_TOKENIZER_REPO:
+            splits_lookup = TokenSplitsLookup()  # runs while the tokenizer and the codec load
         tokenizer = load_tokenizer(key.checkpoint, model_cfg)
         codec = DACVAECodec.load(
             repo_id=key.codec_repo,
@@ -307,6 +316,7 @@ class InferenceRuntime:
             model=model,
             tokenizer=tokenizer,
             codec=codec,
+            token_splits=splits_lookup.result() if splits_lookup else None,
         )
 
     def unload(self) -> None:

@@ -2,7 +2,7 @@
 tokens, used for the transcript and for the voice and style captions."""
 
 import copy
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
@@ -59,8 +59,10 @@ class PretrainedTextTokenizer:
             raise ValueError("Tokenizer has no bos_token_id but add_bos=True.")
         self.rare_token_splitter = None
 
-    def with_rare_token_split(self) -> "PretrainedTextTokenizer":
-        """This tokenizer for reading text at inference, without rare long tokens.
+    def with_rare_token_split(
+        self, splits: Mapping[str, Sequence[str]]
+    ) -> "PretrainedTextTokenizer":
+        """This tokenizer for reading text at inference, with the listed words split.
 
         See token_split.py. The result shares the Hugging Face tokenizer; this object keeps
         encoding as before (captions, and everything in training).
@@ -68,7 +70,7 @@ class PretrainedTextTokenizer:
         from .token_split import RareTokenSplitter
 
         splitting = copy.copy(self)
-        splitting.rare_token_splitter = RareTokenSplitter(self.tokenizer.backend_tokenizer)
+        splitting.rare_token_splitter = RareTokenSplitter(self.tokenizer.backend_tokenizer, splits)
         return splitting
 
     @classmethod
@@ -201,7 +203,7 @@ def encode_text_conditions(
     checked strictly against the ``max_*_len`` token limits (see :func:`encode_strict`).
 
     ``caption_tokenizer`` encodes the captions when it is not ``tokenizer`` (inference
-    with rare-token splitting, which applies to reading text only).
+    with the split dictionary, which applies to reading text only).
 
     ``include_untagged_text`` adds ``untagged_ids`` / ``untagged_mask``: each transcript
     with its annotation tags removed, for the tag-drop branch of guidance. The mask row is

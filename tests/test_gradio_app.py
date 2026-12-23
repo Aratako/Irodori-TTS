@@ -59,6 +59,7 @@ def stub_runtime(*, meanflow=False, voice_dropout=None, duration_predictor=True,
         defaults=SimpleNamespace(max_clip_frames=clip_frames),
         watermarker=SimpleNamespace(ready=False),
         key=RuntimeKey(checkpoint="model.safetensors", model_device="cpu"),
+        split_word_count=1000,
         synthesize=synthesize,
         seen=seen,
     )
@@ -151,7 +152,7 @@ class GradioAppTests(unittest.TestCase):
                 codec_device="cpu",
                 codec_repo="weights.pth",
                 codec_deterministic_decode=False,
-                split_rare_tokens=True,
+                split_rare_tokens=False,
             ),
             checkpoint_path="model.safetensors",
         )
@@ -165,7 +166,7 @@ class GradioAppTests(unittest.TestCase):
                 codec_repo="weights.pth",
                 codec_device="cpu",
                 codec_deterministic_decode=False,
-                split_rare_tokens=True,
+                split_rare_tokens=False,
             ),
         )
 
@@ -513,11 +514,12 @@ class GradioAppTests(unittest.TestCase):
         self.assertIn("manual only", status)
         self.assertIn("voice caption: not available", status)
         self.assertIn("SilentCipher watermark is unavailable", status)
+        self.assertIn("split dictionary: 1,000 words", status)
 
     def test_runtime_errors_become_page_errors(self):
         @gradio_app._readable_errors
         def load():
-            raise ValueError("split_rare_tokens is only available for checkpoints that use X")
+            raise ValueError("low_vram requires a CUDA model or codec device")
 
-        with self.assertRaisesRegex(gr.Error, "split_rare_tokens is only available"):
+        with self.assertRaisesRegex(gr.Error, "low_vram requires a CUDA model"):
             load()

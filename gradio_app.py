@@ -355,8 +355,10 @@ def describe_runtime(runtime: InferenceRuntime, *, loaded_now: bool) -> str:
     ]
     if not traits.supports_voice_caption:
         lines.append("voice caption: not available (distilled without voice captions)")
-    if key.split_rare_tokens:
-        lines.append("rare-token splitting: on")
+    if runtime.split_word_count:
+        lines.append(f"split dictionary: {runtime.split_word_count:,} words")
+    elif key.split_rare_tokens:
+        lines.append("split dictionary: not in use (not downloaded, or another tokenizer)")
     if not runtime.watermarker.ready:
         lines.append(
             "warning: SilentCipher watermark is unavailable; generated audio will not be "
@@ -737,9 +739,9 @@ def _build_model_section(c: dict[str, Any], w: dict[str, Any], *, checkpoint: st
                     value=KEY_DEFAULTS["pin_memory"],
                 )
                 c["split_rare_tokens"] = gr.Checkbox(
-                    label="Split rare tokens",
-                    info="Encode the text without rare long tokens, which the model can "
-                    "misread. Only for checkpoints with the tokenizer the rule was tuned on.",
+                    label="Split misread words",
+                    info="Split the words of the v5 split dictionary, which the model misreads "
+                    "as one token. The dictionary is downloaded and updated automatically.",
                     value=KEY_DEFAULTS["split_rare_tokens"],
                 )
         with gr.Row():

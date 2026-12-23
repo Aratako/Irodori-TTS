@@ -147,6 +147,10 @@ The first run also downloads two models that are not part of a checkpoint: the c
 watermark model the audio is still generated and a warning says that it is not watermarked;
 the checkpoint and the codec are required. The output length is predicted automatically.
 
+The first run also downloads the [v5 split dictionary](https://github.com/Rose3a/irodori-v5-split-dict),
+a small list of words that v5 reads correctly only when their token is split, and keeps it up
+to date; see [Words that v5 misreads](docs/inference.md#words-that-v5-misreads).
+
 ### Gradio web UI
 
 ```bash
@@ -421,7 +425,8 @@ Irodori-TTS/
 │   ├── dataset.py              # Manifest index, dataset, collator
 │   ├── tokenizer.py            # Tokenizer wrapper and strict length checks
 │   ├── text_normalization.py   # Text normalization and tag handling
-│   ├── token_split.py          # Optional rare-token splitting at inference
+│   ├── token_split.py          # Splitting of words that v5 misreads, at inference
+│   ├── split_dictionary.py     # The list of those words: download and updates
 │   ├── lora.py                 # LoRA presets and adapter loading
 │   ├── speaker_inversion.py    # Speaker Inversion embedding
 │   ├── quantization.py         # torchao quantization and checkpoint layout

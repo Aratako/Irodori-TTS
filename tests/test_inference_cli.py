@@ -65,7 +65,7 @@ class InferCliTests(unittest.TestCase):
         self.assertTrue(request.rf_cuda_graph)
         self.assertTrue(request.mf_cuda_graph)
         self.assertTrue(request.split_long_text)
-        self.assertIs(key.split_rare_tokens, False)
+        self.assertIs(key.split_rare_tokens, True)
         defaults = SamplingRequest(text="hi")
         for name in (
             "t_schedule_mode",
@@ -115,7 +115,7 @@ class InferCliTests(unittest.TestCase):
             "3",
             "--model-precision",
             "bf16",
-            "--split-rare-tokens",
+            "--no-split-rare-tokens",
         )
         self.assertEqual(request.t_schedule_mode, "sway")
         self.assertEqual(request.sway_coeff, -0.8)
@@ -129,7 +129,7 @@ class InferCliTests(unittest.TestCase):
         self.assertEqual(request.num_candidates, 2)
         self.assertEqual(request.seed, 3)
         self.assertEqual(key.model_precision, "bf16")
-        self.assertIs(key.split_rare_tokens, True)
+        self.assertIs(key.split_rare_tokens, False)
 
     def test_predict_seconds_predicts_and_does_not_generate(self):
         _, request = self.run_cli("--predict-seconds", "--style-caption", "calm")

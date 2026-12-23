@@ -35,6 +35,7 @@ The examples use `infer.py`. The Gradio web UI (`gradio_app.py`) and the Python 
   - [Long text](#long-text)
 - [Fast decoder](#fast-decoder)
 - [MeanFlow model](#meanflow-model)
+- [Words that v5 misreads](#words-that-v5-misreads)
 - [When the result is not what you wanted](#when-the-result-is-not-what-you-wanted)
 
 ## The inputs at a glance
@@ -578,6 +579,25 @@ uv run --no-sync python infer.py \
   --output-wav outputs/meanflow.wav
 ```
 
+## Words that v5 misreads
+
+The tokenizer keeps many long phrases as one token. v5 garbles some of those that were rare
+in its training data, such as 源泉徴収票, although it reads them correctly from shorter tokens.
+The [v5 split dictionary](https://github.com/Rose3a/irodori-v5-split-dict) lists such words
+with their splits, and the runtime applies it to the text (not to captions or tags) by
+default. Words that are not listed keep their tokens.
+
+The dictionary is downloaded when a v5 model is first loaded and kept in
+`.cache/irodori-v5-split-dict/`. After that, every time a model is loaded, the runtime asks
+for changes and uses a new version at once. This runs while the model loads and is given up
+after 5 seconds. If it fails, the copy stays in use; without a copy, the text is read unsplit
+and the next load tries again.
+
+An update can change the audio of a text that contains an affected word, also for a fixed
+seed. To keep the copy you have, set `HF_HUB_OFFLINE=1`. To turn splitting off, use
+`--no-split-rare-tokens`, `RuntimeKey(..., split_rare_tokens=False)` or uncheck
+**Split misread words**; nothing is downloaded then.
+
 ## When the result is not what you wanted
 
 | Symptom | Try |
@@ -588,7 +608,7 @@ uv run --no-sync python infer.py \
 | The Style caption has little effect with reference audio | Lower `--cfg-scale-speaker`; raise `--cfg-scale-style`; use a reference with a closer delivery; add tags. |
 | The voice changes between utterances with a Voice caption | Expected: fix a generated voice by using its audio as reference audio. |
 | Speech too fast or too slow | `--duration-scale`, or `<slow>` / `<fast>` on the span concerned. |
-| Words dropped or garbled | Raise `--cfg-scale-text`; shorten the text; write unusual words in kana; generate several candidates. |
+| Words dropped or garbled | Raise `--cfg-scale-text`; shorten the text; write unusual words in kana; generate several candidates. Report a word that is always garbled to the [split dictionary](#words-that-v5-misreads). |
 | Harsh or distorted audio | Lower the guidance scales you raised; check the quality of the reference. |
 | Noise or room sound in the output | Use a cleaner reference. |
 

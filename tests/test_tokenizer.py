@@ -1,4 +1,4 @@
-"""The text tokenizer: control tokens after the base vocabulary and opt-in rare-token splitting."""
+"""The text tokenizer: control tokens after the base vocabulary and splitting of listed words."""
 
 import tempfile
 import unittest
@@ -14,12 +14,13 @@ from irodori_tts.duration_units import bracket_token_codes
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
 from irodori_tts.model import TextToLatentRFDiT
 from irodori_tts.text_normalization import SCOPED_ANNOTATION_TOKENS, strip_annotation_tags
-from irodori_tts.token_split import FORCE_SPLITS, SPLIT_TOKENIZER_REPO
+from irodori_tts.token_split import SPLIT_TOKENIZER_REPO
 from irodori_tts.tokenizer import PretrainedTextTokenizer
 from tests.support import save_word_tokenizer, tiny_backbone_config, tiny_config
 
-# One token each in the released vocabulary, below the score threshold.
-RARE = ("浦和レッズ", "ゼルダの伝説")
+# One token each in the released vocabulary, with the pieces they are split into here.
+SPLITS = {"浦和レッズ": ("浦和", "レッ", "ズ"), "源泉徴収票": ("源泉", "徴収", "票")}
+RARE = tuple(SPLITS)
 
 
 class ControlTokenTests(unittest.TestCase):
@@ -74,7 +75,7 @@ class RareTokenSplitTests(unittest.TestCase):
             )
         except OSError as error:
             raise unittest.SkipTest(f"{SPLIT_TOKENIZER_REPO} is not cached locally") from error
-        cls.split = cls.plain.with_rare_token_split()
+        cls.split = cls.plain.with_rare_token_split(SPLITS)
 
     def pieces(self, tokenizer, text):
         return self.plain.tokenizer.convert_ids_to_tokens(tokenizer.encode(text).tolist())[1:]
@@ -93,21 +94,25 @@ class RareTokenSplitTests(unittest.TestCase):
                 # Making the splitting variant leaves the original tokenizer as it was.
                 self.assertEqual(self.plain.encode(text).tolist(), expected)
 
-    def test_rare_long_tokens_are_split_into_shorter_pieces(self):
+    def test_only_listed_words_are_split(self):
         text = f"{RARE[0]}と{RARE[1]}が好き。"
         self.assertEqual(self.pieces(self.plain, text), [RARE[0], "と", RARE[1], "が好き", "。"])
         self.assertEqual(
             self.pieces(self.split, text),
-            ["浦和", "レッ", "ズ", "と", "ゼルダ", "の", "伝説", "が好き", "。"],
+            [*SPLITS[RARE[0]], "と", *SPLITS[RARE[1]], "が好き", "。"],
         )
-        # Frequent tokens that are misread whole are split exactly as listed.
-        self.assertEqual(self.pieces(self.plain, "セブンイレブン"), ["セブンイレブン"])
-        self.assertEqual(
-            self.pieces(self.split, "セブンイレブン"), list(FORCE_SPLITS["セブンイレブン"])
-        )
-        # Kept on purpose: splitting changes the reading or the prosody.
-        for kept in ("心筋梗塞", "おめでとうございます"):
-            self.assertEqual(self.pieces(self.split, kept), self.pieces(self.plain, kept))
+        for other in ("セブンイレブンで買う", "楽天市場", "おめでとうございます"):
+            self.assertEqual(self.pieces(self.split, other), self.pieces(self.plain, other))
+
+    def test_an_entry_outside_the_vocabulary_does_not_stop_the_others(self):
+        splits = {
+            "存在しない長い語": ("存在", "しない", "長い", "語"),
+            RARE[0]: ("浦和レ", "ッズ"),
+            RARE[1]: SPLITS[RARE[1]],
+        }
+        tokenizer = self.plain.with_rare_token_split(splits)
+        self.assertEqual(self.pieces(tokenizer, "".join(RARE)), [RARE[0], *SPLITS[RARE[1]]])
+        self.assertEqual(tokenizer.rare_token_splitter.unusable, ["存在しない長い語", RARE[0]])
 
     def test_annotation_tags_keep_their_tokens(self):
         cfg = ModelConfig()
@@ -117,15 +122,15 @@ class RareTokenSplitTests(unittest.TestCase):
             self.assertEqual(ids, [cfg.text_vocab_size + tags.index(tag)])
         text = (
             f"<fast>{RARE[0]}</fast>[{RARE[1]} {RARE[0]}]{RARE[1]}。 "
-            f"[セブンイレブン]<whisper>{RARE[0]}</whisper>"
+            f"[{RARE[0]}]<whisper>{RARE[0]}</whisper>"
         )
         self.assertEqual(
             self.pieces(self.split, text),
-            ["<fast>", "浦和", "レッ", "ズ", "</fast>"]
+            ["<fast>", *SPLITS[RARE[0]], "</fast>"]
             + ["[", RARE[1], "▁", RARE[0], "]"]
-            + ["ゼルダ", "の", "伝説", "。"]
-            + ["▁[", "セブンイレブン", "]"]
-            + ["<whisper>", "浦和", "レッ", "ズ", "</whisper>"],
+            + [*SPLITS[RARE[1]], "。"]
+            + ["▁[", RARE[0], "]"]
+            + ["<whisper>", *SPLITS[RARE[0]], "</whisper>"],
         )
         # Every [...] span has the tokens of the unsplit tokenizer, also where one token
         # joins the bracket with the character before it.
@@ -149,9 +154,9 @@ class RareTokenSplitTests(unittest.TestCase):
         self.assertEqual(bracket_spans(split), bracket_spans(plain))
         self.assertEqual(len(bracket_spans(split)), 2)
         # An unclosed bracket is ordinary text, as for the Duration Predictor's units.
-        self.assertEqual(self.pieces(self.split, f"[{RARE[0]}"), ["[", "浦和", "レッ", "ズ"])
+        self.assertEqual(self.pieces(self.split, f"[{RARE[0]}"), ["[", *SPLITS[RARE[0]]])
 
-    def runtime(self, model, **key):
+    def runtime(self, model, token_splits=None):
         codec = SimpleNamespace(
             sample_rate=50,
             decode_sample_rate=50,
@@ -164,7 +169,7 @@ class RareTokenSplitTests(unittest.TestCase):
             return_value=SimpleNamespace(ready=False),
         ):
             return InferenceRuntime(
-                key=RuntimeKey(checkpoint="model.safetensors", model_device="cpu", **key),
+                key=RuntimeKey(checkpoint="model.safetensors", model_device="cpu"),
                 model_cfg=model.cfg,
                 train_cfg={
                     "max_text_len": 64,
@@ -173,6 +178,7 @@ class RareTokenSplitTests(unittest.TestCase):
                 model=model,
                 tokenizer=self.plain,
                 codec=codec,
+                token_splits=token_splits,
             )
 
     def test_inference_splits_the_reading_text_only(self):
@@ -206,12 +212,10 @@ class RareTokenSplitTests(unittest.TestCase):
         default = self.runtime(model)
         self.assertIs(default.tokenizer, self.plain)
         self.assertIs(default.caption_tokenizer, self.plain)
-        splitting = self.runtime(model, split_rare_tokens=True)
+        self.assertEqual(default.split_word_count, 0)
+        splitting = self.runtime(model, SPLITS)
         self.assertIs(splitting.caption_tokenizer, self.plain)
-        # The thresholds are on the score scale of one tokenizer.
-        other = replace(cfg, text_tokenizer_repo="another/tokenizer")
-        with self.assertRaisesRegex(ValueError, "split_rare_tokens is only available"):
-            self.runtime(SimpleNamespace(cfg=other), split_rare_tokens=True)
+        self.assertEqual(splitting.split_word_count, len(SPLITS))
 
         text = f"[笑い]<whisper>{RARE[0]}</whisper>と{RARE[1]}が好き。"
         request = SamplingRequest(
