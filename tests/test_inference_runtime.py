@@ -502,6 +502,30 @@ class RuntimeTests(unittest.TestCase):
                 fixed = runtime.synthesize(replace(req, seconds=seconds))
                 torch.testing.assert_close(automatic.audio, fixed.audio, rtol=0, atol=0)
 
+    def test_condition_uploads_block_only_on_mps(self):
+        runtime = self._runtime()
+        runtime._can_replay = False
+        plan = SimpleNamespace(
+            req=SamplingRequest(text="one", style_caption="calm"), speaker_inputs=None
+        )
+        for device, non_blocking in (("mps", False), ("cuda", True), ("xpu", True), ("cpu", True)):
+            with self.subTest(device=device):
+                runtime.model_device = torch.device(device)
+                batch = {
+                    "text_ids": torch.tensor([[1]]),
+                    "text_mask": torch.tensor([[True]]),
+                    "style_ids": torch.tensor([[2]]),
+                    "style_mask": torch.tensor([[True]]),
+                }
+                with (
+                    patch.object(torch.Tensor, "to") as upload,
+                    patch.object(runtime.model, "encode_conditions"),
+                ):
+                    runtime._encode_conditions(batch, plan)
+                self.assertEqual(upload.call_count, len(batch))
+                for transfer in upload.call_args_list:
+                    self.assertEqual(transfer.kwargs["non_blocking"], non_blocking)
+
     def test_absent_conditions_keep_their_masked_shape_without_running_encoders(self):
         runtime = self._runtime()
         req = SamplingRequest(
