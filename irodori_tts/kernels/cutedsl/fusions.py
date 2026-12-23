@@ -32,8 +32,8 @@ def reciprocal(v):
     return tmp.load()
 
 
-def fake(dtype, align=16):
-    return cute.runtime.make_fake_compact_tensor(dtype, (cute.sym_int(),), assumed_align=align)
+def fake(dtype, align=16, *, bits=32):
+    return cute.runtime.make_fake_compact_tensor(dtype, (cute.sym_int(bits),), assumed_align=align)
 
 
 def build_qk(threads):
@@ -154,16 +154,16 @@ def qk(x, attn, start, kv, threads=128):
     return q, k
 
 
-def build_snake(width, threads, biased):
+def build_snake(width, threads, biased, index_type):
     cols = width // 8
 
     @cute.kernel
     def kernel(
-        x: cute.Tensor, alpha: cute.Tensor, bias: cute.Tensor, y: cute.Tensor, count: c.Int32
+        x: cute.Tensor, alpha: cute.Tensor, bias: cute.Tensor, y: cute.Tensor, count: index_type
     ):
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
-        i = bid * threads + tid
+        i = index_type(bid) * threads + tid
         if i < count:
             col = i % cols
             h = read(x, i)
@@ -180,24 +180,26 @@ def build_snake(width, threads, biased):
         alpha: cute.Tensor,
         bias: cute.Tensor,
         y: cute.Tensor,
-        count: c.Int32,
+        count: index_type,
         stream,
     ):
+        blocks = c.Int32((count + threads - 1) // threads)
         kernel(x, alpha, bias, y, count).launch(
-            grid=[cute.ceil_div(count, threads), 1, 1], block=[threads, 1, 1], stream=stream
+            grid=[blocks, 1, 1], block=[threads, 1, 1], stream=stream
         )
 
     return launch
 
 
 @cache
-def compile_snake(device, dtype, width, threads, biased):
+def compile_snake(device, dtype, width, threads, biased, bits):
+    index_type = c.Int64 if bits == 64 else c.Int32
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     with torch.cuda.device(device):
         return cute.compile(
-            build_snake(width, threads, biased),
-            *[fake(element_type(dtype)) for _ in range(4)],
-            c.Int32(0),
+            build_snake(width, threads, biased, index_type),
+            *[fake(element_type(dtype), bits=bits) for _ in range(4)],
+            index_type(0),
             stream,
             options="--enable-tvm-ffi",
         )
@@ -205,7 +207,8 @@ def compile_snake(device, dtype, width, threads, biased):
 
 def snake(x, alpha, bias=None, *, threads=64):
     y = torch.empty_like(x)
-    compile_snake(x.device, x.dtype, x.size(-1), threads, bias is not None)(
+    bits = 32 if x.numel() < 2**31 else 64
+    compile_snake(x.device, x.dtype, x.size(-1), threads, bias is not None, bits)(
         x.view(-1),
         alpha.view(-1),
         (alpha if bias is None else bias).view(-1),

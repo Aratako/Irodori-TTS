@@ -5,11 +5,11 @@ import math
 import torch
 import torch.nn.functional as F
 
-from .kernels.f16_dispatcher import decoder_conv, snake, upsample
+from .kernels.f16_dispatcher import decoder_residual, snake, upsample
 
 
 class ChannelsLastConv(torch.nn.Module):
-    """Keep time-major DACVAE activations across cuDNN and Triton operations."""
+    """Keep activations in time-major layout between DACVAE operations."""
 
     def __init__(self, layer, *, in_decoder=False, decoder_fp16_accum=False):
         super().__init__()
@@ -56,7 +56,7 @@ class ChannelsLastConv(torch.nn.Module):
             and x.size(1) == self.weight.size(0)
             and x.transpose(1, 2).is_contiguous()
             and self.weight.is_contiguous(memory_format=torch.channels_last)
-            and 0 < x.numel() * (self.kwargs["stride"][1] // 2) < 2**31
+            and x.numel() > 0
             and x.size(0) <= 65535
         ):
             return upsample(x, self.weight, self.bias, self.wide_upsample)
@@ -110,17 +110,20 @@ class SnakeResidual(torch.nn.Module):
             and x.dtype in (torch.float16, torch.bfloat16)
             and x.shape[1] == conv.weight.shape[0]
             and x.transpose(1, 2).is_contiguous()
-            and 0 < x.numel() < 2**31
+            and x.numel() > 0
+            and x.size(0) <= 65535
         ):
-            y = decoder_conv(
+            return decoder_residual(
                 first(x),
                 conv.weight,
                 conv.bias,
-                alpha=second.alpha,
-                dilation=self.dilation,
+                second.alpha,
+                self.dilation,
+                out.weight,
+                out.bias,
+                x,
                 wide=self.wide,
             )
-            return decoder_conv(y, out.weight, out.bias, skip=x)
         y = conv(first(x), bias=False)
         y = snake(y, second.alpha, bias=conv.bias)
         return snake(out(y, bias=False), None, bias=out.bias, skip=x)

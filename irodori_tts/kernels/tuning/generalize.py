@@ -15,6 +15,7 @@ _AXIS = {
     "attention": "time",
     "snake": "rows",
     "conv": "time",
+    "decoder_residual": "time",
     "upsample": "time",
 }
 
@@ -51,6 +52,8 @@ def _fallbacks(op, when):
         yield "triton", (64, 64)
     elif op in ("swiglu", "qkvg"):
         yield "gemm", ()
+    elif op == "decoder_residual":
+        yield "conv", ()
     elif op in ("qk", "snake"):
         yield "triton", ()
     elif op == "attention":
@@ -71,7 +74,7 @@ def _generalize(op, rules):
         if op == "attention":
             fields.pop("length")
             batches[tuple(fields.items())][size][choice] += 1
-        if op in ("attention", "upsample", "conv"):
+        if op in ("attention", "upsample", "conv", "decoder_residual"):
             fields.pop("batch")
         key = tuple(fields.items())
         groups[key][size][choice] += 1

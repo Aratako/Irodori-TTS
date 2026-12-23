@@ -8,7 +8,7 @@ Kernel tuning chooses among compatible implementations for that layout.
 | Module | Operations |
 | --- | --- |
 | `triton` | Shared RMS normalization, gated products, rotary embeddings, K/V packing, FP16 and BF16 attention, GEMM, fused SwiGLU, guidance, duration prediction and DACVAE synthesis |
-| `cutedsl` | Q/K normalization with RoPE and K/V writes, Snake activation, fused SwiGLU and gated attention |
+| `cutedsl` | Q/K normalization with RoPE and K/V writes, Snake activation, DACVAE residual blocks, fused SwiGLU and gated attention |
 | `fa2` | PyTorch variable-length attention |
 | `fa3` | FlashAttention-3 capability probe, prefix attention, packed sequences and paged K/V |
 | `fa4` | FlashAttention-4 variable-length and paged attention on Blackwell |
@@ -416,9 +416,30 @@ separately tuned down projection.
 The Triton kernels use 128 rows per tile. Row grouping zero traverses all
 rows of a column tile first. The CuTe DSL kernel uses a K tile of 32 and
 interleaves groups of eight gate and up rows during the asynchronous copy.
+Its candidates cover N widths from 64 through 224 in steps of 32. Each
+tile produces N/2 output columns. For example, a width of 160 covers the
+joined projection in 46 tiles with no partial column tile. At widths 192
+and 224, the tuner uses 128 rows for FP16 accumulation and 64 rows for
+FP32 accumulation to limit register pressure.
+
 Profiles can list a second backend for the same shape when an optional
 dependency is unavailable. With tuning disabled, unmatched shapes use
 separate projection and activation launches.
+
+## DACVAE residual convolutions
+
+The `decoder_residual` rule matches `dtype`, `batch`, `time`, `c`, `dilation`
+and `wide`. Both backends use `param: []`. The `conv` backend runs two
+separately tuned `conv` calls. On SM90 and newer GPUs, the
+[CuTe DSL kernel](../irodori_tts/kernels/cutedsl/residual.py) can process
+all 96 channels of a time tile in one block. It requires channels-last
+activations and 16-byte-aligned tensors.
+
+The first Snake activation runs separately. The fused kernel keeps the
+output of the seven-tap convolution and the following Snake activation
+in shared memory for the pointwise convolution and residual addition.
+The `wide` flag selects FP32 accumulation for the seven-tap convolution.
+The pointwise convolution always accumulates in FP32.
 
 ## Trace a rule to its kernel
 

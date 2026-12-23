@@ -57,15 +57,15 @@ def _upsample(
     N: tl.constexpr,
     K: tl.constexpr,
     WIDE: tl.constexpr,
+    INDEX: tl.constexpr,
 ):
     # With kernel width 2*S, each group of S output positions combines
     # the first S taps for frame r and the last S taps for frame r-1.
     pid = tl.program_id(0)
-    # A clip fits in 32 bits, but the offset to its batch row can exceed 2**31.
     batch = tl.program_id(1).to(tl.int64)
     X += batch * T * (2 * C)
     Y += batch * T * (S * C)
-    rows = pid // (S * C // N) * M + tl.arange(0, M)
+    rows = (pid // (S * C // N) * M + tl.arange(0, M)).to(INDEX)
     col = pid % (S * C // N) * N + tl.arange(0, N)
     k = tl.arange(0, K)
     acc = tl.full((M, N), 0, tl.float32 if WIDE else tl.float16)
@@ -80,7 +80,13 @@ def _upsample(
     bias = tl.load(B + col % C)
     y = acc.to(X.dtype.element_ty) + bias[None, :]
     pos = rows[:, None] * (S * C) + col[None, :] - (S // 2) * C
-    tl.store(Y + pos, y, (pos >= 0) & (pos < T * S * C))
+    tl.store(Y + pos, y, (pos >= 0) & (pos < tl.cast(T, INDEX) * S * C))
+
+
+def _clip_index(rows, width):
+    # Batch offsets are always 64-bit. Include masked rows of the last tile
+    # when choosing the width of the offsets within each clip.
+    return tl.int32 if rows * width < 2**31 else tl.int64
 
 
 def upsample(x, weight, bias, y, wide, tile):
@@ -88,8 +94,10 @@ def upsample(x, weight, bias, y, wide, tile):
     c = weight.size(1)
     s = weight.size(-1) // 2
     m, n = tile
-    _upsample[(triton.cdiv(t + 1, m) * (s * c // n), b)](
-        x, weight, bias, y, t, c, s, m, n, 32, wide, num_warps=4, num_stages=3
+    tiles = triton.cdiv(t + 1, m)
+    index = _clip_index(tiles * m, s * c)
+    _upsample[(tiles * (s * c // n), b)](
+        x, weight, bias, y, t, c, s, m, n, 32, wide, index, num_warps=4, num_stages=3
     )
 
 
@@ -108,11 +116,12 @@ def _decoder_conv(
     N: tl.constexpr,
     K: tl.constexpr,
     WIDE: tl.constexpr,
+    INDEX: tl.constexpr,
 ):
     # NHWC with singleton height gives [batch, time, channels] and [out, tap, in].
     pid = tl.program_id(0)
     base = tl.program_id(1).to(tl.int64) * T * C
-    row = pid // (C // N) * M + tl.arange(0, M)
+    row = (pid // (C // N) * M + tl.arange(0, M)).to(INDEX)
     col = pid % (C // N) * N + tl.arange(0, N)
     kk = tl.arange(0, K)
     xbase = X + base
@@ -153,6 +162,23 @@ def decoder_conv(x, weight, bias, alpha, dilation, skip, y, wide, tile):
     """Fuse the 7-tap Snake or 1-tap residual epilogue for DACVAE decoder blocks."""
     b, c, t = x.shape
     m, n, k = tile
-    _decoder_conv[(triton.cdiv(t, m) * (c // n), b)](
-        x, weight, bias, alpha, skip, y, t, c, dilation, m, n, k, wide, num_warps=4, num_stages=3
+    tiles = triton.cdiv(t, m)
+    index = _clip_index(tiles * m + 3 * dilation, c)
+    _decoder_conv[(tiles * (c // n), b)](
+        x,
+        weight,
+        bias,
+        alpha,
+        skip,
+        y,
+        t,
+        c,
+        dilation,
+        m,
+        n,
+        k,
+        wide,
+        index,
+        num_warps=4,
+        num_stages=3,
     )

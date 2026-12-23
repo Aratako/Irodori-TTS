@@ -18,6 +18,7 @@ FIELDS = {
     "attention": "dtype batch time length heads encoder fp16_accum",
     "upsample": "dtype batch time c stride wide",
     "conv": "dtype batch time c dilation pointwise wide",
+    "decoder_residual": "dtype batch time c dilation wide",
     "qk": "dtype rows",
     "snake": "dtype rows c biased",
 }
@@ -39,6 +40,7 @@ PARAM_COUNTS = {
     "attention": {"triton": 3, "cutedsl": 1},
     "upsample": {"triton": 2},
     "conv": {"triton": 3},
+    "decoder_residual": {"conv": 0, "cutedsl": 0},
     "qk": {"triton": 0, "cutedsl": 1},
     "snake": {"triton": 0, "cutedsl": 1},
 }

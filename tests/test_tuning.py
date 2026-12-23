@@ -81,6 +81,7 @@ class ProfileTests(unittest.TestCase):
         with self.generated_profile(
             [
                 (("conv", "fp16", 1, 120000, 192, 3, False, False), tile),
+                (("decoder_residual", "fp16", 1, 240000, 96, 9, True), ("cutedsl", ())),
                 (("snake", "fp16", 1500, 768, True), ("cutedsl", (64,))),
             ]
         ):
@@ -103,6 +104,10 @@ class ProfileTests(unittest.TestCase):
                 ("triton", ()),
             )
             self.assertIsNone(profile.lookup(0, ("snake", "bf16", 1740, 768, True)))
+            sig = ("decoder_residual", "fp16", 2, 480000, 96, 9, True)
+            self.assertEqual(profile.lookup(0, sig), ("cutedsl", ()))
+            self.assertEqual(profile.lookup(0, sig, (("conv", ()),)), ("conv", ()))
+            self.assertIsNone(profile.lookup(0, (*sig[:-1], False)))
 
     def test_device_matching(self):
         sig = ("attention", "fp16", 1, 75, 75, 20, True, False)

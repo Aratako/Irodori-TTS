@@ -132,7 +132,7 @@ def project(x, weight, glu=False):
 
 
 @cache
-def _swiglu_options(device):
+def _swiglu_options(device, fp16_accum):
     options = (("gemm", ()), ("triton", (128, 32, 3, 0)))
     major = torch.cuda.get_device_capability(device)[0]
     if major >= 9 and find_spec("triton.tools.tensor_descriptor") is not None:
@@ -149,12 +149,17 @@ def _swiglu_options(device):
             )
         )
     if major >= 8 and _cute() is not None:
+        # Limit the accumulator footprint of wide tiles with FP32 accumulation.
+        wide_m = 128 if fp16_accum else 64
         options += tuple(
             ("cutedsl", tile)
             for tile in (
                 (128, 96, 3, 1),
                 (128, 128, 3, 1),
                 (128, 128, 3, 2),
+                (128, 160, 3, 1),
+                (wide_m, 192, 3, 1),
+                (wide_m, 224, 3, 1),
                 (64, 128, 3, 1),
                 (128, 64, 3, 2),
                 (128, 96, 4, 1),
@@ -190,7 +195,8 @@ def swiglu(x, weight, *, fp16_accum=True, deterministic=False):
             return cute_swiglu(x, weight, tile, fp16_accum=fp16_accum)
         return triton_swiglu(x, weight, tile, fp16_accum=fp16_accum, tma=backend == "triton_tma")
 
-    return dispatch(x, ("swiglu", x.numel() // 1280, fp16_accum), _swiglu_options(x.device), run)
+    options = _swiglu_options(x.device, fp16_accum)
+    return dispatch(x, ("swiglu", x.numel() // 1280, fp16_accum), options, run)
 
 
 def qk(x, attn, start, kv=None):
@@ -343,7 +349,6 @@ def snake(x, alpha, bias=None, skip=None):
         or h.size(-1) != 768
         or not _vectorizable(h, alpha)
         or (bias is not None and not _vectorizable(h, bias))
-        or h.numel() >= 2**31
     ):
         return codec.snake(x, alpha, bias, skip)
     cute = _cute()
@@ -395,6 +400,42 @@ def decoder_conv(x, weight, bias, *, alpha=None, dilation=1, skip=None, wide=Fal
 
     dispatch(x, ("conv", b, t, c, dilation, skip is not None, wide), options, run)
     return y
+
+
+def decoder_residual(x, weight, bias, alpha, dilation, proj_weight, proj_bias, skip, *, wide):
+    """Apply the seven-tap convolution, Snake, pointwise projection and residual."""
+    b, c, t = x.shape
+    wide = wide or x.dtype == torch.bfloat16
+
+    def separate():
+        h = decoder_conv(x, weight, bias, alpha=alpha, dilation=dilation, wide=wide)
+        return decoder_conv(h, proj_weight, proj_bias, skip=skip)
+
+    if c != 96 or b > 65535 or torch.cuda.get_device_capability(x.device)[0] < 9 or _cute() is None:
+        return separate()
+    inputs = (
+        x.transpose(1, 2),
+        weight.permute(0, 2, 3, 1),
+        bias,
+        alpha,
+        proj_weight.permute(0, 2, 3, 1),
+        proj_bias,
+        skip.transpose(1, 2),
+    )
+    if not _vectorizable(*inputs):
+        return separate()
+
+    def run(choice):
+        if choice[0] == "conv":
+            return separate()
+        from .cutedsl.residual import residual
+
+        y = codec.empty_activation(x, b, t, c)
+        residual(*inputs, y, dilation, wide)
+        return y.transpose(1, 2)
+
+    signature = ("decoder_residual", b, t, c, dilation, wide)
+    return dispatch(x, signature, (("conv", ()), ("cutedsl", ())), run)
 
 
 def duration_modulations(speaker, voice, style, weights, bias):

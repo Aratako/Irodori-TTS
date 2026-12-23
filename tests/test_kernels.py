@@ -185,9 +185,9 @@ class KernelTests(unittest.TestCase):
         x = self.rand(3, 47, 1280)
         weight = self.rand(7360, 1280) * 0.02
         stream = torch.cuda.Stream()
-        options = f16._swiglu_options(x.device)
-        self.assertIn("triton", {name for name, _ in options})
         for half in [True, False] if self.dtype == torch.float16 else [False]:
+            options = f16._swiglu_options(x.device, half)
+            self.assertIn("triton", {name for name, _ in options})
             # Exercise partial M and N tiles with different data in each half of the weight.
             for choice in options:
                 if choice[0] == "gemm":
@@ -714,6 +714,52 @@ class KernelTests(unittest.TestCase):
                     self.assertLess((y - ref).norm() / ref.norm(), 0.004 if c != 96 else 0.001)
                     self.assertTrue(torch.equal(fast(x, bias=False), plain(x, bias=False)))
                 self.assertTrue(torch.equal(fast(x.contiguous()), plain(x.contiguous())))
+
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] >= 9
+        and importlib.util.find_spec("cutlass")
+        and importlib.util.find_spec("tvm_ffi"),
+        "requires SM90+ and CuTe DSL",
+    )
+    @torch.inference_mode()
+    def test_decoder_residual_shared_tile_replay(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        # Only one sample in the final tile is valid. A nonzero adjacent
+        # clip makes an unmasked read across the batch boundary visible.
+        x = self.rand(2, 65, 96).transpose(1, 2)
+        skip = self.rand(2, 65, 96).transpose(1, 2)
+        w = self.rand(96, 1, 7, 96).permute(0, 3, 1, 2) * 0.03
+        proj = self.rand(96, 96, 1, 1) * 0.1
+        bias, proj_bias = self.rand(96), self.rand(96)
+        alpha = self.rand(96).abs() + 0.1
+        stream = torch.cuda.Stream()
+
+        def select(tensor, signature, options, run):
+            self.assertEqual(signature[0], "decoder_residual")
+            self.assertIn(("cutedsl", ()), options)
+            return run(("cutedsl", ()))
+
+        for wide in [False, True] if self.dtype == torch.float16 else [True]:
+            for d in (1, 3, 9):
+
+                def apply(x, skip, d=d, wide=wide):
+                    return f16.decoder_residual(
+                        x, w, bias, alpha, d, proj, proj_bias, skip, wide=wide
+                    )
+
+                with patch.object(f16, "dispatch", select):
+                    graph, actual = capture(apply, (x, skip), stream)
+                x.neg_()
+                skip.neg_()
+                graph.replay()
+                h = f16.decoder_conv(x, w, bias, alpha=alpha, dilation=d, wide=wide)
+                expected = f16.decoder_conv(h, proj, proj_bias, skip=skip)
+                torch.testing.assert_close(
+                    actual, expected, atol=2 * torch.finfo(self.dtype).eps, rtol=0.001
+                )
+                del graph, actual
 
     @torch.inference_mode()
     def test_decoder_residual_padding_and_partial_tiles(self):

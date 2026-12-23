@@ -14,7 +14,8 @@
     "swiglu": [
       {"when": {"dtype": "fp16", "fp16_accum": true, "m": [96,128]}, "backend": "cutedsl", "param": [128,96,3,1]},
       {"when": {"dtype": "fp16", "fp16_accum": true, "m": 256}, "backend": "cutedsl", "param": [128,96,3,1]},
-      {"when": {"dtype": "fp16", "fp16_accum": true, "m": [576,640]}, "backend": "cutedsl", "param": [128,96,3,1]},
+      {"when": {"dtype": "fp16", "fp16_accum": true, "m": [544,640]}, "backend": "cutedsl", "param": [128,224,3,1]},
+      {"when": {"dtype": "fp16", "fp16_accum": true, "m": [1056,1152]}, "backend": "cutedsl", "param": [128,160,3,1]},
       {"when": {"dtype": "fp16", "fp16_accum": true, "m": [1440,1536]}, "backend": "cutedsl", "param": [128,96,3,1]},
       {"when": {"dtype": "fp16", "fp16_accum": true, "m": [480,512]}, "backend": "triton_tma", "param": [128,32,3,2]},
       {"when": {"dtype": "fp16", "fp16_accum": true, "m": [800,1024]}, "backend": "triton_tma", "param": [128,32,3,2]},
@@ -24,6 +25,7 @@
       {"when": {"dtype": "fp16", "fp16_accum": true, "m": [1184,6016]}, "backend": "cutedsl", "param": [128,128,3,2]},
       {"when": {"dtype": "bf16", "fp16_accum": false, "m": [608,704]}, "backend": "cutedsl", "param": [64,128,3,1]},
       {"when": {"dtype": "bf16", "fp16_accum": false, "m": [800,896]}, "backend": "cutedsl", "param": [64,128,3,1]},
+      {"when": {"dtype": "bf16", "fp16_accum": false, "m": [1184,1216]}, "backend": "cutedsl", "param": [64,192,3,1]},
       {"when": {"dtype": "bf16", "fp16_accum": false, "m": [1056,1472]}, "backend": "cutedsl", "param": [64,128,3,1]},
       {"when": {"dtype": "bf16", "fp16_accum": false, "m": [1504,1600]}, "backend": "cutedsl", "param": [128,96,3,1]},
       {"when": {"dtype": "bf16", "fp16_accum": false, "m": [3008,3072]}, "backend": "cutedsl", "param": [128,96,3,1]},
@@ -32,6 +34,7 @@
       {"when": {"dtype": "bf16", "fp16_accum": false, "m": [1504,6016]}, "backend": "triton_tma", "param": [96,32,3,1]},
       {"when": {"dtype": "fp16", "fp16_accum": false, "m": [608,704]}, "backend": "cutedsl", "param": [64,128,3,1]},
       {"when": {"dtype": "fp16", "fp16_accum": false, "m": [800,896]}, "backend": "cutedsl", "param": [64,128,3,1]},
+      {"when": {"dtype": "fp16", "fp16_accum": false, "m": [1184,1216]}, "backend": "cutedsl", "param": [64,192,3,1]},
       {"when": {"dtype": "fp16", "fp16_accum": false, "m": [1056,1472]}, "backend": "cutedsl", "param": [64,128,3,1]},
       {"when": {"dtype": "fp16", "fp16_accum": false, "m": [1504,1600]}, "backend": "cutedsl", "param": [128,96,3,1]},
       {"when": {"dtype": "fp16", "fp16_accum": false, "m": [3008,3072]}, "backend": "cutedsl", "param": [128,96,3,1]},
@@ -276,6 +279,10 @@
       {"when": {"dtype": "fp16"}, "backend": "triton", "param": [128,64]},
       {"when": {"dtype": "bf16", "c": [384,null]}, "backend": "triton", "param": [64,64]},
       {"when": {"dtype": "bf16"}, "backend": "triton", "param": [128,64]}
+    ],
+    "decoder_residual": [
+      {"when": {"dtype": "fp16", "c": 96}, "backend": "cutedsl", "param": []},
+      {"when": {"dtype": "bf16", "c": 96}, "backend": "cutedsl", "param": []}
     ],
     "conv": [
       {"when": {"dtype": "fp16", "c": 96}, "backend": "triton", "param": [256,32,32]},

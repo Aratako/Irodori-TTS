@@ -164,12 +164,16 @@ class Sweep:
                     f16.snake(x, alpha, bias)
                     continue
                 weight = self.tensor(c, 1, 7, c).permute(0, 3, 1, 2)
+                proj = self.tensor(c, c, 1, 1)
+                skip = self.tensor(1, t, c).transpose(1, 2)
+                f16.decoder_conv(x, proj, bias, skip=skip)
                 for wide in (True, False) if both and c == 96 else (c == 96,):
                     for dilation in (1, 3, 9):
                         f16.decoder_conv(x, weight, bias, alpha=alpha, dilation=dilation, wide=wide)
-                f16.decoder_conv(
-                    x, self.tensor(c, c, 1, 1), bias, skip=self.tensor(1, t, c).transpose(1, 2)
-                )
+                        if c == 96:
+                            f16.decoder_residual(
+                                x, weight, bias, alpha, dilation, proj, bias, skip, wide=wide
+                            )
 
 
 @torch.inference_mode()
