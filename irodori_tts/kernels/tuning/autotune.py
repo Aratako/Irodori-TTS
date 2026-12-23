@@ -26,7 +26,7 @@ _log = logging.getLogger(__name__)
 # Timing separate GEMM and SwiGLU launches can itself tune the GEMM.
 _lock = RLock()
 # Increment when the implementation changes without a change in shape or choices.
-KERNEL_REVISION = 13
+KERNEL_REVISION = 14
 _DTYPES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
 
 
@@ -242,6 +242,10 @@ def _choose(device, signature, options, run, dynamic):
 _choices = {}
 
 
+def measurements(device):
+    return [(sig, choice) for (gpu, sig, _, _), choice in _choices.items() if gpu == device]
+
+
 def dispatch(x, signature, options, run, *, trial=None, dynamic=None):
     """Check profiled launches before enumerating dynamic candidates for tuning."""
     with torch.cuda.device(x.device):
@@ -293,8 +297,7 @@ def main():
         # Export only the requested workload. The database may also contain
         # unrelated requests or measurements for different candidate lists.
         results = _results(device)
-        entries = [(sig, choice) for (gpu, sig, _, _), choice in _choices.items() if gpu == device]
-        profile = document(results.gpu, results.environment, entries)
+        profile = document(results.gpu, results.environment, measurements(device))
     else:
         profile = Results(device).export()
     measured = {op: len(rules) for op, rules in profile["rules"].items()}

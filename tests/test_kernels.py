@@ -524,6 +524,37 @@ class KernelTests(unittest.TestCase):
                 actual = attend(ops.kv, layout)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    @torch.inference_mode()
+    def test_shared_context_past_int32_element_offset(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+        from irodori_tts.kernels.workspace import ContextLayout
+
+        torch.cuda.empty_cache()
+        if torch.cuda.mem_get_info()[0] < 10 << 30:
+            self.skipTest("Large K/V offset check needs 10 GiB of free device memory")
+        # One shared row and its tag-drop row straddle the signed offset limit.
+        # Keep a zero prefix so a wrapped read stays inside the allocation.
+        pad = 2**31
+        base = pad // 1280 - 32
+        storage = torch.empty(pad + (base + 64) * 1280, device="cuda", dtype=self.dtype)
+        storage[: 64 * 1280].zero_()
+        kv = storage[pad:].view(-1, 20, 64)
+        kv[:64].zero_()
+        kv[base:].fill_(1)
+        q = kv.new_zeros(2, 32, 20, 64)
+        mask = torch.zeros(2, 64, device="cuda", dtype=torch.bool)
+        mask[:, -1] = True
+        layout = ContextLayout(64, base, 1, 1)
+
+        def check_all(x, signature, options, run):
+            for choice in options:
+                with self.subTest(choice=choice):
+                    y = run(choice)
+                    self.assertTrue((y == 0.5).all().item())
+
+        with patch.object(f16, "dispatch", check_all):
+            f16.attention(q, kv, kv, mask, q.view(2, 32, 1280), context=layout)
+
     def test_gated_attention_partial_tiles_and_empty_mask(self):
         for width in (64, 192, 193, 224):
             with self.subTest(width=width):

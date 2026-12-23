@@ -10,7 +10,8 @@ from cutlass.memory import SmemAllocator
 from . import element_type
 
 
-def build(warps, n, dtype, packed, major, fp16_accum, gate_width, shared_context):
+def build(warps, n, dtype, packed, major, fp16_accum, gate_width, shared_context, kv_bits):
+    kv_index = c.Int64 if kv_bits == 64 else c.Int32
     gate_stride = gate_width // 8
     split = packed and dtype == c.Float16
     accumulator = dtype if fp16_accum and dtype == c.Float16 else c.Float32
@@ -31,7 +32,7 @@ def build(warps, n, dtype, packed, major, fp16_accum, gate_width, shared_context
             origin = target
             if c.const_expr(shared_context):
                 origin = target if start + row < t else context
-            src = (origin + start + row) * 160 + head * 8 + vec % 8
+            src = kv_index(origin + start + row) * 160 + head * 8 + vec % 8
             dst = (row * 8 + col) * 8
             cute.copy(
                 op,
@@ -302,11 +303,13 @@ def build(warps, n, dtype, packed, major, fp16_accum, gate_width, shared_context
 
 
 @cache
-def compiled(device, torch_dtype, warps, n, packed, fp16_accum, gate_width, shared_context):
+def compiled(
+    device, torch_dtype, warps, n, packed, fp16_accum, gate_width, shared_context, kv_bits
+):
     dtype = element_type(torch_dtype)
 
-    def fake(dtype=dtype):
-        return cute.runtime.make_fake_compact_tensor(dtype, (cute.sym_int(),), assumed_align=16)
+    def fake(dtype=dtype, *, bits=32):
+        return cute.runtime.make_fake_compact_tensor(dtype, (cute.sym_int(bits),), assumed_align=16)
 
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     with torch.cuda.device(device):
@@ -320,10 +323,11 @@ def compiled(device, torch_dtype, warps, n, packed, fp16_accum, gate_width, shar
                 fp16_accum,
                 gate_width,
                 shared_context,
+                kv_bits,
             ),
             fake(),
-            fake(),
-            fake(),
+            fake(bits=kv_bits),
+            fake(bits=kv_bits),
             fake(c.Int32 if packed else c.Uint8),
             fake(),
             fake(),
@@ -352,7 +356,10 @@ def attention(q, k, v, mask, x, warps=4, n=32, *, y=None, fp16_accum=True, conte
         mask = mask.view(torch.uint8)
     if y is None:
         y = x.new_empty(b, t, 1280)
-    compiled(x.device, x.dtype, warps, n, packed, fp16_accum, x.size(-1), context is not None)(
+    kv_bits = 64 if max(k.numel(), v.numel()) >= 2**31 else 32
+    compiled(
+        x.device, x.dtype, warps, n, packed, fp16_accum, x.size(-1), context is not None, kv_bits
+    )(
         q.view(-1),
         k.view(-1),
         v.view(-1),

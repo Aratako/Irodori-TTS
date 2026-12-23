@@ -315,7 +315,7 @@ class VelocityGraphs:
         *,
         projections=None,
         model_fp16_accum=True,
-        model_deterministic=False,
+        model_deterministic=True,
     ):
         self.model = model
         self.fused = supports_fused_f16(model)

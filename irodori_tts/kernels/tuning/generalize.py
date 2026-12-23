@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 
-from .profile import _validate
+from .profile import _validate, uses_atomics
 
 # Keep the weight geometry, arithmetic mode and layout in separate groups.
 # Batch changes the number of independent decoder rows, not their strides.
@@ -99,9 +99,30 @@ def _generalize(op, rules):
     return output
 
 
+def _gemms(rules):
+    # An atomic winner and its deterministic alternative cover the same shape.
+    # Interpolate both against the same neighbors so their boundaries agree.
+    def atomic(rule):
+        return uses_atomics(rule["backend"], rule["param"])
+
+    def shape(rule):
+        return tuple(rule["when"][k] for k in ("dtype", "m", "n", "k", "fp16_accum"))
+
+    paired = {shape(r) for r in rules if atomic(r)} & {shape(r) for r in rules if not atomic(r)}
+    if not paired:
+        return _generalize("gemm", rules)
+    unrestricted = [r for r in rules if atomic(r) or shape(r) not in paired]
+    fixed = [r for r in rules if not atomic(r) or shape(r) not in paired]
+    overrides = [r for r in _generalize("gemm", unrestricted) if atomic(r)]
+    return overrides + _generalize("gemm", fixed)
+
+
 def generalize(profile):
     """Build ranges from an exact export without changing the measurements."""
     return {
         **profile,
-        "rules": {op: _generalize(op, rules) for op, rules in profile["rules"].items()},
+        "rules": {
+            op: _gemms(rules) if op == "gemm" else _generalize(op, rules)
+            for op, rules in profile["rules"].items()
+        },
     }

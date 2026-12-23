@@ -110,7 +110,7 @@ class GradioAppTests(unittest.TestCase):
         args = gradio_app.build_parser().parse_args([])
         self.assertEqual(args.checkpoint, gradio_app.DEFAULT_HF_CHECKPOINT)
         self.assertTrue(args.model_fp16_accum)
-        self.assertFalse(args.model_deterministic)
+        self.assertTrue(args.model_deterministic)
         self.assertFalse(args.decoder_fp16_accum)
         self.assertEqual((args.server_name, args.share), ("127.0.0.1", False))
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
@@ -124,7 +124,7 @@ class GradioAppTests(unittest.TestCase):
             "--codec-precision",
             "bf16",
             "--no-model-fp16-accum",
-            "--model-deterministic",
+            "--no-model-deterministic",
             "--decoder-fp16-accum",
         ]
         with (
@@ -136,7 +136,7 @@ class GradioAppTests(unittest.TestCase):
         self.assertEqual(options["model_precision"], "fp16")
         self.assertEqual(options["codec_precision"], "bf16")
         self.assertFalse(options["model_fp16_accum"])
-        self.assertTrue(options["model_deterministic"])
+        self.assertFalse(options["model_deterministic"])
         self.assertTrue(options["decoder_fp16_accum"])
 
     def test_fp16_selection_tracks_component_device_support(self):
@@ -184,7 +184,7 @@ class GradioAppTests(unittest.TestCase):
                 codec_device="cpu",
                 codec_repo="weights.pth",
                 model_fp16_accum=False,
-                model_deterministic=True,
+                model_deterministic=False,
                 decoder_fp16_accum=True,
                 codec_deterministic_decode=False,
                 split_rare_tokens=True,
@@ -200,7 +200,7 @@ class GradioAppTests(unittest.TestCase):
                 model_device="cpu",
                 codec_repo="weights.pth",
                 model_fp16_accum=False,
-                model_deterministic=True,
+                model_deterministic=False,
                 decoder_fp16_accum=True,
                 codec_device="cpu",
                 codec_deterministic_decode=False,

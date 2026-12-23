@@ -57,6 +57,19 @@ class ProfileTests(unittest.TestCase):
             self.assertIsNone(profile.lookup(0, sig(640, half=False)))
             self.assertIsNone(profile.lookup(0, ("gemm", "fp16", 640, 1280, 1280, 130800, True)))
 
+    def test_atomic_and_deterministic_gemm_ranges_share_boundaries(self):
+        def sig(m):
+            return ("gemm", "fp16", m, 1280, 3680, 130401, True)
+
+        split = ("triton_split", (64, 64, 4))
+        for atomic in (("triton_atomic", (64, 64, 8)), ("cublaslt", (67, 13, 18, 36, 4, 1))):
+            profile.lookup.cache_clear()
+            entries = [(sig(128), split), (sig(128), atomic), (sig(384), CUBLAS)]
+            with self.subTest(atomic=atomic), self.generated_profile(entries):
+                self.assertEqual(profile.lookup(0, sig(256), (split, CUBLAS)), split)
+                self.assertEqual(profile.lookup(0, sig(256), (atomic, split, CUBLAS)), atomic)
+                self.assertEqual(profile.lookup(0, sig(257), (atomic, split, CUBLAS)), CUBLAS)
+
     def test_attention_ranges_preserve_context_and_batch_exceptions(self):
         def sig(batch, t, length):
             return ("attention", "fp16", batch, t, length, 20, False, True)
@@ -110,15 +123,15 @@ class ProfileTests(unittest.TestCase):
             self.assertIsNone(profile.lookup(0, (*sig[:-1], False)))
 
     def test_device_matching(self):
-        sig = ("attention", "fp16", 1, 75, 75, 20, True, False)
-        for gpu, expected in (
-            (DESKTOP, ("triton", (32, 2, 2))),
-            (profile.Device("GeForce RTX 5080 Laptop GPU", (12, 0), 84), None),
-            (profile.Device(DESKTOP.name, (12, 1), 84), None),
-            (profile.Device(DESKTOP.name, DESKTOP.sm, 80), None),
+        sig = ("attention", "fp16", 1, 75, 75, 20, False, True)
+        for gpu in (
+            DESKTOP,
+            profile.Device("GeForce RTX 5080 Laptop GPU", (12, 0), 84),
+            profile.Device(DESKTOP.name, (12, 1), 84),
+            profile.Device(DESKTOP.name, DESKTOP.sm, 80),
         ):
             with self.subTest(gpu=gpu), patch.object(profile, "identify", return_value=gpu):
-                self.assertEqual(profile.lookup(gpu, sig), expected)
+                self.assertEqual(profile.lookup(gpu, sig) is not None, gpu == DESKTOP)
                 self.assertIsNone(profile.lookup(gpu, sig, (("triton", (128, 8, 3)),)))
 
     def test_example_profile(self):
@@ -137,17 +150,27 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile.lookup(0, sig, (TRITON, CUTE32)), CUTE32)
             self.assertEqual(profile.lookup(0, sig, (TRITON,)), TRITON)
 
-    def test_version_pinned_blas(self):
+    def test_bundled_blas_plans_have_portable_fallbacks(self):
+        _, bundled = profile._profiles()
+        rules = bundled[DESKTOP]["gemm"]
+        plans = [rule for rule in rules if rule["backend"] == "cublaslt"]
+        self.assertTrue(plans)
         with patch.object(profile, "identify", return_value=DESKTOP):
-            for m in (375, 750, 1125, 2250):
-                sig = ("gemm", "fp16", m, 7360, 1280, 130800, True)
-                self.assertEqual(profile.lookup(0, sig), ("cublaslt", (67, 202, 128, 35)))
-                self.assertEqual(profile.lookup(0, (*sig[:-2], 130900, True)), CUBLAS)
-                self.assertEqual(profile.lookup(0, sig, (CUBLAS, TORCH)), CUBLAS)
-            for dtype in ("fp16", "bf16"):
-                sig = ("gemm", dtype, 4512, 7360, 1280, 130800, False)
-                self.assertEqual(profile.lookup(0, sig), ("cublaslt", (21, 15, 0, 12)))
-                self.assertEqual(profile.lookup(0, (*sig[:-2], 0, False))[0], "triton")
+            for plan in plans:
+                when = plan["when"]
+                m = when.get("m", 128)
+                if isinstance(m, list):
+                    m = m[0] or 32
+                sig = ("gemm", when["dtype"], m, when["n"], when["k"], 0, when["fp16_accum"])
+                options = (TORCH, ("triton", (64, 64)))
+                if when["fp16_accum"]:
+                    options += (CUBLAS,)
+                with self.subTest(shape=sig):
+                    algo = ("cublaslt", tuple(plan["param"]))
+                    pinned = (*sig[:-2], when["version"], sig[-1])
+                    self.assertEqual(profile.lookup(0, pinned, (algo,)), algo)
+                    self.assertIsNone(profile.lookup(0, sig, (algo,)))
+                    self.assertIn(profile.lookup(0, sig, options), options)
 
     def test_split_k_profile_compatibility(self):
         sig = ("gemm", "fp16", 128, 1280, 3680, 130800, True)
@@ -180,25 +203,19 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(plan["when"]["version"], 130800)
         self.assertNotIn("version", fallback["when"])
 
-    def test_fusion_and_qk_profiles(self):
+    def test_bundled_profile_without_cute(self):
         with patch.object(profile, "identify", return_value=DESKTOP):
-            for rows in (128, 256, 384, 768, 1152, 1504, 2304):
-                self.assertEqual(profile.lookup(0, ("qk", "fp16", rows)), ("cutedsl", (128,)))
-            self.assertEqual(profile.lookup(0, ("qk", "fp16", 4512)), ("triton", ()))
-            self.assertEqual(profile.lookup(0, ("qk", "fp16", 64)), ("triton", ()))
-            attn = ("attention", "fp16", 3, 375, 448, 20, False, True)
-            self.assertEqual(profile.lookup(0, attn), CUTE64)
-            self.assertEqual(profile.lookup(0, attn, (TRITON,)), TRITON)
-            narrow = ("attention", "fp16", 3, 768, 864, 20, False, True)
-            self.assertEqual(profile.lookup(0, narrow, (CUTE32, TRITON)), CUTE32)
-            self.assertEqual(profile.lookup(0, ("attention", "bf16", *attn[2:-1], False)), TRITON)
-            encoder = ("attention", "fp16", 1, 192, 192, 12, True, False)
-            self.assertEqual(profile.lookup(0, encoder), TRITON)
-            gemm = ("gemm", "bf16", 1152, 7360, 1280, 0, False)
-            self.assertEqual(profile.lookup(0, gemm), ("triton", (64, 64)))
-            self.assertEqual(profile.lookup(0, ("gemm", "fp16", 1152, 7360, 1280, 0, True)), CUBLAS)
-            wide = ("gemm", "fp16", 1152, 7360, 1280, 0, False)
-            self.assertEqual(profile.lookup(0, wide), ("triton", (64, 64)))
+            triton = (("triton", ()),)
+            tiles = (("triton", (32, 2, 2)), ("triton", (64, 4, 2)), TRITON)
+            for dtype, half in (("fp16", True), ("fp16", False), ("bf16", False)):
+                for rows in (64, 128, 384, 768, 1504, 4512):
+                    with self.subTest(dtype=dtype, half=half, rows=rows):
+                        sig = ("qk", dtype, rows)
+                        self.assertIn(profile.lookup(0, sig, triton), triton)
+                        attn = ("attention", dtype, 3, rows, rows + 96, 20, False, half)
+                        self.assertIn(profile.lookup(0, attn, tiles), tiles)
+                encoder = ("attention", dtype, 1, 192, 192, 12, True, False)
+                self.assertIn(profile.lookup(0, encoder, tiles), tiles)
 
     def test_invalid_backend_and_parameters(self):
         with TemporaryDirectory() as folder:

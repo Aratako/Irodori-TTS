@@ -8,6 +8,8 @@ from pathlib import Path
 
 import torch
 
+from ..blas import inplace_reduction
+
 SCHEMA = 1
 FIELDS = {
     "gemm": "dtype m n k version fp16_accum",
@@ -57,6 +59,10 @@ class Device:
 def identify(device):
     p = torch.cuda.get_device_properties(device)
     return Device(p.name.removeprefix("NVIDIA "), (p.major, p.minor), p.multi_processor_count)
+
+
+def uses_atomics(backend, param):
+    return backend == "triton_atomic" or (backend == "cublaslt" and inplace_reduction(param))
 
 
 def dimensions(signature):

@@ -614,10 +614,11 @@ before bundled ones. For a new GPU, the [quick and full sweeps](tuning.md#adding
 generate rules for neighboring lengths without loading weights. Use `auto`
 or `off` when running with an exported profile.
 
-By default, the projection tuner can use non-deterministic kernels, so
-the same seed can produce different waveforms. Enable **Deterministic
-model inference** in Gradio or pass `--model-deterministic` to exclude
-these reductions.
+**Deterministic model inference** is enabled by default. It excludes
+atomic split-K reductions from fused DiT projections. To allow these
+potentially faster kernels, clear the checkbox in Gradio or pass
+`--no-model-deterministic`. Repeated runs with the same seed can then
+produce different waveforms.
 
 ## Fast decoder
 

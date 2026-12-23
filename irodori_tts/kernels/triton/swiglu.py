@@ -32,7 +32,7 @@ def _swiglu(
 ):
     p = tl.program_id(0)
     mt = tl.cdiv(M, 128)
-    nt: tl.constexpr = tl.cdiv(7360, BN)
+    nt: tl.constexpr = (7360 + BN - 1) // BN
     if GROUP == 0:
         i = p % mt
         j = p // mt

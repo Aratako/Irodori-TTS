@@ -66,7 +66,7 @@ class InferCliTests(unittest.TestCase):
         self.assertTrue(request.mf_cuda_graph)
         self.assertTrue(request.split_long_text)
         self.assertIs(key.split_rare_tokens, False)
-        self.assertFalse(key.model_deterministic)
+        self.assertTrue(key.model_deterministic)
         defaults = SamplingRequest(text="hi")
         for name in (
             "t_schedule_mode",
@@ -161,7 +161,7 @@ class InferCliTests(unittest.TestCase):
             "--codec-precision",
             "bf16",
             "--no-codec-deterministic-decode",
-            "--model-deterministic",
+            "--no-model-deterministic",
         )
         self.assertEqual(request.text, "hi")
         self.assertEqual(request.voice_caption, "low")
@@ -175,7 +175,7 @@ class InferCliTests(unittest.TestCase):
         self.assertIsNone(request.speaker_kv_min_t)
         self.assertEqual(key.codec_precision, "bf16")
         self.assertIs(key.codec_deterministic_decode, False)
-        self.assertIs(key.model_deterministic, True)
+        self.assertIs(key.model_deterministic, False)
         self.assertEqual(key.checkpoint[-12:], ".safetensors")
 
     def test_fp16_components_are_independent(self):

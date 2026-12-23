@@ -49,6 +49,10 @@ The sweeps exercise shared context K/V with two key lengths to test both
 32- and 64-token alignment. Hopper and datacenter Blackwell use the FlashAttention
 path, so the sweeps skip the fused model kernels there and tune the codec.
 
+When an atomic split-K kernel wins a projection, both sweeps also measure
+that shape with atomics disabled. The profile uses the fastest eligible plan
+by default and retains the atomic winner for `--no-model-deterministic`.
+
 Both commands bypass installed profiles, reuse compatible SQLite measurements
 and time missing candidates. An interrupted sweep can reuse completed measurements
 on the next run. Only the selected workload is exported. Set
@@ -277,7 +281,7 @@ Compare `median_ms` and `peak_MiB` per duration. Repeat if the gain is within
 the variation between baseline runs. For a known request mix, weight latency
 changes by request frequency and check individual regressions. Compare with
 the bundled profile too, if present, by unsetting `IRODORI_TUNING_DIR`.
-Repeat with `--model-deterministic` and check fallback choices without
+Repeat with `--no-model-deterministic` and check fallback choices without
 optional backends.
 
 The benchmark saves raw waveforms at seed 42. Check for nonfinite samples,
@@ -376,10 +380,10 @@ The tuner times consecutive projections per CUDA graph replay, including
 any initialization and reduction. For small GEMMs it rotates through
 copies of the weight to simulate consecutive DiT layers. These temporary
 copies use at most 128 MiB and are skipped when free memory is low.
-Pass `--model-deterministic` to `infer.py` or `profile_inference.py` to exclude
-`triton_atomic` and in-place cuBLASLt split-K plans from tuning and
-profile lookup. Enabling PyTorch deterministic
-algorithms before graph capture applies the same filter. A fixed reduction
+By default, `infer.py` and `profile_inference.py` exclude `triton_atomic` and
+in-place cuBLASLt split-K plans from tuning and profile lookup. Pass
+`--no-model-deterministic` to allow them. Enabling PyTorch deterministic
+algorithms before graph capture always excludes them. A fixed reduction
 order can still produce different rounding from an unsplit GEMM.
 
 ## DiT query, key, value and attention gate

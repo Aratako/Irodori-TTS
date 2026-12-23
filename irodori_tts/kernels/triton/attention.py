@@ -114,7 +114,8 @@ def _attention(
         n = start + tl.arange(0, N)
         if Context is not None:
             base = tl.where(n < T, batch * T, context_base)
-            rows = ((base + n) * D)[:, None]
+            # Shared K/V spans every layer, so element offsets can exceed int32.
+            rows = ((base + n).to(tl.int64) * D)[:, None]
         else:
             rows = (batch * L + n[:, None]) * D
         off = rows + d[None, :]

@@ -120,6 +120,10 @@ def _attribute(dll, algo, key):
     return None if status else value.value
 
 
+def inplace_reduction(param):
+    return len(param) == 6 and param[-1] == _INPLACE
+
+
 class LtProblem(NamedTuple):
     """A profiled algorithm can be valid even if the heuristic omits it."""
 
@@ -135,7 +139,7 @@ class LtProblem(NamedTuple):
         backend, param = choice
         if backend != "cublaslt":
             return False
-        if len(param) == 6 and param[-1] == _INPLACE and not self.allow_atomics:
+        if not self.allow_atomics and inplace_reduction(param):
             return False
         return _plan(*self[:-1], param) is not None
 
