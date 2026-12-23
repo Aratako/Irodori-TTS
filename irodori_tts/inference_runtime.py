@@ -772,11 +772,14 @@ class InferenceRuntime:
         # Keep the collated transcript on the host for tag parsing before uploading it.
         req = plan.req
         text = batch["text_ids"], batch["text_mask"]
+        # Before PyTorch 2.13, MPS can still be reading the host tensor when replacing
+        # its batch entry frees the storage (pytorch/pytorch#139550).
+        non_blocking = self.model_device.type != "mps"
         for name, value in batch.items():
             batch[name] = value.to(
                 device=self.model_device,
                 dtype=self._model_dtype if value.is_floating_point() else value.dtype,
-                non_blocking=True,
+                non_blocking=non_blocking,
             )
         # The batch compatibility key requires identical condition availability across rows.
         graphs = self._graphs_for(req)
