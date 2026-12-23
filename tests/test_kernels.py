@@ -484,6 +484,46 @@ class KernelTests(unittest.TestCase):
             f16.half_linear(x, w, fp16_accum=False)
             f16.attention(q, k, v, mask, combined, packed_mask=packed, fp16_accum=False)
 
+    @torch.inference_mode()
+    def test_shared_context_matches_expanded_cfg_rows(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+        from irodori_tts.velocity_ops import FusedOps
+
+        # Two original rows, two mask-only copies, and one distinct tag-drop row.
+        # A 64-key tile crosses from target into context at position 96.
+        b, t, width = 5, 96, 75
+        q = self.rand(b, t, 20, 64)
+        gate = self.rand(b, t, 1280)
+        valid = self.rand(b, t + width) > -1
+        valid[0, :t] = True
+        valid[2, t:] = False
+        start = torch.zeros(b, dtype=torch.long, device="cuda")
+        sources = self.rand(2, 3, width, 2, 20, 64)
+        ops = FusedOps(
+            start, valid[:, :t], valid, *sources, 2, 1, fp16_accum=True, deterministic=True
+        )
+        self.assertEqual(ops.kv[0].size(0), b * t + 2 * 3 * (192 - t))
+        index = torch.tensor([0, 1, 0, 1, 2], device="cuda")
+        for layer, layout in enumerate(ops.layouts):
+            expanded = []
+            for dst, src in zip(ops.target, sources, strict=True):
+                dst.copy_(self.rand(*q.shape))
+                context = F.pad(src[index, :, layer], (0, 0, 0, 0, 0, 192 - t - width))
+                expanded.append(torch.cat((dst, context), 1))
+
+            def attend(kv, context=None):
+                return f16.attention(
+                    q, *kv, ops.valid, gate, packed_mask=ops.packed_mask, context=context
+                )
+
+            def run_all(x, signature, options, run):
+                return {choice: run(choice).clone() for choice in options}
+
+            with patch.object(f16, "dispatch", run_all):
+                expected = attend(expanded)
+                actual = attend(ops.kv, layout)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_gated_attention_partial_tiles_and_empty_mask(self):
         for width in (64, 192, 193, 224):
             with self.subTest(width=width):

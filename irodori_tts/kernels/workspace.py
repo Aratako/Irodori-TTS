@@ -1,6 +1,16 @@
 """Temporary storage shared by the CUDA inference kernels."""
 
 import math
+from typing import NamedTuple
+
+
+class ContextLayout(NamedTuple):
+    """Map a logical attention row to the layer's context in the K/V workspace."""
+
+    length: int  # Padded target and context tokens per logical row.
+    base: int  # First context token for this layer.
+    rows: int  # Mask-only branches repeat this many rows.
+    tag_start: int  # Subsequent rows have distinct tag-drop states.
 
 
 def empty_workspace(like, shape, *, max_elements):

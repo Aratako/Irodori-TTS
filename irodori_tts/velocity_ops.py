@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 
 from .kernels.flash import prefer_flash_attention
-from .kernels.workspace import empty_workspace
+from .kernels.workspace import ContextLayout, empty_workspace
 
 
 def velocity(model, x, mask, modulation, projections, ops):
@@ -99,7 +99,7 @@ def supports_fused_f16(model):
 
 
 class FusedOps:
-    """Contiguous target and context K/V with fused gating and tuned projections."""
+    """Share context across mask-only CFG branches and target storage across layers."""
 
     def __init__(self, start, mask, valid, keys, values, rows, tags, *, fp16_accum, deterministic):
         from .kernels.f16_dispatcher import prepare_key_mask
@@ -111,21 +111,22 @@ class FusedOps:
         self.valid = F.pad(valid, (0, -valid.size(1) % 32))
         self.packed_mask = prepare_key_mask(self.valid, keys.dtype)
         length = self.valid.size(1)
-        layers, heads, dim = keys.shape[2:]
-        # The graph pool recycles these buffers across phases and length buckets.
-        # Large batches concatenate one layer at a time to limit target storage.
-        self.buffered = 2 * layers * b * t * heads * dim * keys.element_size() <= 384 * 2**20
-        offset = t if self.buffered else 0
-        shape = (2, layers, b, length - t + offset, heads, dim)
-        max_elements = 512 * 2**20 // keys.element_size()
-        self.kv = empty_workspace(keys, shape, max_elements=max_elements).zero_()
-        for dst, src in zip(self.kv, (keys, values), strict=True):
-            context = dst[:, :, offset : offset + src.size(1)]
-            src = src.movedim(2, 0)
-            for first in range(0, b - tags, rows):
-                context[:, first : first + rows].copy_(src[:, :rows])
-            if tags:
-                context[:, -tags:].copy_(src[:, -tags:])
+        unique, width, layers, heads, dim = keys.shape
+        assert unique == rows + tags and (b - tags) % rows == 0
+        # Each K/V array starts with one layer's target rows. The remaining
+        # tokens hold the projected context for every layer in layer-major order.
+        layer_stride = unique * (length - t)
+        shape = (2, b * t + layers * layer_stride, heads, dim)
+        kv = empty_workspace(keys, shape, max_elements=(512 << 20) // keys.element_size())
+        self.kv = kv.unbind()
+        self.target = kv[:, : b * t].view(2, b, t, heads, dim).unbind()
+        context = kv[:, b * t :].view(2, layers, unique, length - t, heads, dim)
+        for dst, src in zip(context, (keys, values), strict=True):
+            dst[:, :, :width].copy_(src.movedim(2, 0))
+        context[:, :, :, width:].zero_()
+        self.layouts = [
+            ContextLayout(length, b * t + i * layer_stride, rows, b - tags) for i in range(layers)
+        ]
 
     @staticmethod
     def inputs(x):
@@ -152,23 +153,23 @@ class FusedOps:
     def attention(self, i, attn, h, qkvg):
         from .kernels import f16_dispatcher as f16
 
-        kv = self.kv[:, i].unbind()
-        q, k, combined = f16.qkvg(
+        q, _, combined = f16.qkvg(
             h,
             qkvg,
             attn,
             self.start,
-            kv if self.buffered else None,
+            self.target,
             fp16_accum=self.fp16_accum,
             deterministic=self.deterministic,
         )
-        if self.buffered:
-            v = kv[1]
-        else:
-            k = torch.cat((k, kv[0]), 1)
-            v = torch.cat((combined[..., 2560:3840].view_as(q), kv[1]), 1)
         y = f16.attention(
-            q, k, v, self.valid, combined, packed_mask=self.packed_mask, fp16_accum=self.fp16_accum
+            q,
+            *self.kv,
+            self.valid,
+            combined,
+            packed_mask=self.packed_mask,
+            context=self.layouts[i],
+            fp16_accum=self.fp16_accum,
         )
         return f16.half_linear(
             y, attn.wo.weight, fp16_accum=self.fp16_accum, deterministic=self.deterministic

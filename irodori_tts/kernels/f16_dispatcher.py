@@ -282,9 +282,11 @@ def latent_attention(combined, attn, factors, mask):
     return attention(q, k, v, mask, combined, encoder=True)
 
 
-def attention(q, k, v, mask, combined, *, packed_mask=None, encoder=False, fp16_accum=True):
+def attention(
+    q, k, v, mask, combined, *, packed_mask=None, encoder=False, fp16_accum=True, context=None
+):
     b, t, heads, dim = q.shape
-    length = k.size(1)
+    length = k.size(1) if context is None else context.length
     fp16_accum = fp16_accum and not encoder and q.dtype == torch.float16
     options = (("triton", (32, 2, 2)), ("triton", (64, 4, 2)), ("triton", (64, 4, 3)))
     if (
@@ -315,7 +317,7 @@ def attention(q, k, v, mask, combined, *, packed_mask=None, encoder=False, fp16_
             use_bits = packed_mask is not None and (n == 32 or q.dtype == torch.bfloat16)
             keys = packed_mask if use_bits else mask
             return cute_attention.attention(
-                q, k, v, keys, combined, n=n, y=y, fp16_accum=fp16_accum
+                q, k, v, keys, combined, n=n, y=y, fp16_accum=fp16_accum, context=context
             )
         keys = mask if packed_mask is None else packed_mask
         return triton_attention.gated_attention(
@@ -328,6 +330,7 @@ def attention(q, k, v, mask, combined, *, packed_mask=None, encoder=False, fp16_
             param,
             encoder=encoder,
             fp16_accum=fp16_accum,
+            context=context,
         )
 
     return dispatch(q, ("attention", b, t, length, heads, encoder, fp16_accum), options, run)

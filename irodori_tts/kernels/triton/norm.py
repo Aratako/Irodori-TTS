@@ -266,7 +266,7 @@ def norm_rope(q, k, attention, cos, sin, v=None, keys=None, values=None, *, out_
 
 
 def qk(x, attn, start, kv=None):
-    """Write contiguous queries and place target keys before each row's context."""
+    """Write contiguous queries and fill the target slots of the K/V destination."""
     b, t, _ = x.shape
     q = x.new_empty(b, t, attn.heads, attn.head_dim)
     k, v = (torch.empty_like(q), None) if kv is None else kv

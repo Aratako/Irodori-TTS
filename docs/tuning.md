@@ -152,13 +152,11 @@ order can still produce different rounding from an unsplit GEMM.
 
 ## DiT query, key, value and attention gate
 
-The `qkvg` rules select a projection for v5 Small when the graph has room
-for the target keys and values in its cache. Match on `dtype`, `m` (batch
+The `qkvg` rules select a projection for v5 Small. Match on `dtype`, `m` (batch
 size times padded frame count) and `fp16_accum`.
 
 The `gemm` backend takes no parameters. It runs the selected projection
-and then the selected `qk` normalization and rotary kernel. This path also
-handles graphs that concatenate each layer's keys and values separately.
+and then the selected `qk` normalization and rotary kernel.
 
 The `triton` and `triton_tma` backends normalize each 64-channel head,
 rotate the first ten heads of Q and K, and write the target K/V slots

@@ -10,7 +10,7 @@ from cutlass.memory import SmemAllocator
 from . import element_type
 
 
-def build(warps, n, dtype, packed, major, fp16_accum, gate_width):
+def build(warps, n, dtype, packed, major, fp16_accum, gate_width, shared_context):
     gate_stride = gate_width // 8
     split = packed and dtype == c.Float16
     accumulator = dtype if fp16_accum and dtype == c.Float16 else c.Float32
@@ -21,13 +21,17 @@ def build(warps, n, dtype, packed, major, fp16_accum, gate_width):
     stages = 1 if stagger else 2
 
     @cute.jit
-    def prefetch(k, sk, tid, batch, head, length, start, v=None, sv=None):
+    def prefetch(k, sk, tid, target, head, t, context, start, v=None, sv=None):
         op = cute.make_copy_atom(cute.nvgpu.cpasync.CopyG2SOp(), dtype, num_bits_per_copy=128)
         for j in c.range_constexpr(n * 8 // (warps * 32)):
             vec = tid + j * warps * 32
             row = vec // 8
             col = (vec % 8) ^ (row % 8)
-            src = (batch * length + start + row) * 160 + head * 8 + vec % 8
+            # A 64-key tile can straddle the 32-aligned target/context boundary.
+            origin = target
+            if c.const_expr(shared_context):
+                origin = target if start + row < t else context
+            src = (origin + start + row) * 160 + head * 8 + vec % 8
             dst = (row * 8 + col) * 8
             cute.copy(
                 op,
@@ -52,12 +56,21 @@ def build(warps, n, dtype, packed, major, fp16_accum, gate_width):
         y: cute.Tensor,
         t: c.Int32,
         length: c.Int32,
+        ctx_base: c.Int32,
+        rows: c.Int32,
+        tag_start: c.Int32,
         mma: cute.TiledMma,
     ):
         tid, _, _ = cute.arch.thread_idx()
         bid, pid, _ = cute.arch.block_idx()
         batch = pid // 20
         head = pid % 20
+        target = batch * length
+        context = ctx_base
+        if c.const_expr(shared_context):
+            target = batch * t
+            ctx_row = batch % rows if batch < tag_start else rows + batch - tag_start
+            context = ctx_base + ctx_row * (length - t) - t
         lane = tid % 32
         warp = tid // 32
         pair = (lane % 4) * 2
@@ -105,9 +118,9 @@ def build(warps, n, dtype, packed, major, fp16_accum, gate_width):
             kregs = kt.retile(kb)
             vregs = vt.retile(vb)
             if c.const_expr(stagger):
-                prefetch(k, sk, tid, batch, head, length, 0)
+                prefetch(k, sk, tid, target, head, t, context, 0)
             else:
-                prefetch(k, sk, tid, batch, head, length, 0, v, sv)
+                prefetch(k, sk, tid, target, head, t, context, 0, v, sv)
             for j in c.range_constexpr(4):
                 r = j * 4 + lane // 8
                 row = base + r
@@ -143,7 +156,7 @@ def build(warps, n, dtype, packed, major, fp16_accum, gate_width):
                     cute.arch.sync_threads()
                     if c.const_expr(stagger):
                         dk, dv = ks, vs
-                        prefetch(v, sv, tid, batch, head, length, start)
+                        prefetch(v, sv, tid, target, head, t, context, start)
                     else:
                         offset = (block % 2) * n * 64
                         dk = cute.make_tensor((sk.iterator + offset).align(128), ks.layout)
@@ -152,7 +165,7 @@ def build(warps, n, dtype, packed, major, fp16_accum, gate_width):
                             other = n * 64 - offset
                             next_k = cute.make_tensor((sk.iterator + other).align(128), layout)
                             next_v = cute.make_tensor((sv.iterator + other).align(128), layout)
-                            prefetch(k, next_k, tid, batch, head, length, start + n, v, next_v)
+                            prefetch(k, next_k, tid, target, head, t, context, start + n, v, next_v)
                     cute.copy(kcopy, kt.partition_S(dk), kregs)
                     scores.fill(0.0)
                     cute.gemm(mma, scores, qa, kb, scores)
@@ -179,7 +192,7 @@ def build(warps, n, dtype, packed, major, fp16_accum, gate_width):
                         cute.arch.cp_async_wait_group(0)
                         cute.arch.sync_threads()
                         if start + n < length:
-                            prefetch(k, sk, tid, batch, head, length, start + n)
+                            prefetch(k, sk, tid, target, head, t, context, start + n)
                     for r in c.range_constexpr(2):
                         values = cute.make_rmem_tensor((n // 4,), c.Float32)
                         for j in c.range_constexpr(n // 8):
@@ -274,11 +287,14 @@ def build(warps, n, dtype, packed, major, fp16_accum, gate_width):
         b: c.Int32,
         t: c.Int32,
         length: c.Int32,
+        ctx_base: c.Int32,
+        rows: c.Int32,
+        tag_start: c.Int32,
         stream,
     ):
         op = cute.nvgpu.warp.MmaF16BF16Op(dtype, accumulator, (16, 8, 16))
         mma = cute.make_tiled_mma(op)
-        kernel(q, k, v, mask, gate, y, t, length, mma).launch(
+        kernel(q, k, v, mask, gate, y, t, length, ctx_base, rows, tag_start, mma).launch(
             grid=[cute.ceil_div(t, 16 * warps), b * 20, 1], block=[warps * 32, 1, 1], stream=stream
         )
 
@@ -286,7 +302,7 @@ def build(warps, n, dtype, packed, major, fp16_accum, gate_width):
 
 
 @cache
-def compiled(device, torch_dtype, warps, n, packed, fp16_accum, gate_width):
+def compiled(device, torch_dtype, warps, n, packed, fp16_accum, gate_width, shared_context):
     dtype = element_type(torch_dtype)
 
     def fake(dtype=dtype):
@@ -303,6 +319,7 @@ def compiled(device, torch_dtype, warps, n, packed, fp16_accum, gate_width):
                 torch.cuda.get_device_capability(device)[0],
                 fp16_accum,
                 gate_width,
+                shared_context,
             ),
             fake(),
             fake(),
@@ -313,14 +330,17 @@ def compiled(device, torch_dtype, warps, n, packed, fp16_accum, gate_width):
             c.Int32(0),
             c.Int32(0),
             c.Int32(0),
+            c.Int32(0),
+            c.Int32(0),
+            c.Int32(0),
             stream,
             options="--enable-tvm-ffi",
         )
 
 
-def attention(q, k, v, mask, x, warps=4, n=32, *, y=None, fp16_accum=True):
+def attention(q, k, v, mask, x, warps=4, n=32, *, y=None, fp16_accum=True, context=None):
     b, t, heads, d = q.shape
-    length = k.size(1)
+    length, base, rows, tag_start = context if context is not None else (k.size(1), 0, 1, 0)
     assert warps in (1, 2, 4) and n in (16, 32, 64) and length > 0
     assert (heads, d) == (20, 64) and length % n == 0 and x.shape in ((b, t, 5120), (b, t, 1280))
     packed = mask.dtype == torch.int32
@@ -332,7 +352,7 @@ def attention(q, k, v, mask, x, warps=4, n=32, *, y=None, fp16_accum=True):
         mask = mask.view(torch.uint8)
     if y is None:
         y = x.new_empty(b, t, 1280)
-    compiled(x.device, x.dtype, warps, n, packed, fp16_accum, x.size(-1))(
+    compiled(x.device, x.dtype, warps, n, packed, fp16_accum, x.size(-1), context is not None)(
         q.view(-1),
         k.view(-1),
         v.view(-1),
@@ -342,5 +362,8 @@ def attention(q, k, v, mask, x, warps=4, n=32, *, y=None, fp16_accum=True):
         b,
         t,
         length,
+        base,
+        rows,
+        tag_start,
     )
     return y

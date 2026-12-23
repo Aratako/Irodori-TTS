@@ -51,7 +51,7 @@ def _project(
             w = tl.load(W + col[:, None] * 1280 + k[None, :])
         acc = tl.dot(a, tl.trans(w), acc, out_dtype=DT)
     raw = acc.to(Q.dtype.element_ty)
-    # Each sequence has context slots following its target frames.
+    # Length is the row stride of the target K/V destination in tokens.
     dest = (r + r // T * (L - T)) * 1280
     if j < 2560:
         src = tl.where(j < 1280, WQ, WK)

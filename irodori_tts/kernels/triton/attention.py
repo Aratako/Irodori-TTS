@@ -75,14 +75,18 @@ def latent_qkv(combined, attn, factors):
 
 
 @triton.jit
-def _attention_values(
+def _attention(
     Q,
     K,
     V,
     Mask,
     Gate,
+    Y,
     T,
     L,
+    Context,
+    Rows,
+    TagStart,
     M: tl.constexpr,
     N: tl.constexpr,
     ALIGNED: tl.constexpr,
@@ -99,12 +103,20 @@ def _attention_values(
     m = tl.program_id(0) * M + tl.arange(0, M)
     qoff = (batch * T + m[:, None]) * D + d[None, :]
     q = tl.load(Q + qoff, m[:, None] < T, 0.0)
+    if Context is not None:
+        # The trailing tag-drop rows have their own projected text states.
+        row = tl.where(batch < TagStart, batch % Rows, Rows + batch - TagStart)
+        context_base = Context + row * (L - T) - T
     top = tl.full((M,), -1.0e30, tl.float32)
     denom = tl.zeros((M,), tl.float32)
     acc = tl.zeros((M, 64), tl.float32)
     for start in range(0, L, N):
         n = start + tl.arange(0, N)
-        rows = (batch * L + n[:, None]) * D
+        if Context is not None:
+            base = tl.where(n < T, batch * T, context_base)
+            rows = ((base + n) * D)[:, None]
+        else:
+            rows = (batch * L + n[:, None]) * D
         off = rows + d[None, :]
         voff = rows * 4 + d[None, :] if ENCODER else off
         if ALIGNED:
@@ -140,47 +152,22 @@ def _attention_values(
     gate = tl.load(Gate + (batch * T + m[:, None]) * GATE_STRIDE + d[None, :], m[:, None] < T, 0.0)
     y = (acc / tl.maximum(denom, 1.0)[:, None]).to(gate.dtype)
     y *= tl.sigmoid(gate.to(tl.float32)).to(gate.dtype)
-    return y
+    tl.store(Y + qoff, y, m[:, None] < T)
 
 
-@triton.jit
-def _attention(
-    Q,
-    K,
-    V,
-    Mask,
-    Gate,
-    Y,
-    T,
-    L,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    ALIGNED: tl.constexpr,
-    HEADS: tl.constexpr,
-    ENCODER: tl.constexpr,
-    FP16_ACCUM: tl.constexpr,
-    PREFIX: tl.constexpr,
-    GATE_STRIDE: tl.constexpr,
-):
-    y = _attention_values(
-        Q, K, V, Mask, Gate, T, L, M, N, ALIGNED, HEADS, ENCODER, FP16_ACCUM, PREFIX, GATE_STRIDE
-    )
-    m = tl.program_id(0) * M + tl.arange(0, M)
-    offset = (tl.program_id(1) // HEADS * T + m) * HEADS * 64
-    d = tl.program_id(1) % HEADS * 64 + tl.arange(0, 64)
-    tl.store(Y + offset[:, None] + d[None, :], y, m[:, None] < T)
-
-
-def gated_attention(q, k, v, mask, gate, y, config, *, encoder, fp16_accum):
+def gated_attention(q, k, v, mask, gate, y, config, *, encoder, fp16_accum, context=None):
     b, t, heads, size = q.shape
     d = heads * size
     assert size == 64 and q.is_contiguous() and k.is_contiguous() and mask.is_contiguous()
     assert v.stride(-3) == 4 * d if encoder else v.is_contiguous()
     assert gate.stride(-2) in (d, 4 * d) and gate.stride(-1) == 1
 
+    length, base, rows, tag_start = (
+        context if context is not None else (k.size(1), None, None, None)
+    )
     prefix = 0
     if mask.dtype == torch.int32:
-        prefix = mask.size(1) - triton.cdiv(k.size(1), 32)
+        prefix = mask.size(1) - triton.cdiv(length, 32)
         assert mask.size(0) == b and prefix in (0, 1)
 
     m, warps, stages = config
@@ -192,10 +179,13 @@ def gated_attention(q, k, v, mask, gate, y, config, *, encoder, fp16_accum):
         gate,
         y,
         t,
-        k.size(1),
+        length,
+        base,
+        rows,
+        tag_start,
         m,
         32,
-        k.size(1) % 32 == 0,
+        length % 32 == 0,
         heads,
         encoder,
         fp16_accum,
