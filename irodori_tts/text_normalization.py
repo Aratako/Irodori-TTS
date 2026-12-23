@@ -71,6 +71,15 @@ def split_long_text(text: str, duration_scale: float) -> list[str]:
         elif unit in "「『（(【":
             brackets += 1
             continue
+        elif (
+            unit in ('"', "'")
+            and match.start() > 0
+            and text[match.start() - 1].isspace()
+            and end < len(text)
+            and not text[end].isspace()
+        ):
+            # An opening quote after a break belongs to the following speech.
+            continue
         elif unit in "」』）)】\"'":
             brackets = max(0, brackets - 1)
         elif unit in "。!?…\n" or (unit == "." and text[end : end + 1].isspace()):

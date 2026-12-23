@@ -6,6 +6,13 @@ from irodori_tts.text_normalization import normalize_text, split_long_text
 
 
 class TextNormalizationTests(unittest.TestCase):
+    def test_split_keeps_opening_quotes_with_the_next_sentence(self):
+        for quote in ('"', "'"):
+            with self.subTest(quote=quote):
+                speech = f"{quote}I agree.{quote}"
+                self.assertEqual(split_long_text(f"He said. {speech}", 1), ["He said.", speech])
+        self.assertEqual(split_long_text('"I agree!" He said.', 1), ['"I agree!"', "He said."])
+
     def test_split_prefers_sentences_and_keeps_tags_and_quotes(self):
         parts = [
             "[calm, slow]今日は晴れ。",
