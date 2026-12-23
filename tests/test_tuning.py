@@ -13,6 +13,7 @@ from unittest.mock import patch
 import torch
 
 from irodori_tts.kernels.tuning import profile
+from irodori_tts.kernels.tuning.generalize import generalize
 
 TORCH = ("torch", ())
 CUBLAS = ("cublas", ())
@@ -26,6 +27,82 @@ class ProfileTests(unittest.TestCase):
     def tearDown(self):
         profile.lookup.cache_clear()
         profile._profiles.cache_clear()
+
+    @contextmanager
+    def generated_profile(self, entries):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "example.json"
+            doc = generalize(profile.document(DESKTOP, {}, entries))
+            path.write_text(json.dumps(doc))
+            profiles = profile.registry(path.parent)
+        with (
+            patch.object(profile, "identify", return_value=DESKTOP),
+            patch.object(profile, "_profiles", return_value=(profiles, {})),
+        ):
+            yield
+
+    def test_projection_ranges_and_compatibility(self):
+        def sig(m, version=130800, half=True):
+            return ("gemm", "fp16", m, 1280, 3680, version, half)
+
+        atomic = ("triton_atomic", (64, 64, 8))
+        lt = ("cublaslt", (67, 13, 18, 36))
+        with self.generated_profile([(sig(128), atomic), (sig(384), lt), (sig(768), lt)]):
+            self.assertEqual(profile.lookup(0, sig(256)), atomic)
+            self.assertEqual(profile.lookup(0, sig(257)), lt)
+            self.assertEqual(profile.lookup(0, sig(1504)), lt)
+            self.assertEqual(profile.lookup(0, sig(160), (TORCH, CUBLAS)), CUBLAS)
+            self.assertEqual(profile.lookup(0, sig(640, version=130900)), CUBLAS)
+            self.assertEqual(profile.lookup(0, sig(640), (TORCH,)), TORCH)
+            self.assertIsNone(profile.lookup(0, sig(640, half=False)))
+            self.assertIsNone(profile.lookup(0, ("gemm", "fp16", 640, 1280, 1280, 130800, True)))
+
+    def test_attention_ranges_preserve_context_and_batch_exceptions(self):
+        def sig(batch, t, length):
+            return ("attention", "fp16", batch, t, length, 20, False, True)
+
+        inputs = [
+            (sig(1, 128, 192), CUTE64),
+            (sig(1, 128, 224), CUTE32),
+            (sig(3, 128, 192), TRITON),
+        ]
+        with self.generated_profile(inputs):
+            for signature, winner in inputs:
+                self.assertEqual(profile.lookup(0, signature), winner)
+            self.assertEqual(profile.lookup(0, sig(1, 160, 288), (CUTE32, TRITON)), CUTE32)
+            self.assertEqual(profile.lookup(0, sig(3, 160, 256)), TRITON)
+            self.assertEqual(profile.lookup(0, sig(2, 160, 256), (TRITON,)), TRITON)
+            self.assertIsNone(
+                profile.lookup(0, ("attention", "fp16", 1, 160, 160, 12, True, False))
+            )
+
+    def test_decoder_generalizes_lengths_and_keeps_arithmetic_and_layout(self):
+        tile = ("triton", (128, 64, 32))
+        with self.generated_profile(
+            [
+                (("conv", "fp16", 1, 120000, 192, 3, False, False), tile),
+                (("snake", "fp16", 1500, 768, True), ("cutedsl", (64,))),
+            ]
+        ):
+            self.assertEqual(
+                profile.lookup(0, ("conv", "fp16", 2, 139200, 192, 3, False, False)), tile
+            )
+            for channels, dilation, pointwise, wide in (
+                (96, 3, False, False),
+                (192, 1, False, False),
+                (192, 3, True, False),
+                (192, 3, False, True),
+            ):
+                self.assertIsNone(
+                    profile.lookup(
+                        0, ("conv", "fp16", 1, 139200, channels, dilation, pointwise, wide)
+                    )
+                )
+            self.assertEqual(
+                profile.lookup(0, ("snake", "fp16", 1740, 768, True), (("triton", ()),)),
+                ("triton", ()),
+            )
+            self.assertIsNone(profile.lookup(0, ("snake", "bf16", 1740, 768, True)))
 
     def test_device_matching(self):
         sig = ("attention", "fp16", 1, 75, 75, 20, True, False)
@@ -244,6 +321,36 @@ class TuningTests(unittest.TestCase):
 
     def run_kernel(self, options=(TORCH, CUBLAS)):
         return self.tuning.dispatch(self.x, self.signature, options, lambda choice: choice)
+
+    def test_quick_sweep_exports_only_its_workload_even_on_cache_hits(self):
+        from irodori_tts.kernels.tuning import sweep
+
+        # A shared database can hold both measurements from an unrelated model
+        # and some results from an interrupted sweep.
+        self.run_kernel()
+        self.signature = ("gemm", 128, 1280, 3680, 130800, True)
+        self.measure.side_effect = [2.0, 1.0]
+        self.run_kernel()
+        self.measure.reset_mock()
+        os.environ["IRODORI_AUTOTUNE"] = "off"
+        path = self.folder / "sweep.json"
+        with (
+            patch.object(sweep, "run", side_effect=lambda device, full: self.run_kernel()) as run,
+            patch.object(torch.version, "cuda", "13.4"),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch(
+                "sys.argv",
+                ["tuning", "--device", "cuda:99", "--tune", "quick", "--export", str(path)],
+            ),
+            patch("builtins.print"),
+        ):
+            self.tuning.main()
+        run.assert_called_once_with(self.x.device, False)
+        self.measure.assert_not_called()
+        _, rules = profile.read_profile(path)
+        self.assertEqual({r["when"]["n"] for r in rules["gemm"]}, {1280})
+        self.assertNotIn("m", rules["gemm"][0]["when"])
+        self.assertEqual(rules["gemm"][0]["backend"], "cublas")
 
     def test_launch_uses_tensor_device_even_on_cache_hits(self):
         stack = [torch.device("cuda:0")]

@@ -608,8 +608,9 @@ can slow down the first request for a new shape.
 Measurements persist in `~/.cache/irodori/tuning.sqlite3`. Point
 `IRODORI_TUNING_CACHE` at a new file to repeat measurements with `on`.
 Set `IRODORI_TUNING_DIR` to a directory of local JSON profiles to try them
-before bundled ones. See the [tuning guide](tuning.md) for profiling,
-export and validation.
+before bundled ones. For a new GPU, the [quick and full sweeps](tuning.md#adding-a-gpu-profile)
+generate rules for neighboring lengths without loading weights. Use `auto`
+or `off` when running with an exported profile.
 
 By default, the projection tuner can use non-deterministic kernels, so
 the same seed can produce different waveforms. Enable **Deterministic

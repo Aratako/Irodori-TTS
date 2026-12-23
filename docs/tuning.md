@@ -20,15 +20,89 @@ Installations without CuTe DSL can run both FP16 and BF16 graphs with Triton.
 
 ## Adding a GPU profile
 
-Run from the repository root with exported weights and the GPU to tune.
-Choose a new database path for an independent run. Keep other GPU workloads
-idle and exercise the lengths, guidance settings and reference inputs you use.
+Run **one** of these Bash commands from the repository root on an idle target GPU.
+Both exercise the v5 Small dispatcher with synthetic tensors, so no checkpoint
+or reference audio is needed. Choose a new output filename for each run.
+
+For a quick profile using the default FP16 accumulation settings, run
 
 ```bash
-export IRODORI_AUTOTUNE=on
-export IRODORI_TUNING_CACHE=../tuning/run.sqlite3
-python profile_inference.py --packed-dir ../opt_weights --runs 5 --seconds 5 10 15 30 60
-python -m irodori_tts.kernels.tuning --export ../tuning/profiles/my-gpu.json
+python -m irodori_tts.kernels.tuning --tune quick --export ../tuning/quick/my-gpu.json
+```
+
+For the coverage of a bundled profile, run
+
+```bash
+python -m irodori_tts.kernels.tuning --tune full --export ../tuning/full/my-gpu.json
+```
+
+| Workload | Quick | Full |
+| --- | --- | --- |
+| Model | FP16 with FP16 accumulation | Both FP16 accumulation settings, plus BF16 where supported |
+| Projection GEMMs | 32-row intervals from 96 to 384, then 64-row intervals to 768 and 128-row intervals to 1536, plus 1504 and 3008 | Every distinct row count from 1–4 branches and 32-frame buckets through 1504, plus 375 rows |
+| Fused QKVG and SwiGLU | 128, 192, 256, 384, 512, 576, 768, 1152, 1504 and 3008 rows | Representative short, medium and long projections for 1–4 branches |
+| DiT attention | 128, 256 and 768 frames, 1 and 3 branches | 128, 256, 384, 768 and 1504 frames, 1–4 branches |
+| Latent encoder and duration predictor | 128 tokens each | Multiple lengths through 1504 encoder tokens and 1024 duration tokens |
+| DACVAE | 5 seconds, default decoder accumulation | 5, 10, 15, 30 and 60 seconds, both FP16 settings and supported BF16 |
+
+The sweeps exercise shared context K/V with two key lengths to test both
+32- and 64-token alignment. Hopper and datacenter Blackwell use the FlashAttention
+path, so the sweeps skip the fused model kernels there and tune the codec.
+
+Both commands bypass installed profiles, reuse compatible SQLite measurements
+and time missing candidates. An interrupted sweep can reuse completed measurements
+on the next run. Only the selected workload is exported. Set
+`IRODORI_TUNING_CACHE` to a new SQLite path before starting for independent
+measurements. The output depends on the GPU, available libraries and timings.
+
+### Using a profile
+
+Set `IRODORI_TUNING_DIR` to the **directory** containing the JSON before
+starting a new inference process. For example, in Bash use
+
+```bash
+export IRODORI_TUNING_DIR=../tuning/full
+export IRODORI_AUTOTUNE=auto
+```
+
+Use `../tuning/quick` for the quick profile. Keep one profile per GPU in
+each directory. A local rule has priority over a bundled rule. If no compatible
+rule matches, `auto` looks for cached timings and measures missing shapes.
+`off` skips these measurements and uses the first eligible candidate on a miss.
+`on` ignores both profile directories.
+
+### How ranges are generated
+
+Both sweeps extend the nearest measured winner to neighboring lengths.
+Boundaries split the gap at the midpoint, with ties going to the shorter
+sample. Adjacent intervals with the same winner merge. The first and last
+intervals extend to the ends of the axis. For example, if two adjacent samples at
+128 and 384 rows differ, the first covers 160 and 256 rows and the second
+starts at 257. This estimates performance between measurements.
+
+Rules keep the dtype, accumulation mode, weight dimensions and operation
+layout separate. Attention prefers measured batch sizes and has a pooled
+choice for other batches. When measurements at one length disagree across
+contexts or batches, exact exceptions take priority. The runtime still checks
+tile eligibility, determinism, alignment, cuBLASLt version and plan support.
+Ordered fallbacks cover unavailable optional kernels. An unmeasured precision
+or operation can still need tuning.
+
+### Exporting a custom workload
+
+To tune the real requests you serve, set `IRODORI_AUTOTUNE=on`, choose a
+database and exercise your lengths, guidance settings and references. A
+fixed-duration workload skips the duration predictor. Include automatic
+duration and reference requests if you need those kernels.
+
+```bash
+(
+  set -e
+  export IRODORI_AUTOTUNE=on
+  export IRODORI_TUNING_CACHE=../tuning/run.sqlite3
+  python profile_inference.py --packed-dir ../opt_weights --runs 5 --seconds 5 10 15 30 60
+  python -m irodori_tts.kernels.tuning --generalize --export ../tuning/custom/my-gpu.json
+)
 ```
 
 The default sweep measures 5, 10, 15, 30 and 60 seconds of audio at 40 RF steps.
@@ -38,25 +112,183 @@ Use `--seconds` to select a subset or a single duration for `--capture`.
 To tune BF16, add `--model-precision bf16 --codec-precision bf16`. With
 `--packed-dir`, each half-precision component loads from its own precision
 subdirectory. To include both precisions in one profile, run both sweeps
-with the same database before exporting.
+with the same database before exporting. To cover the other
+[decoder accumulation setting](inference.md#fp16-accumulation), repeat the
+FP16 benchmark with `--decoder-fp16-accum` before exporting.
 To profile the original weights, omit `--packed-dir` and set `--checkpoint` and
 `--codec-repo` to the local model and codec paths.
 
-Choose only modes supported on the target GPU. The exporter selects the
+Omit `--generalize` for an exact export of the cached shapes. The exporter selects the
 current device and software stack. Pass `--device cuda:1` to select a device.
 Each trial warms the kernel and measures five groups of three launches with
-CUDA events. The median time selects the winner. Each exported rule contains
-named dimensions and the actual launch configuration. The exporter refuses
+CUDA events. The median time selects the winner. Each rule contains
+named dimensions and a launch configuration. The exporter refuses
 to overwrite a file.
+
+## Improving on the full sweep
+
+Start with `--tune full`. It picks the fastest measured candidate for each
+sampled shape. It cannot tell how often a shape runs, how much it contributes
+to request latency, or where an interpolated winner changes between samples.
+
+Define the target before editing rules. Record the GPU, driver, code revision,
+exported `environment`, checkpoint paths and optional backends. Choose a mix of
+durations, precisions, guidance settings, batch sizes and reference use that
+reflects real requests. If the mix is unknown, report the five benchmark
+durations separately for each model mode. Keep first-request latency separate
+from warmed latency. Reserve some real prompts and lengths for validation.
+
+### Find expensive shapes
+
+Keep the full export unchanged. Run the following blocks in the same Bash
+session. They use the default model and codec paths in `profile_inference.py`.
+Adjust those paths consistently if your checkpoints live elsewhere.
+
+```bash
+base=../tuning/full
+work=$(mktemp -d ../tuning/review.XXXXXX)
+mkdir "$work/candidate"
+cp "$base/my-gpu.json" "$work/candidate/"
+IRODORI_TUNING_DIR="$base" IRODORI_AUTOTUNE=off \
+  python profile_inference.py --runs 5 | tee "$work/baseline.log"
+```
+
+Use the stage medians to pick a representative slow request. Check the
+`Fused` line before investigating DiT kernels. With Nsight Systems on
+`PATH`, capture one warmed request and rank kernels by total GPU time.
+
+```bash
+IRODORI_TUNING_DIR="$base" IRODORI_AUTOTUNE=off \
+  nsys profile --trace=cuda,nvtx --cuda-graph-trace=node \
+  --capture-range=cudaProfilerApi -o "$work/trace" \
+  python profile_inference.py --capture --seconds 15 --runs 1
+nsys stats --report cuda_gpu_kern_sum "$work/trace.nsys-rep"
+```
+
+Inspect `sample_rf` and `decode_latent` separately. Prioritize kernels with
+large cumulative cost, including repeated short launches. Use untraced runs
+for latency comparisons. Match the trace to actual dispatch signatures using
+the [coverage check](#test-before-shipping) below.
+
+- For fused DiT projections, multiply the padded frame count by batch size
+  and active guidance branches to get `m`. At 25 Hz, 5.8 seconds gives 145
+  frames padded to 160. With three branches and batch one, that gives 480
+  rows. The next bucket gives 576 rows, above the 512-row cutoff for Triton
+  split-K. Check both buckets even if the nearest measured winner is the same.
+- Check `qkvg` and `swiglu` before optimizing their underlying `gemm` rules.
+  A fused winner bypasses the separate projection. After changing a GEMM,
+  compare the whole projection plus normalization or activation against
+  fusion again.
+- For attention, vary batch, reference and context length to exercise both
+  K/V alignments. On the FlashAttention path, focus profile edits on the codec.
+  Keep decoder channel counts, dilation and accumulation settings distinct.
+
+### Remeasure and refine
+
+Collect exact winners for a real request in a fresh database. This example
+exercises automatic duration and reference encoding. Repeat with a different
+prompt or add `--seconds 5.8` to probe a length outside the benchmark grid.
+Run all probes for one export inside the subshell before the export command.
+
+```bash
+(
+  set -e
+  export IRODORI_AUTOTUNE=on
+  export IRODORI_TUNING_CACHE="$work/probe.sqlite3"
+  python infer.py --checkpoint ../Irodori-TTS-v5-Small/model.safetensors \
+    --codec-repo ../Semantic-DACVAE-Japanese-32dim/weights.pth \
+    --model-device cuda --codec-device cuda --model-precision fp16 --codec-precision fp16 \
+    --ref-wav ../Irodori-TTS-v5-Small/samples/clone_ref1.wav \
+    --text '朝、窓を開けると、庭の木に小さな鳥がとまっていました。' \
+    --seed 42 --num-steps 40 --output-wav "$work/sample.wav"
+  python -m irodori_tts.kernels.tuning --export "$work/exact.json"
+)
+```
+
+Use a new database and export filename for each independent repeat. `on`
+still reuses SQLite winners. The database stores only the winning time per
+candidate list. To see the margin, inspect `timings` in `autotune._choose`
+during a fresh measurement. For a costly projection, try increasing the
+heuristic `limit` in `blas.candidates` locally. For fusion, inspect
+`_qkvg_options` and `_swiglu_options` in the dispatcher. Verify that the
+shipping dispatcher can actually select any new configuration.
+
+Copy reproducible exact exceptions into `$work/candidate/my-gpu.json` ahead
+of overlapping ranges. Preserve version checks and portable fallbacks. Widen
+a range only after testing both sides of the proposed boundary and at least
+one interior shape. Keep the simpler rule when winners fluctuate.
+
+For a larger search, add samples to the relevant operation in
+[sweep.py](../irodori_tts/kernels/tuning/sweep.py). Start between two
+different winners, subdivide where the winner changes, then check for
+isolated slow buckets at tile boundaries. For example, to measure fusion
+at an extra `m`, include it in both `rows` and `fused` in `Sweep.projections`.
+Use [generalize.py](../irodori_tts/kernels/tuning/generalize.py) to see
+which dimensions share a range before making a broad change.
 
 ## Test before shipping
 
-Set `IRODORI_TUNING_DIR` to the directory containing the profile, set
-`IRODORI_AUTOTUNE=auto` and change `IRODORI_TUNING_CACHE` to a fresh database
-path. Repeat the benchmark in a new process. A database created during this
-run indicates that some shapes need measurements. Compare warmed timings,
-waveforms at a fixed seed and reference encoding. Check short and long inputs.
-Run `python -m unittest tests.test_tuning tests.test_kernels`.
+A bundled profile can fill gaps in a local one, even with `IRODORI_AUTOTUNE=off`.
+This check temporarily isolates the candidate in one Python process, prints
+the selected backend for each tunable signature and fails on any miss.
+Single-option launches bypass profile lookup. Repeat for each precision
+and workload you intend to cover.
+
+```bash
+IRODORI_TUNING_DIR="$work/candidate" IRODORI_AUTOTUNE=off \
+  python - --seconds 5 15 60 --runs 1 <<'PY'
+from unittest.mock import patch
+from irodori_tts.kernels.tuning import autotune, profile
+import profile_inference
+
+local, _ = profile._profiles()
+with patch.object(profile, "_profiles", return_value=(local, {})):
+    profile_inference.main()
+    misses = 0
+    for key, choice in autotune._choices.items():
+        covered = profile.lookup(*key) is not None
+        print("hit" if covered else "MISS", key[1], choice)
+        misses += not covered
+    if misses or not autotune._choices:
+        raise SystemExit(f"{misses} misses in {len(autotune._choices)} lookups")
+PY
+```
+
+Compare the unmodified full export and the candidate in alternating order.
+Start a new process for each run because dispatch choices are cached and
+recorded in CUDA graphs. Keep the GPU idle between runs.
+
+```bash
+(
+  set -eo pipefail
+  for run in full-1 candidate-1 candidate-2 full-2; do
+    dir="$base"
+    if [[ $run == candidate-* ]]; then
+      dir="$work/candidate"
+    fi
+    IRODORI_TUNING_DIR="$dir" IRODORI_AUTOTUNE=off \
+      python profile_inference.py --runs 5 --save "$work/$run" | tee "$work/$run.log"
+  done
+)
+python -m unittest tests.test_tuning tests.test_kernels
+```
+
+Compare `median_ms` and `peak_MiB` per duration. Repeat if the gain is within
+the variation between baseline runs. For a known request mix, weight latency
+changes by request frequency and check individual regressions. Compare with
+the bundled profile too, if present, by unsetting `IRODORI_TUNING_DIR`.
+Repeat with `--model-deterministic` and check fallback choices without
+optional backends.
+
+The benchmark saves raw waveforms at seed 42. Check for nonfinite samples,
+clipping and new noise in quiet passages. Listen to held-out prompts with
+automatic duration, reference audio and the longest supported requests.
+Compare repeated baseline outputs to account for variation from atomic
+reductions. Check first-request time separately in the deployment environment.
+
+Keep the baseline, exact measurements, benchmark logs and holdout results
+with the experiment. Record which shapes changed, their share of GPU time,
+the end-to-end gain and the largest regression. List any untested modes.
 
 Copy the validated JSON file to
 [`irodori_tts/kernels/tuning/profiles/`](../irodori_tts/kernels/tuning/profiles).
@@ -73,7 +305,7 @@ your own export and choose rules from measurements on that GPU.
 ```json
 {
   "schema": 1,
-  "device": {"name": "Example GPU", "sm": [9, 0], "multiprocessors": 64},
+  "device": {"name": "Example GPU", "sm": [12, 0], "multiprocessors": 64},
   "rules": {
     "attention": [
       {"when": {"dtype": "fp16", "encoder": false, "time": [512, null]}, "backend": "cutedsl", "param": [64]},
@@ -187,9 +419,6 @@ interleaves groups of eight gate and up rows during the asynchronous copy.
 Profiles can list a second backend for the same shape when an optional
 dependency is unavailable. With tuning disabled, unmatched shapes use
 separate projection and activation launches.
-
-To tune the [decoder accumulation setting](inference.md#fp16-accumulation),
-repeat the sweep with `--decoder-fp16-accum` before exporting.
 
 ## Trace a rule to its kernel
 

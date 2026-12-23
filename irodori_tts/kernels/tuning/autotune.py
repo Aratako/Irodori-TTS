@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from dataclasses import asdict
 from functools import cache
@@ -264,10 +265,51 @@ def dispatch(x, signature, options, run, *, trial=None, dynamic=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--tune", choices=("quick", "full"), help="Measure v5 Small kernels and export range rules"
+    )
+    parser.add_argument(
+        "--generalize", action="store_true", help="Extend cached measurements to nearby shapes"
+    )
     parser.add_argument("--export", required=True, type=Path, help="New JSON profile path")
     args = parser.parse_args()
-    profile = Results(torch.device(args.device)).export()
+    if args.export.exists():
+        parser.error(f"Output already exists: {args.export}")
+    device = torch.device(args.device)
+    if device.type != "cuda" or not torch.version.cuda or not torch.cuda.is_available():
+        parser.error("CUDA is required for tuning profiles")
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    start = time.perf_counter()
+    if args.tune:
+        from .sweep import run
+
+        # A sweep should be reproducible with profiles installed, even when
+        # the user's inference environment normally disables tuning.
+        os.environ["IRODORI_AUTOTUNE"] = "on"
+        _mode.cache_clear()
+        _choices.clear()
+        run(device, args.tune == "full")
+        # Export only the requested workload. The database may also contain
+        # unrelated requests or measurements for different candidate lists.
+        results = _results(device)
+        entries = [(sig, choice) for (gpu, sig, _, _), choice in _choices.items() if gpu == device]
+        profile = document(results.gpu, results.environment, entries)
+    else:
+        profile = Results(device).export()
+    measured = {op: len(rules) for op, rules in profile["rules"].items()}
+    if args.tune or args.generalize:
+        from .generalize import generalize
+
+        profile = generalize(profile)
     args.export.parent.mkdir(parents=True, exist_ok=True)
     with args.export.open("x", encoding="utf8", newline="\n") as f:
         json.dump(profile, f, indent=2)
         f.write("\n")
+    print(f"{'Operation':24} {'Measured':>9} {'Rules':>8}")
+    for op, rules in sorted(profile["rules"].items()):
+        print(f"{op:24} {measured[op]:9} {len(rules):8}")
+    count = sum(map(len, profile["rules"].values()))
+    print(
+        f"Wrote {count} rules from {sum(measured.values())} measurements to {args.export} in {time.perf_counter() - start:.1f} s"
+    )

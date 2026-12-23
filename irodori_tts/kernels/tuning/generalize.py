@@ -1,0 +1,104 @@
+"""Turn exact measurements into ordered schema-v1 rules for nearby shapes."""
+
+from collections import Counter, defaultdict
+
+from .profile import _validate
+
+# Keep the weight geometry, arithmetic mode and layout in separate groups.
+# Batch changes the number of independent decoder rows, not their strides.
+_AXIS = {
+    "gemm": "m",
+    "swiglu": "m",
+    "qkvg": "m",
+    "qk": "rows",
+    "duration_readout": "rows",
+    "attention": "time",
+    "snake": "rows",
+    "conv": "time",
+    "upsample": "time",
+}
+
+
+def _rule(when, choice):
+    backend, param, version = choice
+    if version is not None:
+        when = {**when, "version": version}
+    return {"when": when, "backend": backend, "param": list(param)}
+
+
+def _intervals(axis, when, points):
+    """Bisect the gaps between samples, merging neighbors with the same winner."""
+    ordered = sorted(points)
+    winners = [points[size].most_common(1)[0][0] for size in ordered]
+    low = None
+    for i, choice in enumerate(winners):
+        if i + 1 < len(ordered) and choice == winners[i + 1]:
+            continue
+        high = (ordered[i] + ordered[i + 1]) // 2 if i + 1 < len(ordered) else None
+        bounds = {} if low is None and high is None else {axis: [low, high]}
+        yield _rule({**when, **bounds}, choice)
+        if high is not None:
+            low = high + 1
+
+
+def _fallbacks(op, when):
+    # A different library version, alignment, determinism setting or missing
+    # optional package can disqualify the nearest measurement at dispatch.
+    if op == "gemm":
+        if when["fp16_accum"]:
+            yield "cublas", ()
+        yield "torch", ()
+        yield "triton", (64, 64)
+    elif op in ("swiglu", "qkvg"):
+        yield "gemm", ()
+    elif op in ("qk", "snake"):
+        yield "triton", ()
+    elif op == "attention":
+        yield "triton", (64, 4, 3)
+
+
+def _generalize(op, rules):
+    if op not in _AXIS:
+        return rules
+    axis = _AXIS[op]
+    groups = defaultdict(lambda: defaultdict(Counter))
+    batches = defaultdict(lambda: defaultdict(Counter))
+    exact = []
+    for rule in rules:
+        fields = rule["when"].copy()
+        size = fields.pop(axis)
+        choice = (rule["backend"], tuple(rule["param"]), fields.pop("version", None))
+        if op == "attention":
+            fields.pop("length")
+            batches[tuple(fields.items())][size][choice] += 1
+        if op in ("attention", "upsample", "conv"):
+            fields.pop("batch")
+        key = tuple(fields.items())
+        groups[key][size][choice] += 1
+        exact.append((rule, key, size))
+
+    # Preserve every measured exception before collapsing the context lengths
+    # and batch sizes. In particular, a tile of 64 needs aligned key lengths.
+    output = [rule for rule, key, size in exact if len(groups[key][size]) > 1]
+    for key, points in batches.items():
+        output.extend(_intervals(axis, dict(key), points))
+    for key, points in groups.items():
+        when = dict(key)
+        output.extend(_intervals(axis, when, points))
+        if op == "attention" and any(("cutedsl", (32,), None) in p for p in points.values()):
+            output.append(_rule(when, ("cutedsl", (32,), None)))
+        for backend, param in _fallbacks(op, when):
+            fallback = _rule(when, (backend, param, None))
+            if fallback not in output:
+                output.append(fallback)
+    for rule in output:
+        _validate(op, rule)
+    return output
+
+
+def generalize(profile):
+    """Build ranges from an exact export without changing the measurements."""
+    return {
+        **profile,
+        "rules": {op: _generalize(op, rules) for op, rules in profile["rules"].items()},
+    }
