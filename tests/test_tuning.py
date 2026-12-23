@@ -4,7 +4,7 @@ import importlib.util
 import json
 import os
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -244,6 +244,25 @@ class TuningTests(unittest.TestCase):
 
     def run_kernel(self, options=(TORCH, CUBLAS)):
         return self.tuning.dispatch(self.x, self.signature, options, lambda choice: choice)
+
+    def test_launch_uses_tensor_device_even_on_cache_hits(self):
+        stack = [torch.device("cuda:0")]
+
+        @contextmanager
+        def select(device):
+            stack.append(device)
+            try:
+                yield
+            finally:
+                stack.pop()
+
+        with patch.object(torch.cuda, "device", select):
+            for options in ((TORCH,), (TORCH, CUBLAS), (TORCH, CUBLAS)):
+                launched_on = self.tuning.dispatch(
+                    self.x, self.signature, options, lambda _: stack[-1]
+                )
+                self.assertEqual(launched_on, self.x.device)
+                self.assertEqual(stack, [torch.device("cuda:0")])
 
     def test_cache_capture_and_export(self):
         self.capturing.return_value = True

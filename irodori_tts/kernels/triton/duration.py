@@ -302,8 +302,8 @@ def _sum(
     share = tl.load(Shares + batch * T + unit // (N + 1) - 1, unit != 0, 0.0)
     frames = tl.where(unit != 0, share, tokens * factor)
     # A fixed reduction order avoids races when multiple tokens share a row.
-    total = tl.sum(frames.to(tl.float32), 0).to(alpha.dtype)
-    tl.store(Out + batch, libdevice.log1p(total.to(tl.float32)))
+    total = tl.sum(frames.to(tl.float32), 0)
+    tl.store(Out + batch, libdevice.log1p(total))
 
 
 def readout(predictor, x, residual, gate, units, outputs, warps):
@@ -338,7 +338,8 @@ def sum_duration(mask, units, sources, outputs):
     b, t = tokens.shape
     n = max(32, triton.next_power_of_2(t))
     p = sources.size(1)
-    out = tokens.new_empty(b)
+    # Rounding the log in half precision can move a clip across the split threshold.
+    out = tokens.new_empty(b, dtype=torch.float32)
     _sum[(b,)](
         mask,
         units,

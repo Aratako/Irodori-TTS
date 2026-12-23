@@ -243,21 +243,22 @@ _choices = {}
 
 def dispatch(x, signature, options, run, *, trial=None, dynamic=None):
     """Check profiled launches before enumerating dynamic candidates for tuning."""
-    if len(options) == 1 and dynamic is None:
-        return run(options[0])
-    signature = (signature[0], _DTYPES[x.dtype], *signature[1:])
-    key = x.device, signature, options, dynamic
-    best = _choices.get(key)
-    if best is None:
-        with torch.cuda.device(x.device), _lock:
-            best = _choices.get(key)
-            if best is None:
-                best = _choose(
-                    x.device, signature, options, run if trial is None else trial, dynamic
-                )
-                if best is not None:
-                    _choices[key] = best
-    return run(options[0] if best is None else best)
+    with torch.cuda.device(x.device):
+        if len(options) == 1 and dynamic is None:
+            return run(options[0])
+        signature = (signature[0], _DTYPES[x.dtype], *signature[1:])
+        key = x.device, signature, options, dynamic
+        best = _choices.get(key)
+        if best is None:
+            with _lock:
+                best = _choices.get(key)
+                if best is None:
+                    best = _choose(
+                        x.device, signature, options, run if trial is None else trial, dynamic
+                    )
+                    if best is not None:
+                        _choices[key] = best
+        return run(options[0] if best is None else best)
 
 
 def main():

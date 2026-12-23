@@ -127,6 +127,8 @@ class KernelTests(unittest.TestCase):
     def test_guided_step_matches_independent_branches(self):
         from irodori_tts.kernels.triton.guidance import guided_step
 
+        # Exercise a non-current input device when a second GPU is available.
+        current = (torch.cuda.current_device() + 1) % torch.cuda.device_count()
         for batch in (1, 2):
             x = self.rand(batch, 375, 32)
             for scales in ((), (3.0, 5.0), (0.135, 1.0, 5.0, 6.3)):
@@ -137,7 +139,10 @@ class KernelTests(unittest.TestCase):
                     velocity = velocity + scale * (full - branch)
                 step = -0.024975
                 expected = x + velocity * step
-                self.assertTrue(torch.equal(guided_step(x, branches, scales, step), expected))
+                with torch.cuda.device(current):
+                    actual = guided_step(x, branches, scales, step)
+                    self.assertEqual(torch.cuda.current_device(), current)
+                self.assertTrue(torch.equal(actual, expected))
 
     def test_modulation_residual_and_rms(self):
         from irodori_tts.kernels.triton.norm import norm
@@ -157,7 +162,9 @@ class KernelTests(unittest.TestCase):
 
         x = self.rand(2, 47, 7360)
         a, b = x.chunk(2, -1)
-        torch.testing.assert_close(gated_product(a, b, silu=True), F.silu(a) * b)
+        # Rounding SiLU to a neighbouring half before multiplication can shift the product.
+        tol = {"rtol": 2e-3, "atol": 1e-5} if self.dtype == torch.float16 else {}
+        torch.testing.assert_close(gated_product(a, b, silu=True), F.silu(a) * b, **tol)
         gate = self.rand(2, 47, 5120)[..., 3840:]
         y = self.rand(2, 47, 1280)
         torch.testing.assert_close(gated_product(gate, y), gate.sigmoid() * y)
@@ -743,6 +750,22 @@ class BF16KernelTests(KernelTests):
     "requires CUDA and Triton",
 )
 class DurationKernelTests(unittest.TestCase):
+    def test_frame_totals_near_auto_split_threshold(self):
+        from irodori_tts.kernels.triton.duration import sum_duration
+
+        expected = torch.tensor([1499, 1500, 1501, 1520], device="cuda")
+        mask = torch.ones(4, 100, device="cuda", dtype=torch.bool)
+        units = torch.zeros_like(mask, dtype=torch.int32)
+        sources = torch.full((4, 1, 100), -1, device="cuda", dtype=torch.int32)
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                tokens = torch.full_like(mask, 15, dtype=dtype)
+                tokens[:, -1] = expected - 99 * 15
+                zeros = torch.zeros_like(tokens)
+                log_frames = sum_duration(mask, units, sources, (tokens, zeros, zeros))
+                self.assertEqual(log_frames.dtype, torch.float32)
+                self.assertEqual(torch.expm1(log_frames).round().tolist(), expected.tolist())
+
     def setUp(self):
         self.rng = torch.Generator(device="cuda").manual_seed(234)
         self.codes = torch.tensor(

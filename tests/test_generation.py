@@ -85,6 +85,26 @@ class GuidanceTests(unittest.TestCase):
                     probe.assert_not_called()
 
     @requires_graphs
+    @patch.dict("os.environ", IRODORI_ATTENTION_BACKEND="")
+    @torch.inference_mode()
+    def test_small_sampling_shares_context_on_datacenter_gpus(self):
+        model = tiny_model(model_dim=1280, num_heads=20, num_layers=1).cuda().eval()
+        for dtype in (torch.float16, torch.bfloat16):
+            model.to(dtype)
+            for sm in ((9, 0), (10, 0), (10, 3), (12, 0)):
+                with (
+                    self.subTest(sm=sm, dtype=dtype),
+                    patch.object(torch.cuda, "get_device_capability", return_value=sm),
+                    patch.dict(fa3._device_ok_cache, clear=True),
+                    patch.object(fa3, "_varlen_func", object()),
+                    patch.object(fa3, "_probe", return_value=True),
+                    patch.object(fa4, "load", return_value=object()),
+                ):
+                    graphs = VelocityGraphs(model)
+                    self.assertEqual(graphs.paged, sm[0] in (9, 10))
+                    self.assertEqual(graphs.fused, sm[0] == 12)
+
+    @requires_graphs
     @torch.inference_mode()
     def test_reference_padding_does_not_change_noise_scale(self):
         model = tiny_model().cuda().eval()
@@ -161,8 +181,9 @@ class GuidanceTests(unittest.TestCase):
         self._check_cfg_replay(tiny_model().cuda().bfloat16().eval(), fused=False)
 
     @requires_graphs
+    @patch("irodori_tts.velocity_ops.prefer_flash_attention", return_value=False)
     @torch.inference_mode()
-    def test_fused_graph_refreshes_unequal_lengths_and_cfg_masks(self):
+    def test_fused_graph_refreshes_unequal_lengths_and_cfg_masks(self, _prefer_flash):
         for dtype, accum in ((torch.float16, True), (torch.float16, False), (torch.bfloat16, True)):
             with self.subTest(dtype=dtype, fp16_accum=accum):
                 model = tiny_model(model_dim=1280, num_heads=20, num_layers=1, mlp_ratio=2.875)

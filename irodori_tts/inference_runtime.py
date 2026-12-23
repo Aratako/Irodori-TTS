@@ -57,6 +57,7 @@ from .devices import (
 )
 from .generation import generate_latents
 from .guidance import DEFAULT_TAG_SCALE
+from .kernels.flash import prefer_flash_attention
 from .lfm_decoder import LFMDecoder
 from .lora import apply_lora_in_place, is_lora_adapter_dir, load_lora_adapter
 from .model import TextToLatentRFDiT
@@ -306,10 +307,11 @@ class InferenceRuntime:
 
             if projections is None:
                 projections = join_projections(model.blocks)
-            for name in ("speaker_encoder", "prefix_encoder"):
-                encoder = getattr(model, name)
-                if encoder.head_dim == 64:
-                    setattr(model, name, FusedLatentEncoder(encoder))
+            if not prefer_flash_attention(model_device):
+                for name in ("speaker_encoder", "prefix_encoder"):
+                    encoder = getattr(model, name)
+                    if encoder.head_dim == 64:
+                        setattr(model, name, FusedLatentEncoder(encoder))
         model.eval()
         model_cfg = model.cfg
         tokenizer = load_tokenizer(key.checkpoint, model_cfg)
@@ -608,6 +610,9 @@ class InferenceRuntime:
         lora_timings: list[tuple[str, float]] = []
         with (
             self._infer_lock,
+            torch.cuda.device(self.model_device)
+            if self.model_device.type == "cuda"
+            else nullcontext(),
             self._offload_after_request() if self.key.low_vram else nullcontext(),
             self._select_lora_adapter(
                 requests[0],
@@ -672,6 +677,9 @@ class InferenceRuntime:
         plan = self._plan_request(req, log_fn=log)
         with (
             self._infer_lock,
+            torch.cuda.device(self.model_device)
+            if self.model_device.type == "cuda"
+            else nullcontext(),
             self._offload_after_request() if self.key.low_vram else nullcontext(),
             self._select_lora_adapter(req, messages=[], stage_timings=[], log_fn=log),
             torch.inference_mode(),
@@ -1314,7 +1322,8 @@ class InferenceRuntime:
                 else:
                     z = clips.transpose(1, 2).contiguous().to(self.codec_device)
                     counts = torch.tensor(lengths, device=self.codec_device)
-                    decoded = decoder.decode_frames(z, lengths=counts).cpu()
+                    with torch.cuda.device_of(z):
+                        decoded = decoder.decode_frames(z, lengths=counts).cpu()
                 keep = self._kept_samples(group, clips)
                 audios = [audio[:, :n] for audio, n in zip(decoded, keep, strict=True)]
                 _record_stage(

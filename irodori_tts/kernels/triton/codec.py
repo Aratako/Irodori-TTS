@@ -1,5 +1,6 @@
 """Channels-last DACVAE operations."""
 
+import torch
 import triton
 import triton.language as tl
 
@@ -16,7 +17,7 @@ def empty_activation(x, b, t, c):
 
 @triton.jit
 def _snake(X, A, Bias, Skip, Y, N, C: tl.constexpr, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(X + i, i < N, 0.0)
     if Bias is not None:
         x = x + tl.load(Bias + i % C)
@@ -36,7 +37,10 @@ def snake(x, alpha, bias=None, skip=None):
         skip = skip.transpose(1, 2).contiguous()
         assert skip.shape == x.shape
     y = empty_activation(x, *x.shape)
-    _snake[(triton.cdiv(x.numel(), 1024),)](x, alpha, bias, skip, y, x.numel(), x.shape[-1], 1024)
+    with torch.cuda.device_of(x):
+        _snake[(triton.cdiv(x.numel(), 1024),)](
+            x, alpha, bias, skip, y, x.numel(), x.shape[-1], 1024
+        )
     return y.transpose(1, 2)
 
 
@@ -57,14 +61,17 @@ def _upsample(
     # With kernel width 2*S, each group of S output positions combines
     # the first S taps for frame r and the last S taps for frame r-1.
     pid = tl.program_id(0)
-    batch = tl.program_id(1)
+    # A clip fits in 32 bits, but the offset to its batch row can exceed 2**31.
+    batch = tl.program_id(1).to(tl.int64)
+    X += batch * T * (2 * C)
+    Y += batch * T * (S * C)
     rows = pid // (S * C // N) * M + tl.arange(0, M)
     col = pid % (S * C // N) * N + tl.arange(0, N)
     k = tl.arange(0, K)
     acc = tl.full((M, N), 0, tl.float32 if WIDE else tl.float16)
     for i in range(0, 4 * C, K):
         r = rows - i // (2 * C)
-        idx = (batch * T + r[:, None]) * (2 * C) + i % (2 * C) + k[None, :]
+        idx = r[:, None] * (2 * C) + i % (2 * C) + k[None, :]
         a = tl.load(X + idx, (r[:, None] >= 0) & (r[:, None] < T), 0.0)
         b = tl.load(
             W + (i % (2 * C) + k[:, None]) * (2 * S * C) + (i // (2 * C)) * S * C + col[None, :]
@@ -73,7 +80,7 @@ def _upsample(
     bias = tl.load(B + col % C)
     y = acc.to(X.dtype.element_ty) + bias[None, :]
     pos = rows[:, None] * (S * C) + col[None, :] - (S // 2) * C
-    tl.store(Y + batch * T * (S * C) + pos, y, (pos >= 0) & (pos < T * S * C))
+    tl.store(Y + pos, y, (pos >= 0) & (pos < T * S * C))
 
 
 def upsample(x, weight, bias, y, wide, tile):
@@ -104,11 +111,11 @@ def _decoder_conv(
 ):
     # NHWC with singleton height gives [batch, time, channels] and [out, tap, in].
     pid = tl.program_id(0)
-    batch = tl.program_id(1)
+    base = tl.program_id(1).to(tl.int64) * T * C
     row = pid // (C // N) * M + tl.arange(0, M)
     col = pid % (C // N) * N + tl.arange(0, N)
     kk = tl.arange(0, K)
-    xbase = X + batch * T * C
+    xbase = X + base
     if Skip is not None:
         # The pointwise projection is bandwidth limited and can afford wide accumulators.
         acc = tl.full((M, N), 0, tl.float32)
@@ -130,16 +137,16 @@ def _decoder_conv(
             )
             w = tl.load(W + col[None, :] * (7 * C) + k + kk[:, None])
             acc = tl.dot(x, w, acc, out_dtype=tl.float32 if WIDE else tl.float16)
-    offset = (batch * T + row[:, None]) * C + col[None, :]
+    offset = row[:, None] * C + col[None, :]
     valid = row[:, None] < T
     y = acc.to(X.dtype.element_ty) + tl.load(Bias + col)[None, :]
     if Skip is not None:
-        y = y + tl.load(Skip + offset, valid, 0.0)
+        y = y + tl.load(Skip + base + offset, valid, 0.0)
     else:
         a = tl.load(Alpha + col).to(tl.float32)[None, :]
         z = tl.sin(a * y.to(tl.float32))
         y = y.to(tl.float32) + z * z / (a + 1.0e-9)
-    tl.store(Y + offset, y, valid)
+    tl.store(Y + base + offset, y, valid)
 
 
 def decoder_conv(x, weight, bias, alpha, dilation, skip, y, wide, tile):

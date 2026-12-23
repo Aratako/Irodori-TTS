@@ -3,6 +3,7 @@
 import torch
 import torch.nn.functional as F
 
+from .kernels.flash import prefer_flash_attention
 from .kernels.workspace import empty_workspace
 
 
@@ -93,6 +94,7 @@ def supports_fused_f16(model):
         and model.cfg.model_dim == 1280
         and model.cfg.num_heads == 20
         and all(block.attention.head_dim == 64 for block in model.blocks)
+        and not prefer_flash_attention(model.device)
     )
 
 

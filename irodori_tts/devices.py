@@ -38,6 +38,9 @@ def resolve_runtime_device(device: str | torch.device) -> torch.device:
     if resolved.type == "cuda":
         if not torch.cuda.is_available():
             raise ValueError("CUDA device requested but torch.cuda.is_available() is False.")
+        # Bind an unindexed device before entering a different model or codec context.
+        if resolved.index is None:
+            return torch.device("cuda", torch.cuda.current_device())
         return resolved
     if resolved.type == "mps":
         if resolved.index is not None:

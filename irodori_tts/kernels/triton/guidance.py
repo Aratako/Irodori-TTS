@@ -31,16 +31,17 @@ def guided_step(x, velocities, scales, step):
         velocities = velocities.contiguous()
     y = torch.empty_like(x)
     size = x.size(1) * x.size(2)
-    _guided_step[(triton.cdiv(size, 512), x.size(0))](
-        x,
-        velocities,
-        y,
-        scales,
-        step,
-        size,
-        velocities.stride(0),
-        len(scales),
-        512,
-        enable_fp_fusion=False,
-    )
+    with torch.cuda.device_of(x):
+        _guided_step[(triton.cdiv(size, 512), x.size(0))](
+            x,
+            velocities,
+            y,
+            scales,
+            step,
+            size,
+            velocities.stride(0),
+            len(scales),
+            512,
+            enable_fp_fusion=False,
+        )
     return y

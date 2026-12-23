@@ -545,14 +545,19 @@ replay for the rest of the runtime, even after switching back to the base model.
 
 ## Optimized inference kernels
 
-FP16 and BF16 sampling graphs prefer the built-in fused kernels.
-They combine operations such as attention and its output gate, reducing
-the number of times intermediate tensors pass through GPU memory. Installing
-FlashAttention separately is optional. It can help other model layouts and
-encoder paths that use standard attention.
+On supported RTX and RTX PRO GPUs, FP16 and BF16 sampling graphs prefer the
+built-in fused kernels. They combine operations such as attention and its output
+gate, reducing the number of times intermediate tensors pass through GPU memory.
+Installing FlashAttention separately is optional. It can help other model
+layouts and encoder paths that use standard attention.
 
 The fused kernels need compiling before use, which can add several seconds to
 the first request.
+
+On Hopper (SM90) and datacenter Blackwell (SM100 and SM103), FP16 and BF16
+sampling graphs prefer FlashAttention 3 and 4 respectively. If the external
+kernel is unavailable, the runtime uses PyTorch attention. The audio encoders
+also retain their standard attention path on these devices.
 
 ### Triton
 

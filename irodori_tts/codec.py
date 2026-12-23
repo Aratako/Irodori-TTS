@@ -224,7 +224,7 @@ class DACVAECodec:
         model_dtype = next(model.parameters()).dtype
         # Infer latent dimension by encoding a tiny random signal.
         dummy = torch.zeros(1, 1, 2048, device=device, dtype=model_dtype)
-        with torch.inference_mode():
+        with torch.inference_mode(), torch.cuda.device_of(dummy):
             z = model.encode(dummy)  # (B, D, T)
         return cls(
             model=model,
@@ -232,7 +232,7 @@ class DACVAECodec:
             decode_sample_rate=int(getattr(model.decoder, "sample_rate", model.sample_rate)),
             decode_hop_length=int(getattr(model.decoder, "samples_per_frame", model.hop_length)),
             latent_dim=int(z.shape[1]),
-            device=torch.device(device),
+            device=dummy.device,
             dtype=model_dtype,
             deterministic_encode=bool(deterministic_encode),
             deterministic_decode=bool(deterministic_decode),
@@ -376,6 +376,10 @@ class DACVAECodec:
             waveform = torch.stack(processed, dim=0).unsqueeze(1)
 
         waveform = waveform.to(self.device, dtype=self.dtype)
+        with torch.cuda.device_of(waveform):
+            return self._encode(waveform)
+
+    def _encode(self, waveform: torch.Tensor) -> torch.Tensor:
         if self.deterministic_encode:
             required_paths_present = (
                 hasattr(self.model, "encoder")
@@ -407,7 +411,8 @@ class DACVAECodec:
         # The fast decoder stays in float32 even when the encoder uses reduced precision.
         dtype = next(self.model.decoder.parameters()).dtype
         z = latent.transpose(1, 2).contiguous().to(self.device, dtype=dtype)  # (B, D, T)
-        return self.model.decode(z)
+        with torch.cuda.device_of(z):
+            return self.model.decode(z)
 
     def encode_file(self, path: str | Path) -> torch.Tensor:
         """Encode an audio file; returns the latent (1, T_latent, D_latent) on the CPU."""
