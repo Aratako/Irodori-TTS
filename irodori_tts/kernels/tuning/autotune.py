@@ -26,12 +26,8 @@ _log = logging.getLogger(__name__)
 # Timing separate GEMM and SwiGLU launches can itself tune the GEMM.
 _lock = RLock()
 # Increment when the implementation changes without a change in shape or choices.
-KERNEL_REVISION = 14
+KERNEL_REVISION = 16
 _DTYPES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
-
-
-class UnsupportedCandidate(Exception):
-    """A candidate was rejected at launch for this layout."""
 
 
 @cache
@@ -188,7 +184,7 @@ def _measure(run, option, *, projection=False):
         run(option)
         return _time_launches(lambda: run(option))
 
-    # Small GEMMs can finish faster than a Python call to cuBLASLt. Include
+    # Small GEMMs can finish faster than a Python dispatch. Include
     # initialization and reduction kernels in every replay of a split plan.
     stream, owner = _projection_resources(torch.cuda.current_device())
     stream.wait_stream(torch.cuda.current_stream())
@@ -206,18 +202,16 @@ def _measure(run, option, *, projection=False):
         return _time_launches(graph.replay) / repeats
 
 
-def _choose(device, signature, options, run, dynamic):
+def _choose(device, signature, options, run):
     mode = _mode()
     if mode != "on":
-        selected = lookup(device, signature, options, dynamic)
+        selected = lookup(device, signature, options)
         if selected is not None:
             return selected
         if mode == "off":
             return options[0]
     if torch.cuda.is_current_stream_capturing():
         return None
-    if dynamic is not None:
-        options += dynamic.candidates()
     results = _results(device)
     selected = results.get(signature, options)
     if selected is not None:
@@ -229,8 +223,13 @@ def _choose(device, signature, options, run, dynamic):
                 timings[option] = _measure(run, option, projection=True)
             else:
                 timings[option] = _measure(run, option)
-        except (OutOfResources, UnsupportedCandidate):
+        except OutOfResources:
             continue
+        except torch.cuda.OutOfMemoryError:
+            # A cuDNN trial can need an additional full-length activation and workspace.
+            if option[0] != "cudnn":
+                raise
+            _log.debug("Skipping cuDNN for %s due to insufficient memory", signature)
     if not timings:
         raise RuntimeError(f"No feasible kernel configuration for {signature}")
     best = min(timings, key=timings.get)
@@ -243,24 +242,21 @@ _choices = {}
 
 
 def measurements(device):
-    return [(sig, choice) for (gpu, sig, _, _), choice in _choices.items() if gpu == device]
+    return [(sig, choice) for (gpu, sig, _), choice in _choices.items() if gpu == device]
 
 
-def dispatch(x, signature, options, run, *, trial=None, dynamic=None):
-    """Check profiled launches before enumerating dynamic candidates for tuning."""
+def dispatch(x, signature, options, run, *, trial=None):
     with torch.cuda.device(x.device):
-        if len(options) == 1 and dynamic is None:
+        if len(options) == 1:
             return run(options[0])
         signature = (signature[0], _DTYPES[x.dtype], *signature[1:])
-        key = x.device, signature, options, dynamic
+        key = x.device, signature, options
         best = _choices.get(key)
         if best is None:
             with _lock:
                 best = _choices.get(key)
                 if best is None:
-                    best = _choose(
-                        x.device, signature, options, run if trial is None else trial, dynamic
-                    )
+                    best = _choose(x.device, signature, options, run if trial is None else trial)
                     if best is not None:
                         _choices[key] = best
         return run(options[0] if best is None else best)

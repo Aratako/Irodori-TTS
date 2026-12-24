@@ -45,13 +45,13 @@ def _pack_kv(
     row = tl.program_id(0)
     source = tl.load(Index + row)
     col = tl.arange(0, BLOCK)
-    if source < Tokens:
-        k = tl.load(K + source * FrameStride + col, col < D, 0.0)
-        v = tl.load(V + source * FrameStride + col, col < D, 0.0)
-    else:
-        offset = (source - Tokens) * ContextStride + col
-        k = tl.load(CK + offset, col < D, 0.0)
-        v = tl.load(CV + offset, col < D, 0.0)
+    # Select the row before loading so the frame and context paths share vector loads.
+    frame = source < Tokens
+    offset = tl.where(frame, source * FrameStride, (source - Tokens) * ContextStride)
+    src_k = tl.where(frame, K, CK)
+    src_v = tl.where(frame, V, CV)
+    k = tl.load(src_k + offset + col, col < D, 0.0)
+    v = tl.load(src_v + offset + col, col < D, 0.0)
     tl.store(OutK + row * D + col, k, col < D)
     tl.store(OutV + row * D + col, v, col < D)
 
@@ -74,6 +74,7 @@ def pack_kv(k, v, key, value, index):
         key.stride(1),
         dim,
         triton.next_power_of_2(dim),
+        num_warps=8 if dim > 1024 else 4,
     )
     return keys, values
 

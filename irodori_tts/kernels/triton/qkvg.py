@@ -31,7 +31,7 @@ def _project(
     NT: tl.constexpr = 5120 // BN
     rows = tl.cdiv(M, BM)
     first = pid // (NT * GROUP) * GROUP
-    height = tl.minimum(rows - first, GROUP)
+    height = 1 if GROUP == 1 else tl.minimum(rows - first, GROUP)
     i = (first + pid % height) * BM
     tile = pid % (NT * GROUP) // height
     if ORDER == 1:
@@ -84,10 +84,9 @@ def project(x, w, attn, start, kv, tile, *, fp16_accum, tma):
     bm, bn, bk, stages, group, order = tile
     a, weight = x, w
     if tma:
-        from triton.tools.tensor_descriptor import TensorDescriptor
+        from .sm12x import descriptors
 
-        a = TensorDescriptor.from_tensor(x.view(-1, 1280), [bm, bk])
-        weight = TensorDescriptor.from_tensor(w, [bn, bk])
+        a, weight = descriptors.qkvg(x, w, bm, bn, bk)
     q = x.new_empty(b, t, 20, 64)
     gate = x.new_empty(b, t, 1280)
     _project[(triton.cdiv(b * t, bm) * (5120 // bn),)](

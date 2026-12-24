@@ -17,12 +17,10 @@ class BlasLoaderTests(unittest.TestCase):
     def test_cuda_library_names(self):
         from irodori_tts.kernels import blas
 
-        for platform, loader, cuda, name, filename in (
-            ("linux", "CDLL", "12.8", "cublas", "libcublas.so.12"),
-            ("linux", "CDLL", "13.2", "cublas", "libcublas.so.13"),
-            ("linux", "CDLL", "13.2", "cublasLt", "libcublasLt.so.13"),
-            ("win32", "WinDLL", "13.2", "cublas", "cublas64_13.dll"),
-            ("win32", "WinDLL", "13.2", "cublasLt", "cublasLt64_13.dll"),
+        for platform, loader, cuda, filename in (
+            ("linux", "CDLL", "12.8", "libcublas.so.12"),
+            ("linux", "CDLL", "13.2", "libcublas.so.13"),
+            ("win32", "WinDLL", "13.2", "cublas64_13.dll"),
         ):
             with (
                 self.subTest(filename=filename),
@@ -30,7 +28,7 @@ class BlasLoaderTests(unittest.TestCase):
                 patch.object(torch.version, "cuda", cuda),
                 patch.object(blas.ct, loader, create=True) as load,
             ):
-                self.assertIs(blas._load_library(name), load.return_value)
+                self.assertIs(blas._load_library(), load.return_value)
                 load.assert_called_once_with(filename)
 
     def test_linux_unavailable_libraries(self):
@@ -41,12 +39,17 @@ class BlasLoaderTests(unittest.TestCase):
             patch.object(blas.ct, "CDLL", side_effect=OSError) as load,
         ):
             with patch.object(torch.version, "cuda", None):
-                self.assertIsNone(blas._load_library("cublas"))
+                self.assertIsNone(blas._load_library())
             with patch.object(torch.version, "cuda", "12.8"):
-                self.assertIsNone(blas._load_library("cublasLt"))
                 load.assert_not_called()
-                self.assertIsNone(blas._load_library("cublas"))
+                self.assertIsNone(blas._load_library())
                 load.assert_called_once_with("libcublas.so.12")
+
+
+def _triton_decoder(x, signature, options, run):
+    # Exercise both accumulation modes even if a profile chooses cuDNN for both.
+    backend = "conv" if signature[0] == "decoder_residual" else "triton"
+    return run(next(choice for choice in options if choice[0] == backend))
 
 
 def capture(fn, args, stream):
@@ -144,6 +147,20 @@ class KernelTests(unittest.TestCase):
                     self.assertEqual(torch.cuda.current_device(), current)
                 self.assertTrue(torch.equal(actual, expected))
 
+    def test_pack_kv_replay_switches_between_strided_sources(self):
+        from irodori_tts.kernels.triton.norm import pack_kv
+
+        # Frame rows come from joined QKVG. Context rows interleave layers.
+        _, k, v, _ = self.rand(1, 7, 4, 20, 64).unbind(2)
+        ck, cv = self.rand(2, 1, 5, 3, 20, 64)[:, :, :, 1]
+        index = torch.arange(6, device="cuda")
+        graph, outputs = capture(pack_kv, (k, v, ck, cv, index), torch.cuda.Stream())
+        index.copy_(torch.tensor([7, 6, 11, 0, 7, 1], device="cuda"))
+        graph.replay()
+        for actual, frames, context in ((outputs[0], k, ck), (outputs[1], v, cv)):
+            expected = torch.cat((frames[0], context[0]))[index]
+            self.assertTrue(torch.equal(actual, expected))
+
     def test_modulation_residual_and_rms(self):
         from irodori_tts.kernels.triton.norm import norm
 
@@ -231,7 +248,6 @@ class KernelTests(unittest.TestCase):
 
     @torch.inference_mode()
     def test_split_k_graph_replay(self):
-        from irodori_tts.kernels import blas
         from irodori_tts.kernels import f16_dispatcher as f16
 
         stream = torch.cuda.Stream()
@@ -243,12 +259,10 @@ class KernelTests(unittest.TestCase):
                 next(c for c in options if c[0] == name and c[1][-1] == 8)
                 for name in ("triton_split", "triton_atomic")
             ]
-            problem = blas.LtProblem(x.device, 123, 1280, 3680, x.dtype, half)
-            choices += [c for c in problem.candidates() if len(c[1]) == 6][:1]
             for choice in choices:
 
-                def select(x, sig, candidates, run, *, dynamic, choice=choice, **kwargs):
-                    self.assertTrue(choice in candidates or dynamic.supports(choice))
+                def select(x, sig, candidates, run, *, choice=choice, **kwargs):
+                    self.assertIn(choice, candidates)
                     return run(choice)
 
                 def apply(x, w, half=half):
@@ -268,6 +282,23 @@ class KernelTests(unittest.TestCase):
                     if choice[0] == "triton_split":
                         self.assertTrue(torch.equal(y, first))
 
+    def test_projection_profile_miss_respects_accumulation(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+        from irodori_tts.kernels.tuning import autotune
+
+        x, w = self.rand(7, 64), self.rand(96, 64)
+        with (
+            patch.object(autotune, "_choices", {}),
+            patch.object(autotune, "_mode", return_value="off"),
+            patch.object(autotune, "lookup", return_value=None),
+            patch.object(f16.blas, "available", return_value=True),
+            patch.object(f16.blas, "hgemm") as hgemm,
+        ):
+            f16.half_linear(x, w, fp16_accum=False)
+            hgemm.assert_not_called()
+            f16.half_linear(x, w, fp16_accum=True)
+            self.assertEqual(hgemm.called, self.dtype == torch.float16)
+
     def test_split_k_policy(self):
         from irodori_tts.kernels import f16_dispatcher as f16
 
@@ -278,30 +309,56 @@ class KernelTests(unittest.TestCase):
                 patch.object(
                     torch, "are_deterministic_algorithms_enabled", return_value=global_mode
                 ),
-                # Make both cuBLASLt reductions viable regardless of the installed library.
-                patch.object(f16.blas, "lt_version", return_value=130800),
-                patch.object(f16.blas, "_plan", return_value=object()),
                 patch.object(f16, "dispatch") as dispatch,
             ):
                 f16.half_linear(x, w, deterministic=model)
                 candidates = dict(dispatch.call_args.args[2])
-                dynamic = dispatch.call_args.kwargs["dynamic"]
                 allow = not (model or global_mode)
                 self.assertIn("triton_split", candidates)
                 self.assertEqual("triton_atomic" in candidates, allow)
-                self.assertEqual(dynamic.supports(("cublaslt", (21, 15, 0, 12, 7, 1))), allow)
-                self.assertTrue(dynamic.supports(("cublaslt", (21, 15, 0, 12, 7, 2))))
 
-    def test_tuned_gemm_graph_and_fallback(self):
-        from irodori_tts.kernels.blas import LtProblem, lt_version, try_matmul
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] == 12
+        and importlib.util.find_spec("cutlass")
+        and importlib.util.find_spec("tvm_ffi"),
+        "requires SM12x and CuTe DSL",
+    )
+    def test_packed_projection_edges_and_graph_replay(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        if self.dtype != torch.float16:
+            self.skipTest("requires FP16 accumulation")
+        stream = torch.cuda.Stream()
+        for n, k, backend, tile in (
+            (1280, 3680, "cutedsl", (96, 96, 64, 4, 2, 2)),
+            (1280, 1280, "cutedsl", (192, 192, 32, 3, 4, 2)),
+            (1280, 3680, "cutedsl_tma", (144, 128, 64, 2, 4, 2, 2, 1)),
+            (5120, 1280, "cutedsl_tma", (128, 192, 64, 2, 2, 4, 2, 0)),
+        ):
+            # The last block is partial in both axes. A nonzero K tail in the
+            # down projection must survive the masked or zero-filled load.
+            x = self.rand(3, 67, k)
+            w = self.rand(n, k) * 0.02
+
+            def select(tensor, signature, options, run, *, trial, choice=(backend, tile)):
+                self.assertIn(choice, options)
+                return run(choice)
+
+            with self.subTest(tile=tile), patch.object(f16, "dispatch", select):
+                graph, actual = capture(f16.half_linear, (x, w), stream)
+                x.neg_()
+                graph.replay()
+                self.assertEqual(actual.shape, (3, 67, n))
+                self.assertEqual(actual.dtype, self.dtype)
+                expected = F.linear(x.float(), w.float())
+                self.assertLess((actual.float() - expected).norm() / expected.norm(), 0.009)
+                del actual, graph
+
+    def test_tuned_gemm_graph_replay(self):
         from irodori_tts.kernels.f16_dispatcher import half_linear
-        from irodori_tts.kernels.tuning.profile import lookup
 
         stream = torch.cuda.Stream()
-        device = torch.device("cuda", torch.cuda.current_device())
-        version = lt_version() or 0
-        dtype = "fp16" if self.dtype == torch.float16 else "bf16"
-        half = dtype == "fp16"
         for m, n, k in [
             (375, 7360, 1280),
             (2250, 1280, 3680),
@@ -312,27 +369,12 @@ class KernelTests(unittest.TestCase):
         ]:
             x = self.rand(m, k)
             w = self.rand(n, k) * 0.02
-            config = lookup(device, ("gemm", dtype, m, n, k, version, half))
-            if config is not None and config[0] == "cublaslt":
-                self.assertTrue(LtProblem(device, m, n, k, self.dtype, half).supports(config))
             g, result = capture(half_linear, (x, w), stream)
             x.neg_()
             g.replay()
             expected = F.linear(x, w)
             self.assertLess((result - expected).norm() / expected.norm(), 0.007)
             del result, g
-        unaligned = self.rand(375 * 1280 + 1)[1:].view(375, 1280)
-        config = lookup(device, ("gemm", dtype, 375, 7360, 1280, version, half))
-        if config is not None and config[0] == "cublaslt":
-            self.assertFalse(
-                try_matmul(
-                    unaligned,
-                    self.rand(7360, 1280),
-                    self.rand(375, 7360),
-                    config[1],
-                    fp16_accum=half,
-                )
-            )
 
     @torch.inference_mode()
     def test_fused_latent_encoder_and_replay(self):
@@ -469,11 +511,9 @@ class KernelTests(unittest.TestCase):
         packed = f16.prepare_key_mask(mask, self.dtype)
         combined = x.new_zeros(1, 32, 5120)
 
-        def check_options(x, signature, options, run, *, dynamic=None, **kwargs):
+        def check_options(x, signature, options, run, **kwargs):
             self.assertFalse(signature[-1])
             self.assertNotIn(("cublas", ()), options)
-            if dynamic is not None:
-                options += dynamic.candidates()
             for choice in options:
                 with self.subTest(op=signature[0], choice=choice):
                     actual = run(choice)
@@ -620,12 +660,13 @@ class KernelTests(unittest.TestCase):
         kv = tuple(self.rand(3, 96, 20, 64) for _ in range(2))
         context = [v[:, 43:].clone() for v in kv]
         stream = torch.cuda.Stream()
-        opts = f16._qkvg_options(x.device)
-        # Each head tile width changes the indexing of the compact gate and K/V cache.
+        opts = f16._qkvg_options(x.device, self.dtype == torch.float16)
+        # Each CuTe warp grid or Triton head width changes the cache indexing.
         choices = {}
         for backend, tile in opts:
             if backend != "gemm":
-                choices.setdefault((backend, tile[1]), (backend, tile))
+                key = tile if backend == "cutedsl" else tile[1]
+                choices.setdefault((backend, key), (backend, tile))
         self.assertTrue(choices)
         for choice in choices.values():
 
@@ -710,6 +751,42 @@ class KernelTests(unittest.TestCase):
         self.assertTrue(torch.equal(snake(x, a, bias), snake(shifted, a)))
         self.assertTrue(torch.equal(snake(x, None, bias, skip), shifted + skip))
 
+    @unittest.skipUnless(torch.backends.cudnn.is_available(), "requires cuDNN")
+    @torch.inference_mode()
+    def test_cudnn_decoder_replay(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        def select(x, signature, options, run):
+            self.assertIn(("cudnn", ()), options)
+            return run(("cudnn", ()))
+
+        # Use two clips and a partial time tile. Bias is applied once before
+        # Snake, and the pointwise convolution adds a separate residual.
+        x = self.rand(2, 37, 384).transpose(1, 2)
+        up = self.rand(384, 1, 16, 192).permute(0, 3, 1, 2) * 0.02
+        w = self.rand(192, 1, 7, 192).permute(0, 3, 1, 2) * 0.02
+        proj = self.rand(192, 192, 1, 1) * 0.03
+        b0, b1, b2 = (self.rand(192) * 0.1 for _ in range(3))
+        alpha = self.rand(192).abs() + 0.1
+
+        def apply(x):
+            y = f16.upsample(x, up, b0, True)
+            h = f16.decoder_conv(y, w, b1, alpha=alpha, dilation=9)
+            return y, h, f16.decoder_conv(h, proj, b2, skip=y)
+
+        with patch.object(f16, "dispatch", select):
+            graph, outputs = capture(apply, (x,), torch.cuda.Stream())
+        x.neg_()
+        x[1].zero_()
+        graph.replay()
+        y = F.conv_transpose2d(x.unsqueeze(2), up, b0, stride=(1, 8), padding=(0, 4))
+        h = F.conv2d(y, w, padding=(0, 27), dilation=(1, 9)).squeeze(2)
+        h = f16.snake(h, alpha, bias=b1)
+        z = F.conv2d(h.unsqueeze(2), proj).squeeze(2) + b2[:, None] + y.squeeze(2)
+        for result, ref in zip(outputs, (y.squeeze(2), h, z), strict=True):
+            self.assertTrue(result.transpose(1, 2).is_contiguous())
+            torch.testing.assert_close(result, ref)
+
     @torch.inference_mode()
     def test_decoder_upsampling_clip_edges_and_bias(self):
         from irodori_tts.dacvae_f16 import ChannelsLastConv
@@ -785,14 +862,17 @@ class KernelTests(unittest.TestCase):
                 x.neg_()
                 skip.neg_()
                 graph.replay()
-                h = f16.decoder_conv(x, w, bias, alpha=alpha, dilation=d, wide=wide)
-                expected = f16.decoder_conv(h, proj, proj_bias, skip=skip)
+                # Match the fused kernel's accumulation mode for the reference.
+                with patch.object(f16, "dispatch", _triton_decoder):
+                    h = f16.decoder_conv(x, w, bias, alpha=alpha, dilation=d, wide=wide)
+                    expected = f16.decoder_conv(h, proj, proj_bias, skip=skip)
                 torch.testing.assert_close(
                     actual, expected, atol=2 * torch.finfo(self.dtype).eps, rtol=0.001
                 )
                 del graph, actual
 
     @torch.inference_mode()
+    @patch("irodori_tts.kernels.f16_dispatcher.dispatch", new=_triton_decoder)
     def test_decoder_residual_padding_and_partial_tiles(self):
 
         from irodori_tts.dacvae_f16 import ChannelsLastConv, Snake, SnakeResidual

@@ -38,7 +38,7 @@ def _swiglu(
         j = p // mt
     else:
         first = p // (nt * GROUP) * GROUP
-        group = tl.minimum(mt - first, GROUP)
+        group = 1 if GROUP == 1 else tl.minimum(mt - first, GROUP)
         i = first + p % group
         j = p % (nt * GROUP) // group
     i *= 128
@@ -76,14 +76,9 @@ def swiglu(x, weight, tile, *, fp16_accum, tma):
     y = x.new_empty(*x.shape[:-1], 3680)
     a, b, tail = x, weight, None
     if tma:
-        from triton.tools.tensor_descriptor import TensorDescriptor
+        from .sm12x import descriptors
 
-        # A single 3D transfer reads corresponding rows of both projections.
-        a = TensorDescriptor.from_tensor(x.view(m, 1280), [128, bk])
-        pair = weight.view(2, 3680, 1280)
-        b = TensorDescriptor.from_tensor(pair, [2, 32 if bn == 96 else bn // 2, bk])
-        if bn == 96:
-            tail = TensorDescriptor.from_tensor(pair, [2, 16, bk])
+        a, b, tail = descriptors.swiglu(x, weight, bn, bk)
     grid = (triton.cdiv(m, 128) * triton.cdiv(7360, bn),)
     _swiglu[grid](a, b, tail, y, m, bn, bk, group, fp16_accum, tma, num_warps=4, num_stages=stages)
     return y

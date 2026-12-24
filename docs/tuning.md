@@ -8,15 +8,28 @@ Kernel tuning chooses among compatible implementations for that layout.
 | Module | Operations |
 | --- | --- |
 | `triton` | Shared RMS normalization, gated products, rotary embeddings, K/V packing, FP16 and BF16 attention, GEMM, fused SwiGLU, guidance, duration prediction and DACVAE synthesis |
-| `cutedsl` | Q/K normalization with RoPE and K/V writes, Snake activation, DACVAE residual blocks, fused SwiGLU and gated attention |
+| `cutedsl` | FP16 projection GEMMs, Q/K normalization with RoPE and K/V writes, Snake activation, DACVAE residual blocks, fused SwiGLU and gated attention |
 | `fa2` | PyTorch variable-length attention |
 | `fa3` | FlashAttention-3 capability probe, prefix attention, packed sequences and paged K/V |
 | `fa4` | FlashAttention-4 variable-length and paged attention on Blackwell |
 | `tuning` | GPU profiles, candidate timing and the local results database |
 
 `f16_dispatcher.py` selects eligible kernels for the current dtype, shape and memory
-layout. `blas.py` provides the cuBLAS and cuBLASLt projection paths.
+layout. `blas.py` provides the cuBLAS HGEMM projection path.
 Installations without CuTe DSL can run both FP16 and BF16 graphs with Triton.
+
+### GPU eligibility
+
+The dispatcher builds an eligible candidate list before consulting a profile,
+the timing cache or the autotuner. A rule that specifies an unavailable kernel
+is skipped. On SM80 and newer, the projection paths can use Triton without
+tensor descriptors, or run a separate GEMM and activation or normalization.
+
+The SM12x projection schedules live under [cutedsl/sm12x](../irodori_tts/kernels/cutedsl/sm12x)
+and [triton/sm12x](../irodori_tts/kernels/triton/sm12x). Only devices with
+compute capability 12.x use the CuTe dense and QKVG projections and the
+CuTe and Triton TMA variants. This is a tuning policy. Hopper and datacenter
+Blackwell support TMA and use the FlashAttention path for the model.
 
 ## Adding a GPU profile
 
@@ -88,7 +101,7 @@ Rules keep the dtype, accumulation mode, weight dimensions and operation
 layout separate. Attention prefers measured batch sizes and has a pooled
 choice for other batches. When measurements at one length disagree across
 contexts or batches, exact exceptions take priority. The runtime still checks
-tile eligibility, determinism, alignment, cuBLASLt version and plan support.
+tile eligibility, determinism and alignment.
 Ordered fallbacks cover unavailable optional kernels. An unmeasured precision
 or operation can still need tuning.
 
@@ -212,13 +225,12 @@ Run all probes for one export inside the subshell before the export command.
 Use a new database and export filename for each independent repeat. `on`
 still reuses SQLite winners. The database stores only the winning time per
 candidate list. To see the margin, inspect `timings` in `autotune._choose`
-during a fresh measurement. For a costly projection, try increasing the
-heuristic `limit` in `blas.candidates` locally. For fusion, inspect
+during a fresh measurement. For fusion, inspect
 `_qkvg_options` and `_swiglu_options` in the dispatcher. Verify that the
 shipping dispatcher can actually select any new configuration.
 
 Copy reproducible exact exceptions into `$work/candidate/my-gpu.json` ahead
-of overlapping ranges. Preserve version checks and portable fallbacks. Widen
+of overlapping ranges. Preserve portable fallbacks. Widen
 a range only after testing both sides of the proposed boundary and at least
 one interior shape. Keep the simpler rule when winners fluctuate.
 
@@ -351,7 +363,27 @@ weight. Tune all three model modes using the same database before exporting.
 The `torch` backend calls PyTorch linear. The `triton` parameters are the
 tile height and width. On Linux and Windows, `cublas` calls HGEMM for FP16
 accumulation using PyTorch's current cuBLAS handle. Both platforms load
-libraries matching PyTorch's CUDA major version.
+libraries matching PyTorch's CUDA major version. HGEMM is also the default
+for FP16 accumulation when no rule matches and tuning is disabled or the
+stream is capturing. One profile covers different cuBLAS versions on the
+same GPU. The library chooses its own implementation for each call.
+
+On SM12x, aligned v5 Small projections with FP16 accumulation
+can also use CuTe DSL. Both variants exchange MMA fragments in shared
+memory to write eight adjacent FP16 values per thread. The input tile
+can cover a partial K dimension, including the 3680-wide down projection.
+
+| Backend | Parameters in order |
+| --- | --- |
+| `cutedsl` | M, N and K tile sizes, pipeline stages, warp rows, warp columns |
+| `cutedsl_tma` | The same six parameters, then K-loop unroll factor and a transpose flag (0 or 1) |
+
+The first variant uses asynchronous per-thread copies. The TMA variant
+prefetches all pipeline stages and refills each stage after the last
+shared-memory read. A transpose flag of 1 swaps the MMA inputs and
+transposes the result during the exchange. This allows additional warp
+shapes without changing checkpoint layout. Keep a compatible fallback
+after these rules for installations without CuTe DSL.
 
 For short sequences, `triton_split` and `triton_atomic` partition K across
 thread blocks. Both take tile height, tile width and partition count.
@@ -359,32 +391,15 @@ thread blocks. Both take tile height, tile width and partition count.
 fixed order in FP32. `triton_atomic` clears its accumulator and adds the
 partials directly. The addition order can vary across replays.
 
-With CUDA 13, `cublaslt` can select an explicit algorithm for any of the three
-modes. Its first four parameters are the algorithm ID, tile ID, custom option and
-stage ID. Split-K plans append the partition count and cuBLASLt reduction
-scheme (1 for in-place, 2 for compute type, 4 for output type). FP32
-accumulation only permits scheme 2 for split-K. Each rule must specify
-`dtype`, `fp16_accum` and the exact cuBLASLt `version` in `when`.
-Place these rules before broader fallbacks.
-
-The dispatcher checks the selected algorithm against the input layout.
-An unavailable library, different version, insufficient alignment or
-unsupported plan lets a later compatible rule match. When tuning a new
-shape, the tuner requests up to eight cuBLASLt candidates each with zero
-and 16 MiB of workspace. It times unique candidates alongside the other
-eligible backends. A profiled algorithm can also be used when absent from
-the heuristic shortlist. Each launch allocates only the scratch space
-required by its checked plan on the current stream.
-
 The tuner times consecutive projections per CUDA graph replay, including
 any initialization and reduction. For small GEMMs it rotates through
 copies of the weight to simulate consecutive DiT layers. These temporary
 copies use at most 128 MiB and are skipped when free memory is low.
-By default, `infer.py` and `profile_inference.py` exclude `triton_atomic` and
-in-place cuBLASLt split-K plans from tuning and profile lookup. Pass
-`--no-model-deterministic` to allow them. Enabling PyTorch deterministic
-algorithms before graph capture always excludes them. A fixed reduction
-order can still produce different rounding from an unsplit GEMM.
+By default, `infer.py` and `profile_inference.py` exclude `triton_atomic`
+from tuning and profile lookup. Pass `--no-model-deterministic` to allow it.
+Enabling PyTorch deterministic algorithms before graph capture always
+excludes it. A fixed reduction order can still produce different rounding
+from an unsplit GEMM.
 
 ## DiT query, key, value and attention gate
 
@@ -402,6 +417,12 @@ and column order. Order 0 walks the joined weight in storage order. Order
 1 alternates Q, K, V and gate tiles. Only the TMA variant requires tensor
 descriptors.
 
+The `cutedsl` variant uses the six tile and warp parameters of the
+CuTe DSL projection GEMM. It exchanges fragments in shared memory so
+eight lanes can normalize and rotate one head. It writes the target
+portion of the K/V cache and the compact gate directly. It requires
+FP16 accumulation and SM12x.
+
 ## DiT gate and up projections
 
 The `swiglu` rules select a complete gate/up projection and activation for
@@ -416,9 +437,10 @@ separately tuned down projection.
 | `triton` | Output tile width before activation, K tile, stages, row grouping |
 | `triton_tma` | Same as `triton`, with a 3D tensor descriptor for the two weight halves |
 | `cutedsl` | Tile M, tile N before activation, stages, column grouping |
+| `cutedsl_tma` | The eight TMA projection GEMM parameters, with N measured before activation |
 
 The Triton kernels use 128 rows per tile. Row grouping zero traverses all
-rows of a column tile first. The CuTe DSL kernel uses a K tile of 32 and
+rows of a column tile first. The `cutedsl` kernel uses a K tile of 32 and
 interleaves groups of eight gate and up rows during the asynchronous copy.
 Its candidates cover N widths from 64 through 224 in steps of 32. Each
 tile produces N/2 output columns. For example, a width of 160 covers the
@@ -426,11 +448,25 @@ joined projection in 46 tiles with no partial column tile. At widths 192
 and 224, the tuner uses 128 rows for FP16 accumulation and 64 rows for
 FP32 accumulation to limit register pressure.
 
+The `cutedsl_tma` kernel loads both halves of a gate/up tile using one
+3D descriptor. It applies SiLU to the gate and multiplies by the up
+projection during the vectorized output exchange. It requires FP16
+accumulation and SM12x.
+
 Profiles can list a second backend for the same shape when an optional
 dependency is unavailable. With tuning disabled, unmatched shapes use
 separate projection and activation launches.
 
 ## DACVAE residual convolutions
+
+For both `conv` and `upsample`, the tuner compares Triton tiles against
+`cudnn` with `param: []` when PyTorch has cuDNN enabled and available.
+This includes the codec sweeps on Hopper and datacenter Blackwell.
+The cuDNN path uses channels-last 2D convolutions with a singleton height.
+Upsampling uses a transposed convolution with bias. The seven-tap and
+pointwise convolutions use a separate kernel to apply the bias and Snake
+or residual addition. The tuner includes that kernel in the timing.
+Generated ranges that select cuDNN include a Triton fallback.
 
 The `decoder_residual` rule matches `dtype`, `batch`, `time`, `c`, `dilation`
 and `wide`. Both backends use `param: []`. The `conv` backend runs two
@@ -442,8 +478,10 @@ activations and 16-byte-aligned tensors.
 The first Snake activation runs separately. The fused kernel keeps the
 output of the seven-tap convolution and the following Snake activation
 in shared memory for the pointwise convolution and residual addition.
-The `wide` flag selects FP32 accumulation for the seven-tap convolution.
-The pointwise convolution always accumulates in FP32.
+For Triton and CuTe DSL, `wide` selects FP32 accumulation for the seven-tap
+convolution or upsampling. The pointwise kernel always accumulates in FP32.
+cuDNN selects its own algorithm for the input dtype. Allowing FP16
+accumulation does not require cuDNN to use it.
 
 ## Trace a rule to its kernel
 
@@ -462,4 +500,4 @@ The launch code determines how each backend interprets `param`.
    backend launch. For attention these branches lead to
    [Triton](../irodori_tts/kernels/triton/attention.py) and
    [CuTe DSL](../irodori_tts/kernels/cutedsl/attention.py).
-   For projection algorithms, see [blas.py](../irodori_tts/kernels/blas.py).
+   For cuBLAS HGEMM, see [blas.py](../irodori_tts/kernels/blas.py).

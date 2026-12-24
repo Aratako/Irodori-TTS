@@ -9,7 +9,6 @@ from ..flash import prefer_flash_attention
 from ..triton.attention import pack_key_mask
 from ..workspace import ContextLayout
 from . import autotune
-from .profile import uses_atomics
 
 # The sampler pads a 25 Hz target to 32 tokens. Several CFG branches can
 # produce the same projection shape, even when their attention layouts differ.
@@ -204,9 +203,9 @@ def run(device, full):
             sweep.decoder()
         # A non-atomic winner also wins in the restricted candidate set.
         for sig, choice in autotune.measurements(device):
-            if sig[0] != "gemm" or not uses_atomics(*choice):
+            if sig[0] != "gemm" or choice[0] != "triton_atomic":
                 continue
-            _, kind, m, n, k, _, half = sig
+            _, kind, m, n, k, half = sig
             dtype = torch.float16 if kind == "fp16" else torch.bfloat16
             sweep = Sweep(device, dtype, full)
             f16.half_linear(

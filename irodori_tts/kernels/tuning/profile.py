@@ -8,11 +8,9 @@ from pathlib import Path
 
 import torch
 
-from ..blas import inplace_reduction
-
 SCHEMA = 1
 FIELDS = {
-    "gemm": "dtype m n k version fp16_accum",
+    "gemm": "dtype m n k fp16_accum",
     "swiglu": "dtype m fp16_accum",
     "qkvg": "dtype m fp16_accum",
     "duration_readout": "dtype rows d",
@@ -25,23 +23,23 @@ FIELDS = {
     "snake": "dtype rows c biased",
 }
 
-# cuBLASLt split-K plans append the partition count and reduction scheme.
 PARAM_COUNTS = {
     "gemm": {
         "torch": 0,
         "cublas": 0,
-        "cublaslt": (4, 6),
+        "cutedsl": 6,
+        "cutedsl_tma": 8,
         "triton": 2,
         "triton_split": 3,
         "triton_atomic": 3,
     },
-    "swiglu": {"gemm": 0, "triton": 4, "triton_tma": 4, "cutedsl": 4},
-    "qkvg": {"gemm": 0, "triton": 6, "triton_tma": 6},
+    "swiglu": {"gemm": 0, "triton": 4, "triton_tma": 4, "cutedsl": 4, "cutedsl_tma": 8},
+    "qkvg": {"gemm": 0, "triton": 6, "triton_tma": 6, "cutedsl": 6},
     "duration_readout": {"triton": 1},
     "duration_modulation": {"triton": 1, "torch": 0},
     "attention": {"triton": 3, "cutedsl": 1},
-    "upsample": {"triton": 2},
-    "conv": {"triton": 3},
+    "upsample": {"triton": 2, "cudnn": 0},
+    "conv": {"triton": 3, "cudnn": 0},
     "decoder_residual": {"conv": 0, "cutedsl": 0},
     "qk": {"triton": 0, "cutedsl": 1},
     "snake": {"triton": 0, "cutedsl": 1},
@@ -59,10 +57,6 @@ class Device:
 def identify(device):
     p = torch.cuda.get_device_properties(device)
     return Device(p.name.removeprefix("NVIDIA "), (p.major, p.minor), p.multi_processor_count)
-
-
-def uses_atomics(backend, param):
-    return backend == "triton_atomic" or (backend == "cublaslt" and inplace_reduction(param))
 
 
 def dimensions(signature):
@@ -104,21 +98,10 @@ def _validate(op, rule):
     count = PARAM_COUNTS[op][backend]
     if (
         not isinstance(param, list)
-        or len(param) not in (count if isinstance(count, tuple) else (count,))
+        or len(param) != count
         or any(type(v) is not int or not 0 <= v < 2**31 for v in param)
     ):
         raise ValueError(f"Expected {count} integer parameters for {op}/{backend}")
-    if backend == "cublaslt":
-        if len(param) == 6 and (param[4] < 2 or param[5] not in (1, 2, 4)):
-            raise ValueError("Invalid cuBLASLt split count or reduction scheme")
-        if type(when.get("version")) is not int or when["version"] <= 0:
-            raise ValueError("cuBLASLt requires an exact library version")
-        if "dtype" not in when or "fp16_accum" not in when:
-            raise ValueError("cuBLASLt requires explicit dtype and fp16_accum")
-        if when["dtype"] == "bf16" and when["fp16_accum"]:
-            raise ValueError("BF16 projections require FP32 accumulation")
-    elif "version" in when:
-        raise ValueError("Only cuBLASLt algorithms are pinned to a library version")
     if backend in ("triton_split", "triton_atomic") and param[2] < 2:
         raise ValueError("Split-K requires at least two partitions")
 
@@ -174,7 +157,7 @@ def _profiles():
 
 
 @cache
-def lookup(device, signature, options=None, dynamic=None):
+def lookup(device, signature, options=None):
     gpu = identify(device)
     values = dimensions(signature)
     op = signature[0]
@@ -182,11 +165,7 @@ def lookup(device, signature, options=None, dynamic=None):
         for rule in profiles.get(gpu, {}).get(op, ()):
             if all(_matches(values[k], v) for k, v in rule["when"].items()):
                 choice = (rule["backend"], tuple(rule["param"]))
-                if (
-                    options is None
-                    or choice in options
-                    or (dynamic is not None and dynamic.supports(choice))
-                ):
+                if options is None or choice in options:
                     return choice
     return None
 
@@ -196,14 +175,8 @@ def document(gpu, environment, entries):
     for signature, (backend, param) in entries:
         op = signature[0]
         rule = {"when": dimensions(signature), "backend": backend, "param": list(param)}
-        if backend != "cublaslt":
-            rule["when"].pop("version", None)
         _validate(op, rule)
         rules.setdefault(op, []).append(rule)
-    if "gemm" in rules:
-        # Aligned and unaligned inputs can have the same shape. Keep their
-        # version-specific plans ahead of the general fallback on export.
-        rules["gemm"].sort(key=lambda row: row["backend"] != "cublaslt")
     if not rules:
         raise ValueError("No measured configurations for this device and software stack")
     return {"schema": SCHEMA, "device": asdict(gpu), "environment": environment, "rules": rules}

@@ -42,33 +42,31 @@ class ProfileTests(unittest.TestCase):
             yield
 
     def test_projection_ranges_and_compatibility(self):
-        def sig(m, version=130800, half=True):
-            return ("gemm", "fp16", m, 1280, 3680, version, half)
+        def sig(m, half=True):
+            return ("gemm", "fp16", m, 1280, 3680, half)
 
         atomic = ("triton_atomic", (64, 64, 8))
-        lt = ("cublaslt", (67, 13, 18, 36))
-        with self.generated_profile([(sig(128), atomic), (sig(384), lt), (sig(768), lt)]):
+        tile = ("triton", (128, 128))
+        with self.generated_profile([(sig(128), atomic), (sig(384), tile), (sig(768), tile)]):
             self.assertEqual(profile.lookup(0, sig(256)), atomic)
-            self.assertEqual(profile.lookup(0, sig(257)), lt)
-            self.assertEqual(profile.lookup(0, sig(1504)), lt)
+            self.assertEqual(profile.lookup(0, sig(257)), tile)
+            self.assertEqual(profile.lookup(0, sig(1504)), tile)
             self.assertEqual(profile.lookup(0, sig(160), (TORCH, CUBLAS)), CUBLAS)
-            self.assertEqual(profile.lookup(0, sig(640, version=130900)), CUBLAS)
             self.assertEqual(profile.lookup(0, sig(640), (TORCH,)), TORCH)
             self.assertIsNone(profile.lookup(0, sig(640, half=False)))
-            self.assertIsNone(profile.lookup(0, ("gemm", "fp16", 640, 1280, 1280, 130800, True)))
+            self.assertIsNone(profile.lookup(0, ("gemm", "fp16", 640, 1280, 1280, True)))
 
     def test_atomic_and_deterministic_gemm_ranges_share_boundaries(self):
         def sig(m):
-            return ("gemm", "fp16", m, 1280, 3680, 130401, True)
+            return ("gemm", "fp16", m, 1280, 3680, True)
 
         split = ("triton_split", (64, 64, 4))
-        for atomic in (("triton_atomic", (64, 64, 8)), ("cublaslt", (67, 13, 18, 36, 4, 1))):
-            profile.lookup.cache_clear()
-            entries = [(sig(128), split), (sig(128), atomic), (sig(384), CUBLAS)]
-            with self.subTest(atomic=atomic), self.generated_profile(entries):
-                self.assertEqual(profile.lookup(0, sig(256), (split, CUBLAS)), split)
-                self.assertEqual(profile.lookup(0, sig(256), (atomic, split, CUBLAS)), atomic)
-                self.assertEqual(profile.lookup(0, sig(257), (atomic, split, CUBLAS)), CUBLAS)
+        atomic = ("triton_atomic", (64, 64, 8))
+        entries = [(sig(128), split), (sig(128), atomic), (sig(384), CUBLAS)]
+        with self.generated_profile(entries):
+            self.assertEqual(profile.lookup(0, sig(256), (split, CUBLAS)), split)
+            self.assertEqual(profile.lookup(0, sig(256), (atomic, split, CUBLAS)), atomic)
+            self.assertEqual(profile.lookup(0, sig(257), (atomic, split, CUBLAS)), CUBLAS)
 
     def test_attention_ranges_preserve_context_and_batch_exceptions(self):
         def sig(batch, t, length):
@@ -122,6 +120,49 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile.lookup(0, sig, (("conv", ()),)), ("conv", ()))
             self.assertIsNone(profile.lookup(0, (*sig[:-1], False)))
 
+    def test_cudnn_profile_retains_portable_tiles(self):
+        cudnn = ("cudnn", ())
+        cases = [
+            (("upsample", "bf16", 1, 125, 768, 12, True), ("triton", (64, 64))),
+            (("conv", "fp16", 1, 240000, 96, 9, False, True), ("triton", (64, 32, 32))),
+        ]
+        with self.generated_profile([(sig, cudnn) for sig, _ in cases]):
+            for sig, tile in cases:
+                self.assertEqual(profile.lookup(0, sig, (tile, cudnn)), cudnn)
+                self.assertEqual(profile.lookup(0, sig, (tile,)), tile)
+
+    @unittest.skipUnless(importlib.util.find_spec("triton"), "requires Triton")
+    def test_projection_candidates_and_profile_fallback_by_architecture(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        sig = ("qkvg", "fp16", 384, True)
+        tma = ("triton_tma", (64, 64, 32, 3, 1, 0))
+        with (
+            self.generated_profile([(sig, tma)]),
+            patch.object(f16, "_cute", return_value=object()),
+            patch.object(f16, "find_spec", return_value=object()),
+        ):
+            for sm in ((8, 0), (8, 9), (9, 0), (10, 0), (11, 0), (12, 0), (12, 1)):
+                with (
+                    self.subTest(sm=sm),
+                    patch.object(torch.cuda, "get_device_capability", return_value=sm),
+                ):
+                    # Bypass the caches so simulated devices never affect actual launches.
+                    dense = f16._cute_gemm_options.__wrapped__(0, 1280, 3680)
+                    qkvg = f16._qkvg_options.__wrapped__(0, True)
+                    swiglu = f16._swiglu_options.__wrapped__(0, True)
+                    specialized = sm[0] == 12
+                    self.assertEqual(bool(dense), specialized)
+                    self.assertEqual("cutedsl" in dict(qkvg), specialized)
+                    for choices in (qkvg, swiglu):
+                        self.assertIn(("gemm", ()), choices)
+                        self.assertIn("triton", dict(choices))
+                        self.assertEqual("triton_tma" in dict(choices), specialized)
+                    self.assertEqual("cutedsl_tma" in dict(swiglu), specialized)
+                    self.assertEqual(
+                        profile.lookup(0, sig, qkvg), tma if specialized else ("gemm", ())
+                    )
+
     def test_device_matching(self):
         sig = ("attention", "fp16", 1, 75, 75, 20, False, True)
         for gpu in (
@@ -150,58 +191,20 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile.lookup(0, sig, (TRITON, CUTE32)), CUTE32)
             self.assertEqual(profile.lookup(0, sig, (TRITON,)), TRITON)
 
-    def test_bundled_blas_plans_have_portable_fallbacks(self):
+    def test_bundled_projection_fallbacks(self):
         _, bundled = profile._profiles()
-        rules = bundled[DESKTOP]["gemm"]
-        plans = [rule for rule in rules if rule["backend"] == "cublaslt"]
-        self.assertTrue(plans)
-        with patch.object(profile, "identify", return_value=DESKTOP):
-            for plan in plans:
-                when = plan["when"]
-                m = when.get("m", 128)
-                if isinstance(m, list):
-                    m = m[0] or 32
-                sig = ("gemm", when["dtype"], m, when["n"], when["k"], 0, when["fp16_accum"])
-                options = (TORCH, ("triton", (64, 64)))
-                if when["fp16_accum"]:
-                    options += (CUBLAS,)
-                with self.subTest(shape=sig):
-                    algo = ("cublaslt", tuple(plan["param"]))
-                    pinned = (*sig[:-2], when["version"], sig[-1])
-                    self.assertEqual(profile.lookup(0, pinned, (algo,)), algo)
-                    self.assertIsNone(profile.lookup(0, sig, (algo,)))
-                    self.assertIn(profile.lookup(0, sig, options), options)
-
-    def test_split_k_profile_compatibility(self):
-        sig = ("gemm", "fp16", 128, 1280, 3680, 130800, True)
-        atomic = ("triton_atomic", (64, 128, 8))
-        fixed = ("triton_split", (128, 128, 8))
-        lt = ("cublaslt", (67, 28, 23, 35, 6, 2))
-        doc = profile.document(DESKTOP, {}, [(sig, c) for c in (atomic, fixed, lt)])
-        with TemporaryDirectory() as folder:
-            path = Path(folder) / "split.json"
-            path.write_text(json.dumps(doc), encoding="utf8")
-            gpu, rules = profile.read_profile(path)
-        with (
-            patch.object(profile, "identify", return_value=gpu),
-            patch.object(profile, "_profiles", return_value=({gpu: rules}, {})),
-        ):
-            self.assertEqual(profile.lookup(0, sig, (fixed, atomic, lt)), lt)
-            self.assertEqual(profile.lookup(0, sig, (fixed, atomic)), atomic)
-            self.assertEqual(profile.lookup(0, sig, (fixed,)), fixed)
-        for params in ((67, 28, 23, 35, 1, 2), (67, 28, 23, 35, 4, 0)):
-            with self.assertRaises(ValueError):
-                profile.document(DESKTOP, {}, [(sig, ("cublaslt", params))])
-
-    def test_export_places_version_specific_plan_before_fallback(self):
-        sig = ("gemm", "fp16", 1152, 7360, 1280)
-        algo = ("cublaslt", (67, 202, 128, 35))
-        doc = profile.document(
-            DESKTOP, {}, [((*sig, 0, True), CUBLAS), ((*sig, 130800, True), algo)]
-        )
-        plan, fallback = doc["rules"]["gemm"]
-        self.assertEqual(plan["when"]["version"], 130800)
-        self.assertNotIn("version", fallback["when"])
+        for gpu, rules in bundled.items():
+            with patch.object(profile, "identify", return_value=gpu):
+                profile.lookup.cache_clear()
+                for rule in rules.get("gemm", ()):
+                    when = rule["when"]
+                    m = when.get("m", 128)
+                    if isinstance(m, list):
+                        m = m[0] or 32
+                    sig = ("gemm", when["dtype"], m, when["n"], when["k"], when["fp16_accum"])
+                    with self.subTest(gpu=gpu, shape=sig):
+                        options = (TORCH, ("triton", (64, 64)))
+                        self.assertIn(profile.lookup(0, sig, options), options)
 
     def test_bundled_profile_without_cute(self):
         with patch.object(profile, "identify", return_value=DESKTOP):
@@ -220,14 +223,13 @@ class ProfileTests(unittest.TestCase):
     def test_invalid_backend_and_parameters(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "a.json"
-            sig = ("gemm", "fp16", 1, 2, 3, 0, True)
+            sig = ("gemm", "fp16", 1, 2, 3, True)
             for change in (
                 {"use": "blas"},
                 {"backend": "cutedsl"},
                 {"backend": "triton", "param": [64]},
                 {"backend": "triton", "param": [64, False]},
-                {"backend": "cublaslt", "param": [67, 202, 128, 35]},
-                {"backend": "cublaslt", "param": [1, 2, 3, 4], "when": {"version": 130800}},
+                {"backend": "triton_split", "param": [64, 64, 1]},
                 {"param": None},
                 {"when": {"fp16_accum": 1}},
             ):
@@ -243,7 +245,7 @@ class ProfileTests(unittest.TestCase):
     def test_invalid_and_duplicate_profiles(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "a.json"
-            doc = profile.document(DESKTOP, {}, [(("gemm", "fp16", 1, 2, 3, 0, True), CUBLAS)])
+            doc = profile.document(DESKTOP, {}, [(("gemm", "fp16", 1, 2, 3, True), CUBLAS)])
             path.write_text(json.dumps(doc))
             (path.parent / "b.json").write_text(json.dumps(doc))
             with self.assertRaisesRegex(ValueError, "Duplicate"):
@@ -326,7 +328,7 @@ class TuningTests(unittest.TestCase):
             name="NVIDIA Example GPU", major=8, minor=9, multi_processor_count=65
         )
         self.enterContext(patch.object(torch.cuda, "get_device_properties", return_value=props))
-        self.signature = ("gemm", 32, 128, 128, 130800, True)
+        self.signature = ("gemm", 32, 128, 128, True)
         self.reset()
         self.addCleanup(self.reset)
 
@@ -350,7 +352,7 @@ class TuningTests(unittest.TestCase):
         # A shared database can hold both measurements from an unrelated model
         # and some results from an interrupted sweep.
         self.run_kernel()
-        self.signature = ("gemm", 128, 1280, 3680, 130800, True)
+        self.signature = ("gemm", 128, 1280, 3680, True)
         self.measure.side_effect = [2.0, 1.0]
         self.run_kernel()
         self.measure.reset_mock()
@@ -373,6 +375,12 @@ class TuningTests(unittest.TestCase):
         self.assertEqual({r["when"]["n"] for r in rules["gemm"]}, {1280})
         self.assertNotIn("m", rules["gemm"][0]["when"])
         self.assertEqual(rules["gemm"][0]["backend"], "cublas")
+
+    def test_cudnn_workspace_exhaustion_keeps_measured_tile(self):
+        self.signature = ("conv", 1, 2880000, 96, 9, False, True)
+        tile = ("triton", (64, 32, 32))
+        self.measure.side_effect = [1.0, torch.cuda.OutOfMemoryError()]
+        self.assertEqual(self.run_kernel((tile, ("cudnn", ()))), tile)
 
     def test_launch_uses_tensor_device_even_on_cache_hits(self):
         stack = [torch.device("cuda:0")]
@@ -420,38 +428,6 @@ class TuningTests(unittest.TestCase):
         self.assertEqual(len(rules), 2)
         selected = {r["when"]["fp16_accum"]: (r["backend"], tuple(r["param"])) for r in rules}
         self.assertEqual(selected, {True: triton, False: TORCH})
-        self.assertTrue(all("version" not in r["when"] for r in rules))
-
-    def test_dynamic_gemm_candidates_roundtrip_and_fallback(self):
-        from unittest.mock import Mock
-
-        algo = ("cublaslt", (67, 202, 128, 35))
-        dynamic = Mock()
-        dynamic.candidates.return_value = (algo,)
-        dynamic.supports.side_effect = lambda choice: choice == algo
-
-        def run():
-            return self.tuning.dispatch(
-                self.x, self.signature, (TORCH, CUBLAS), lambda c: c, dynamic=dynamic
-            )
-
-        self.capturing.return_value = True
-        self.assertEqual(run(), TORCH)
-        dynamic.candidates.assert_not_called()
-        self.capturing.return_value = False
-        self.measure.side_effect = [4.0, 2.0, 1.0]
-        self.assertEqual(run(), algo)
-        doc = self.tuning.Results(self.x.device).export()
-        self.assertEqual(set(doc["rules"]), {"gemm"})
-        self.assertEqual(doc["rules"]["gemm"][0]["when"]["version"], 130800)
-        (self.folder / "gpu.json").write_text(json.dumps(doc))
-        self.reset()
-        os.environ["IRODORI_AUTOTUNE"] = "off"
-        self.assertEqual(run(), algo)
-        self.reset()
-        dynamic.supports.side_effect = lambda choice: False
-        self.assertEqual(run(), TORCH)
-        dynamic.candidates.assert_called_once()
 
     def test_dtype_separates_tuning_cache_and_profile_rules(self):
         self.assertEqual(self.run_kernel(), CUBLAS)

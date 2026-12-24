@@ -573,7 +573,9 @@ inference to run without graph replay.
 CuTe DSL adds candidates for gated attention, query and key normalization
 with rotary embeddings, fused SwiGLU and the codec's Snake activation.
 On SM90 and newer GPUs it can also fuse the two convolutions in each
-96-channel DACVAE residual block. The runtime considers these kernels
+96-channel DACVAE residual block. With FP16 model accumulation enabled,
+these GPUs can use CuTe DSL for projection GEMMs, fused QKVG and
+TMA-fed SwiGLU. The runtime considers these kernels
 automatically when the packages and tensor layout allow it.
 To try them, run `uv pip install 'nvidia-cutlass-dsl[cu13]==4.9.0' apache-tvm-ffi`
 after syncing `cu132`.

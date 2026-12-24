@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 
-from .profile import _validate, uses_atomics
+from .profile import _validate
 
 # Keep the weight geometry, arithmetic mode and layout in separate groups.
 # Batch changes the number of independent decoder rows, not their strides.
@@ -21,9 +21,7 @@ _AXIS = {
 
 
 def _rule(when, choice):
-    backend, param, version = choice
-    if version is not None:
-        when = {**when, "version": version}
+    backend, param = choice
     return {"when": when, "backend": backend, "param": list(param)}
 
 
@@ -43,8 +41,7 @@ def _intervals(axis, when, points):
 
 
 def _fallbacks(op, when):
-    # A different library version, alignment, determinism setting or missing
-    # optional package can disqualify the nearest measurement at dispatch.
+    # Determinism and optional packages can restrict the available backends.
     if op == "gemm":
         if when["fp16_accum"]:
             yield "cublas", ()
@@ -70,7 +67,7 @@ def _generalize(op, rules):
     for rule in rules:
         fields = rule["when"].copy()
         size = fields.pop(axis)
-        choice = (rule["backend"], tuple(rule["param"]), fields.pop("version", None))
+        choice = (rule["backend"], tuple(rule["param"]))
         if op == "attention":
             fields.pop("length")
             batches[tuple(fields.items())][size][choice] += 1
@@ -87,11 +84,19 @@ def _generalize(op, rules):
         output.extend(_intervals(axis, dict(key), points))
     for key, points in groups.items():
         when = dict(key)
-        output.extend(_intervals(axis, when, points))
-        if op == "attention" and any(("cutedsl", (32,), None) in p for p in points.values()):
-            output.append(_rule(when, ("cutedsl", (32,), None)))
-        for backend, param in _fallbacks(op, when):
-            fallback = _rule(when, (backend, param, None))
+        for rule in _intervals(axis, when, points):
+            # HGEMM wins still bound neighboring tiles. The group fallback
+            # covers those gaps and machines without the winning backend.
+            if op == "gemm" and when["fp16_accum"] and rule["backend"] == "cublas":
+                continue
+            output.append(rule)
+        if any(("cudnn", ()) in p for p in points.values()):
+            tile = (64, 64) if op == "upsample" else (64, 32, 32)
+            output.append(_rule(when, ("triton", tile)))
+        if op == "attention" and any(("cutedsl", (32,)) in p for p in points.values()):
+            output.append(_rule(when, ("cutedsl", (32,))))
+        for choice in _fallbacks(op, when):
+            fallback = _rule(when, choice)
             if fallback not in output:
                 output.append(fallback)
     for rule in output:
@@ -103,7 +108,7 @@ def _gemms(rules):
     # An atomic winner and its deterministic alternative cover the same shape.
     # Interpolate both against the same neighbors so their boundaries agree.
     def atomic(rule):
-        return uses_atomics(rule["backend"], rule["param"])
+        return rule["backend"] == "triton_atomic"
 
     def shape(rule):
         return tuple(rule["when"][k] for k in ("dtype", "m", "n", "k", "fp16_accum"))

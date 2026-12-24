@@ -13,7 +13,7 @@ from .triton.norm import gated_product
 from .triton.norm import qk as triton_qk
 from .triton.qkvg import project as triton_qkvg
 from .triton.swiglu import swiglu as triton_swiglu
-from .tuning.autotune import ProjectionTrial, UnsupportedCandidate, dispatch
+from .tuning.autotune import ProjectionTrial, dispatch
 
 # Both vector kernels use the same CuTe thread counts.
 _VECTOR_OPTIONS = (("triton", ()), ("cutedsl", (64,)), ("cutedsl", (128,)))
@@ -58,6 +58,47 @@ def _split_options(m, n, k, fp16_accum, allow_atomics):
     )
 
 
+@cache
+def _cute_gemm_options(device, n, k):
+    # These tiles target SM12x warp-level MMA and a 97 KiB shared-memory budget.
+    if torch.cuda.get_device_capability(device)[0] != 12 or _cute() is None:
+        return ()
+    # M, N, K, stages and the two dimensions of the warp grid.
+    tiles = [
+        (128, 128, 32, 3, 2, 2),
+        (128, 128, 32, 3, 4, 2),
+        (192, 192, 32, 3, 2, 4),
+        (192, 192, 32, 3, 4, 2),
+        (192, 128, 32, 3, 4, 2),
+        (128, 128, 64, 3, 2, 4),
+        (64, 128, 64, 4, 2, 4),
+    ]
+    if n == 1280:
+        tiles.extend(
+            (
+                (32, 64, 64, 6, 2, 2),
+                (64, 64, 64, 6 if k == 3680 else 4, 2, 2),
+                (96, 64, 64, 4, 2, 2),
+                (96, 96, 64, 4, 2, 2),
+                (96, 128, 64, 3, 2, 2),
+                (128, 64, 64, 4, 4, 2),
+                (144, 128, 32, 3, 1, 8),
+            )
+        )
+        tma = (
+            (144, 128, 64, 2, 4, 2, 2, 1),
+            (192, 192, 64, 2, 4, 2, 2, 0),
+            (96, 64, 64, 4, 2, 2, 2, 0),
+        )
+    else:
+        tma = (
+            (128, 128, 64, 3, 2, 4, 1, 0),
+            (128, 192, 64, 2, 2, 4, 2, 0),
+            (256, 128, 64, 2, 4, 2, 2, 0),
+        )
+    return tuple(("cutedsl", t) for t in tiles) + tuple(("cutedsl_tma", t) for t in tma)
+
+
 def half_linear(x, weight, *, fp16_accum=True, deterministic=False):
     n, k = weight.shape
     if not (
@@ -74,7 +115,8 @@ def half_linear(x, weight, *, fp16_accum=True, deterministic=False):
     fp16_accum = fp16_accum and x.dtype == torch.float16
     options = (("torch", ()), ("triton", (64, 64)), ("triton", (128, 128)))
     if fp16_accum and blas.available():
-        options += (("cublas", ()),)
+        # The first candidate also handles profile misses during graph capture.
+        options = (("cublas", ()),) + options
     elif (
         not fp16_accum
         and x.dtype == torch.float16
@@ -86,29 +128,31 @@ def half_linear(x, weight, *, fp16_accum=True, deterministic=False):
     m = x.numel() // k
     allow_atomics = not deterministic and not torch.are_deterministic_algorithms_enabled()
     options += _split_options(m, n, k, fp16_accum, allow_atomics)
-    aligned = x.data_ptr() % 256 == 0 and weight.data_ptr() % 256 == 0
-    version = blas.lt_version() if aligned else None
-    problem = (
-        blas.LtProblem(x.device, m, n, k, x.dtype, fp16_accum, allow_atomics) if version else None
-    )
 
-    def run(choice, weight=weight, *, trial=False):
+    # CuTe uses signed 32-bit element offsets, including the padded edge tile.
+    if (
+        fp16_accum
+        and (n, k) in ((1280, 1280), (1280, 3680), (5120, 1280), (7360, 1280))
+        and 0 < m
+        and (m + 256) * max(n, k) < 2**31
+        and _vectorizable(x, weight)
+    ):
+        options += _cute_gemm_options(x.device, n, k)
+
+    def run(choice, weight=weight):
         backend, param = choice
-        if backend == "cublaslt":
-            y = x.new_empty(*x.shape[:-1], n)
-            with torch.cuda.device(x.device):
-                if blas.try_matmul(x, weight, y, param, fp16_accum=fp16_accum):
-                    return y
-            if trial:
-                raise UnsupportedCandidate
-            if fp16_accum and blas.available():
-                return blas.hgemm(x, weight, y)
-            # A recursive closure would retain every projection input until cyclic GC.
-            backend, param = options[0]
         if backend == "torch":
             return F.linear(x, weight)
         if backend == "cublas":
             return blas.hgemm(x, weight, x.new_empty(*x.shape[:-1], n))
+        if backend == "cutedsl":
+            from .cutedsl.sm12x.gemm import linear
+
+            return linear(x, weight, param)
+        if backend == "cutedsl_tma":
+            from .cutedsl.sm12x.gemm_tma import linear
+
+            return linear(x, weight, param)
         if backend in ("triton_split", "triton_atomic"):
             return gemm.split_linear(
                 x, weight, param, fp16_accum=fp16_accum, atomic=backend == "triton_atomic"
@@ -117,11 +161,10 @@ def half_linear(x, weight, *, fp16_accum=True, deterministic=False):
 
     return dispatch(
         x,
-        ("gemm", m, n, k, version or 0, fp16_accum),
+        ("gemm", m, n, k, fp16_accum),
         options,
         run,
-        trial=ProjectionTrial(lambda choice, w: run(choice, w, trial=True), weight, m),
-        dynamic=problem,
+        trial=ProjectionTrial(run, weight, m),
     )
 
 
@@ -135,7 +178,7 @@ def project(x, weight, glu=False):
 def _swiglu_options(device, fp16_accum):
     options = (("gemm", ()), ("triton", (128, 32, 3, 0)))
     major = torch.cuda.get_device_capability(device)[0]
-    if major >= 9 and find_spec("triton.tools.tensor_descriptor") is not None:
+    if major == 12 and find_spec("triton.tools.tensor_descriptor") is not None:
         options += tuple(
             ("triton_tma", tile)
             for tile in (
@@ -148,6 +191,8 @@ def _swiglu_options(device, fp16_accum):
                 (64, 64, 3, 0),
             )
         )
+    if major == 12 and fp16_accum and _cute() is not None:
+        options += (("cutedsl_tma", (192, 192, 64, 2, 4, 2, 2, 0)),)
     if major >= 8 and _cute() is not None:
         # Limit the accumulator footprint of wide tiles with FP32 accumulation.
         wide_m = 128 if fp16_accum else 64
@@ -190,9 +235,13 @@ def swiglu(x, weight, *, fp16_accum=True, deterministic=False):
         if backend == "gemm":
             return separate()
         if backend == "cutedsl":
-            from .cutedsl.swiglu import swiglu as cute_swiglu
+            from .cutedsl.gemm import swiglu as cute_swiglu
 
             return cute_swiglu(x, weight, tile, fp16_accum=fp16_accum)
+        if backend == "cutedsl_tma":
+            from .cutedsl.sm12x.gemm_tma import linear
+
+            return linear(x, weight, tile, glu=True)
         return triton_swiglu(x, weight, tile, fp16_accum=fp16_accum, tma=backend == "triton_tma")
 
     options = _swiglu_options(x.device, fp16_accum)
@@ -221,12 +270,10 @@ def qk(x, attn, start, kv=None):
 
 
 @cache
-def _qkvg_options(device):
+def _qkvg_options(device, fp16_accum):
     options = (("gemm", ()), ("triton", (64, 64, 32, 3, 1, 1)), ("triton", (128, 128, 32, 3, 1, 1)))
-    if (
-        torch.cuda.get_device_capability(device)[0] >= 9
-        and find_spec("triton.tools.tensor_descriptor") is not None
-    ):
+    major = torch.cuda.get_device_capability(device)[0]
+    if major == 12 and find_spec("triton.tools.tensor_descriptor") is not None:
         options += tuple(
             ("triton_tma", tile)
             for tile in (
@@ -238,6 +285,16 @@ def _qkvg_options(device):
                 (128, 128, 32, 3, 1, 0),
                 (128, 128, 32, 3, 1, 1),
                 (128, 128, 32, 4, 2, 1),
+            )
+        )
+    if major == 12 and fp16_accum and _cute() is not None:
+        options += tuple(
+            ("cutedsl", tile)
+            for tile in (
+                (64, 128, 64, 4, 2, 4),
+                (128, 128, 32, 3, 4, 2),
+                (128, 128, 32, 3, 2, 2),
+                (192, 128, 32, 3, 4, 2),
             )
         )
     return options
@@ -253,6 +310,11 @@ def qkvg(x, weight, attn, start, kv, *, fp16_accum, deterministic=False):
             combined = half_linear(x, weight, fp16_accum=half, deterministic=deterministic)
             q, k = qk(combined, attn, start, kv)
             return q, k, combined
+        if backend == "cutedsl":
+            from .cutedsl.sm12x.gemm import qkvg as cute_qkvg
+
+            q, gate = cute_qkvg(x, weight, attn, start, kv, tile)
+            return q, kv[0], gate
         q, gate = triton_qkvg(
             x, weight, attn, start, kv, tile, fp16_accum=half, tma=backend == "triton_tma"
         )
@@ -268,7 +330,11 @@ def qkvg(x, weight, attn, start, kv, *, fp16_accum, deterministic=False):
         return run(("gemm", ()))
     m = x.numel() // 1280
     return dispatch(
-        x, ("qkvg", m, half), _qkvg_options(x.device), run, trial=ProjectionTrial(run, weight, m)
+        x,
+        ("qkvg", m, half),
+        _qkvg_options(x.device, half),
+        run,
+        trial=ProjectionTrial(run, weight, m),
     )
 
 
@@ -364,12 +430,17 @@ def snake(x, alpha, bias=None, skip=None):
     return dispatch(x, ("snake", h.numel() // 768, 768, bias is not None), _VECTOR_OPTIONS, run)
 
 
+def _conv_options(options):
+    if torch.version.cuda and torch.backends.cudnn.enabled and torch.backends.cudnn.is_available():
+        return options + (("cudnn", ()),)
+    return options
+
+
 def upsample(x, weight, bias, wide):
     b, _, t = x.shape
     wide = wide or x.dtype == torch.bfloat16
     c = weight.size(1)
     s = weight.size(-1) // 2
-    y = codec.empty_activation(x, b, t * s, c)
     options = (("triton", (64, 64)), ("triton", (128, 64)))
     if not wide and c == 192:
         options += (("triton", (256, 64)),)
@@ -377,16 +448,20 @@ def upsample(x, weight, bias, wide):
         options += (("triton", (128, 128)),)
 
     def run(choice):
+        if choice[0] == "cudnn":
+            return F.conv_transpose2d(
+                x.unsqueeze(2), weight, bias, stride=(1, s), padding=(0, s // 2)
+            ).squeeze(2)
+        y = codec.empty_activation(x, b, t * s, c)
         codec.upsample(x, weight, bias, y, wide, choice[1])
+        return y.transpose(1, 2)
 
-    dispatch(x, ("upsample", b, t, c, s, wide), options, run)
-    return y.transpose(1, 2)
+    return dispatch(x, ("upsample", b, t, c, s, wide), _conv_options(options), run)
 
 
 def decoder_conv(x, weight, bias, *, alpha=None, dilation=1, skip=None, wide=False):
     wide = wide or x.dtype == torch.bfloat16
     b, c, t = x.shape
-    y = codec.empty_activation(x, b, t, c).transpose(1, 2)
     options = (
         ("triton", (64, 32, 32)),
         ("triton", (128, 32, 32)),
@@ -396,10 +471,21 @@ def decoder_conv(x, weight, bias, *, alpha=None, dilation=1, skip=None, wide=Fal
         options += (("triton", (128, 32, 64)),)
 
     def run(choice):
+        if choice[0] == "cudnn":
+            # Keep bias rounding and the following Snake or shortcut in one pass.
+            h = F.conv2d(
+                x.unsqueeze(2),
+                weight,
+                padding=(0, 0 if skip is not None else 3 * dilation),
+                dilation=(1, dilation),
+            )
+            return codec.snake(h.squeeze(2), alpha, bias, skip)
+        y = codec.empty_activation(x, b, t, c).transpose(1, 2)
         codec.decoder_conv(x, weight, bias, alpha, dilation, skip, y, wide, choice[1])
+        return y
 
-    dispatch(x, ("conv", b, t, c, dilation, skip is not None, wide), options, run)
-    return y
+    signature = ("conv", b, t, c, dilation, skip is not None, wide)
+    return dispatch(x, signature, _conv_options(options), run)
 
 
 def decoder_residual(x, weight, bias, alpha, dilation, proj_weight, proj_bias, skip, *, wide):

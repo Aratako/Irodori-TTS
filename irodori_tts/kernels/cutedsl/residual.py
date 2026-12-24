@@ -43,7 +43,7 @@ from .fusions import read, reciprocal, write
 
 
 @cache
-def _compile(dtype, wide):
+def _compile(device, dtype, wide):
     dt = element_type(dtype)
     acc_type = c.Float32 if wide else dt
     bm, bn, bk, stages = 64, 96, 32, 3
@@ -258,7 +258,7 @@ def _compile(dtype, wide):
 
 def residual(x, weight, bias, alpha, proj_weight, proj_bias, skip, y, dilation, wide):
     b, t, _ = x.shape
-    _compile(x.dtype, wide)(
+    _compile(x.device, x.dtype, wide)(
         x.view(-1),
         weight.view(-1),
         bias.view(-1),
