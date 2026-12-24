@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import gradio as gr
 import torch
+from safetensors.torch import save_file
 
 import gradio_app
 from gradio_app import (
@@ -26,6 +27,7 @@ from gradio_app import (
     build_runtime_key,
 )
 from irodori_tts.inference_runtime import RuntimeKey, SamplingRequest, default_runtime_device
+from irodori_tts.packed_weights import FORMAT
 from irodori_tts.request import check_condition_inputs
 
 ALL_SOURCES = (SPEAKER_NONE, SPEAKER_VOICE_CAPTION, SPEAKER_REFERENCE, SPEAKER_EMBEDDING)
@@ -158,6 +160,41 @@ class GradioAppTests(unittest.TestCase):
         ):
             self.assertEqual(gradio_app._precision_choices("cuda", "fp16")["value"], "fp16")
         self.assertEqual(gradio_app._precision_choices("cpu", "fp16")["value"], "fp32")
+
+    def test_precision_follows_packed_checkpoint_and_resets_on_regular_file(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(
+                gradio_app,
+                "list_available_runtime_precisions",
+                return_value=["fp32", "fp16", "mxfp8"],
+            ),
+        ):
+            for role, mode in (("model", "mxfp8"), ("codec", "fp16")):
+                save_file(
+                    {"x": torch.zeros(1)},
+                    Path(folder) / f"{role}.safetensors",
+                    metadata={"irodori_format": FORMAT, "component": role, "precision": mode},
+                )
+            path = Path(folder) / "model.safetensors"
+            _, controls = gradio_app.build_ui(
+                checkpoint=str(path), codec_repo=str(Path(folder) / "codec.safetensors")
+            )
+            self.assertEqual(controls["model_precision"].value, "mxfp8")
+            self.assertEqual(controls["codec_precision"].value, "fp16")
+            self.assertIn("MXFP8", controls["model_precision"].info)
+            self.assertIn("FP16", controls["codec_precision"].info)
+            update = gradio_app._precision_choices("cuda", "fp32", str(path))
+            self.assertEqual(update["choices"], ["mxfp8"])
+            self.assertEqual(update["value"], "mxfp8")
+            self.assertFalse(update["interactive"])
+            self.assertEqual(update["info"], controls["model_precision"].info)
+            save_file({"x": torch.zeros(1)}, path)
+            update = gradio_app._precision_choices("cuda", "mxfp8", str(path))
+            self.assertEqual(update["choices"], ["fp32", "fp16"])
+            self.assertEqual(update["value"], "fp32")
+            self.assertTrue(update["interactive"])
+            self.assertEqual(update["info"], "")
 
     def test_tag_buttons_cover_the_scoped_tags(self):
         self.assertEqual(len(gradio_app.SCOPED_TAGS), 7)

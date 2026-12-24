@@ -1,1 +1,1 @@
-"""Triton projection specializations tuned for SM12x."""
+"""Triton projections and block-scaled kernels tuned for SM12x."""

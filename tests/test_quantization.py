@@ -8,7 +8,7 @@ import unittest
 
 import torch
 
-from irodori_tts.quantization import QUANTIZATION_PROFILES, quantize_model
+from irodori_tts.quantization.torchao import QUANTIZATION_PROFILES, quantize_model
 from tests.support import tiny_model, tiny_t5gemma2_model
 
 # The tiny model has two diffusion blocks, one block per latent encoder and two backbone

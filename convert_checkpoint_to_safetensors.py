@@ -35,7 +35,7 @@ from irodori_tts.lora import (
     load_lora_adapter,
 )
 from irodori_tts.model import TextToLatentRFDiT
-from irodori_tts.quantization import is_torchao_quantized_state_dict
+from irodori_tts.quantization.torchao import is_torchao_quantized_state_dict
 
 
 class ExportSource(NamedTuple):

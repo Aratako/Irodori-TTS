@@ -38,7 +38,7 @@ from .config import (
 )
 from .lora import checkpoint_state_uses_lora
 from .model import TextToLatentRFDiT
-from .quantization import parse_quantization_metadata, unflatten_quantized_state_dict
+from .quantization.torchao import parse_quantization_metadata, unflatten_quantized_state_dict
 from .tokenizer import PretrainedTextTokenizer
 
 # Header fields of an exported checkpoint.

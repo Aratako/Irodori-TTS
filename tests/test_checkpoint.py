@@ -66,6 +66,45 @@ class CheckpointFormatTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Invalid projection"):
                     projection_views(packed, device, dtype)
 
+    def test_quantize_cli_roundtrips_torchao_and_copies_tokenizer(self):
+        from irodori_tts.quantization.torchao import is_torchao_quantized_state_dict
+
+        source = self.root / "model.safetensors"
+        roundtrip_checkpoint(tiny_model(), source)
+        tokenizer = self.root / "tokenizer"
+        tokenizer.mkdir()
+        (tokenizer / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+        output = self.root / "int8" / source.name
+        argv = ["quantize_checkpoint.py", str(source), "--output", str(output), "--device", "cpu"]
+        with patch.object(sys, "argv", argv):
+            quantize_checkpoint.main()
+            with self.assertRaises(FileExistsError):
+                quantize_checkpoint.main()
+        self.assertTrue(is_torchao_quantized_state_dict(load_checkpoint(output).state))
+        self.assertTrue((output.parent / "tokenizer" / "tokenizer_config.json").is_file())
+
+    def test_mx_pair_checks_codec_destination_before_writing_model(self):
+        source = self.root / "model.safetensors"
+        codec = self.root / "weights.pth"
+        source.touch()
+        codec.touch()
+        folder = self.root / "mxfp8"
+        folder.mkdir()
+        (folder / "codec.safetensors").touch()
+        argv = [
+            "quantize_checkpoint.py",
+            str(source),
+            "--quantization",
+            "mxfp8",
+            "--codec-repo",
+            str(codec),
+            "--output-dir",
+            str(self.root),
+        ]
+        with patch.object(sys, "argv", argv), self.assertRaisesRegex(FileExistsError, "codec"):
+            quantize_checkpoint.main()
+        self.assertFalse((folder / "model.safetensors").exists())
+
     def test_other_config_formats_are_rejected_as_unsupported_by_every_entry_point(self):
         # A model config with a key that is not a v5 model config field.
         other_config = {**asdict(ModelConfig()), "unknown_field": True}

@@ -394,7 +394,7 @@ Irodori-TTS/
 ├── gradio_app.py                         # Gradio web UI
 ├── prepare_manifest.py                   # Dataset -> DACVAE latents and manifest
 ├── convert_checkpoint_to_safetensors.py  # Export a checkpoint / merge a LoRA adapter
-├── quantize_checkpoint.py                # torchao quantization of an exported checkpoint
+├── quantize_checkpoint.py                # TorchAO or MXFP8 checkpoint export
 ├── pack_weights.py                       # Pack FP16 or BF16 model and codec weights
 ├── AGENTS.md                             # Guide for contributors and coding agents
 │
@@ -449,7 +449,7 @@ Irodori-TTS/
 │   ├── v5_token_splits.tsv     # Those words and their replacement tokens
 │   ├── lora.py                 # LoRA presets and adapter loading
 │   ├── speaker_inversion.py    # Speaker Inversion embedding
-│   ├── quantization.py         # torchao quantization and checkpoint layout
+│   ├── quantization/           # TorchAO and MXFP8 weight preparation
 │   ├── optim.py                # Muon + AdamW optimizer, LR schedules
 │   ├── codec.py                # DACVAE codec wrapper
 │   ├── audio_io.py             # Audio file I/O, tail detection

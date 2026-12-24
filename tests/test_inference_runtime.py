@@ -26,7 +26,7 @@ from irodori_tts.inference_runtime import (
     list_available_runtime_precisions,
 )
 from irodori_tts.lfm_decoder import LFMDecoder
-from irodori_tts.quantization import quantize_model
+from irodori_tts.quantization.torchao import quantize_model
 from irodori_tts.reference import ReferenceWavCache
 from irodori_tts.request import check_condition_inputs, resolve_schedule, resolve_token_limits
 from irodori_tts.watermark import IRODORI_WATERMARK_PAYLOAD, SilentCipherWatermarker

@@ -620,7 +620,9 @@ uv run --no-sync python quantize_checkpoint.py \
   --output outputs/v5_release/int8-weight-only/model.safetensors
 ```
 
-The schemes are `int8-weight-only`, `int8-dynamic`, `int4-weight-only`,
+For calibrated MXFP8 weights on SM12x, follow the [MXFP8 export guide](../irodori_tts/quantization/mx/README.md).
+
+The TorchAO schemes are `int8-weight-only`, `int8-dynamic`, `int4-weight-only`,
 `float8-weight-only` and `float8-dynamic`. The default profile `core` quantizes the
 attention and MLP weights of the backbones, the two latent encoders and the diffusion
 blocks, and keeps the projectors, the adaptive normalization, the timestep embedding and
@@ -628,7 +630,7 @@ the Duration Predictor in bfloat16; `--profile all-linear` quantizes every Linea
 `core` profile recognizes the layers of ModernBERT-style and T5Gemma 2 backbones; the layers
 of another backbone are not selected by it. The tokenizer is copied next to the output.
 
-A quantized checkpoint is for inference only. It loads like any other checkpoint; with a
+A TorchAO checkpoint is for inference only. It loads like any other checkpoint; with a
 repository layout as above, `--hf-checkpoint owner/repo/int8-weight-only` selects the
 variant in a subfolder. To use LoRA with it, either apply the adapter at run time
 (`--lora-adapter`), or merge the adapter into the full-precision base and quantize the

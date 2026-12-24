@@ -7,7 +7,16 @@ from .profile import _validate
 
 # Keep the weight geometry, arithmetic mode and layout in separate groups.
 # Batch changes the number of independent decoder rows, not their strides.
+_ATTENTION = ("attention", "paged_attention", "int8_attention", "mx_attention")
 _AXIS = {
+    "mxfp8": "m",
+    "mx_swiglu": "rows",
+    "mx_mlp": "m",
+    "int8_attention": "time",
+    "mx_attention": "time",
+    "mx_center": "time",
+    "mx_pointwise": "time",
+    "mx_decoder": "time",
     "gemm": "m",
     "swiglu": "m",
     "qkvg": "m",
@@ -84,13 +93,17 @@ def _fallbacks(op, when):
             yield "cublas", ()
         yield "torch", ()
         yield "triton", (64, 64)
-    elif op in ("swiglu", "qkvg"):
+    elif op in ("swiglu", "qkvg", "mx_mlp"):
         yield "gemm", ()
     elif op == "decoder_residual":
         yield "conv", ()
     elif op in ("qk", "snake"):
         yield "triton", ()
-    elif op in ("attention", "paged_attention"):
+    elif op == "mxfp8":
+        yield "cutedsl", (64,)
+    elif op == "mx_swiglu":
+        yield "triton", ()
+    elif op in _ATTENTION:
         yield "triton", (64, 4, 3)
 
 
@@ -110,18 +123,25 @@ def _generalize(op, rules, *, hopper=False):
         choice = (rule["backend"], tuple(rule["param"]))
         if op == "paged_attention":
             fields.pop("tokens")
-        if op in ("attention", "paged_attention"):
+        if op in _ATTENTION:
             fields.pop("length")
-            batches[tuple(fields.items())][size][choice] += 1
-            fields.pop("batch")
-        elif op in ("upsample", "conv", "decoder_residual"):
+            votes = batches[tuple(fields.items())][size]
+            votes[choice] += 1
+            exact.append((rule, votes, choice))
+        if axis == "time":
             fields.pop("batch")
         key = tuple(fields.items())
         groups[key][size][choice] += 1
-        exact.append((rule, key, size))
+        if op not in _ATTENTION:
+            exact.append((rule, groups[key][size], None))
 
-    # Preserve exceptions before collapsing token capacities, context lengths and batches.
-    output = [rule for rule, key, size in exact if len(groups[key][size]) > 1]
+    # The interval for this batch already handles the most frequent choice.
+    # Keep exact exceptions for contexts with a different winner.
+    output = [
+        rule
+        for rule, votes, choice in exact
+        if len(votes) > 1 and (choice is None or choice != votes.most_common(1)[0][0])
+    ]
     for key, points in batches.items():
         output.extend(_intervals(axis, dict(key), points))
     for key, points in groups.items():

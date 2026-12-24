@@ -1,4 +1,4 @@
-# Packing FP16 and BF16 weights
+# Packed inference weights
 
 Run the commands from the repository root. The examples use a local v5 Small RF
 `model.safetensors` with its `tokenizer/` directory and the full 48 kHz
@@ -6,13 +6,13 @@ Semantic-DACVAE-Japanese-32dim `weights.pth`. See the
 [CUDA inference guide](inference.md#half-precision-inference) for kernel
 requirements and autotuning. The TorchAO exporter is a separate workflow.
 
-## Export
+## Export FP16 and BF16
 
 The exporter requires CUDA. Packing and loading the full DACVAE codec also
 requires Triton. Use a fast decoder's `weights.pth` directly with `--codec-repo`
 at inference time. Neither half-precision format requires calibration.
 
-```powershell
+```bash
 python pack_weights.py --precision fp16 bf16 --output-dir ../opt_weights
 ```
 
@@ -34,14 +34,35 @@ checkpoint had no bundled tokenizer, the configured tokenizer must be available.
 
 ## Load and verify
 
-Match each flag to the precision of its file. For example, use the BF16 model
-with the FP16 codec. The profiler resolves both files under `--packed-dir`.
+Enter local files in Gradio’s **Checkpoint** and **Codec** fields. Gradio reads each
+packed file’s header and locks its precision independently. For ordinary checkpoints,
+choose a precision supported by the selected device.
 
-```powershell
-python gradio_app.py --checkpoint ../opt_weights/bf16/model.safetensors --codec-repo ../opt_weights/fp16/codec.safetensors --model-precision bf16 --codec-precision fp16
+The profiler resolves both files under `--packed-dir`. Match its precision flags to
+the files you want to load. These examples use the BF16 model with the FP16 codec.
+
+```bash
+python gradio_app.py --checkpoint ../opt_weights/bf16/model.safetensors --codec-repo ../opt_weights/fp16/codec.safetensors
 python profile_inference.py --packed-dir ../opt_weights --model-precision bf16 --codec-precision fp16
 ```
 
 ## TorchAO
 
 Run `python quantize_checkpoint.py --help` for TorchAO weight-only profiles.
+
+## MXFP8
+
+Use complete packed files or [calibrate and export them with `quantize_checkpoint.py --quantization mxfp8`](../irodori_tts/quantization/mx/README.md).
+MXFP8 requires an SM12x GPU and Triton. For the CuTe kernels, install CUDA 13,
+CuTe DSL and apache-tvm-ffi. PyTorch's block-scaled `scaled_mm` can also run
+the projections when available.
+
+```bash
+python gradio_app.py --checkpoint ../opt_weights/mxfp8/model.safetensors \
+  --codec-repo ../opt_weights/mxfp8/codec.safetensors
+```
+
+For `infer.py`, set `--model-precision mxfp8` or `--codec-precision mxfp8`
+for each MXFP8 file. Keep CUDA graphs and context K/V caching enabled for
+an MXFP8 model. MXFP8 weights must stay on the GPU. The MXFP8 model does
+not support LoRA updates.

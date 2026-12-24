@@ -10,6 +10,7 @@ from .devices import RUNTIME_DTYPES
 
 FORMAT = "irodori-optimized-v2"
 PACKED_DTYPES = {name: RUNTIME_DTYPES[name] for name in ("fp16", "bf16")}
+PACKED_PRECISIONS = (*PACKED_DTYPES, "mxfp8")
 PREFIX = "_packed."
 PROJECTIONS = (
     "attention.wq",
@@ -23,13 +24,17 @@ PROJECTIONS = (
 )
 
 
-def check_header(metadata, component, dtype):
+def check_header(metadata, component, dtype, *, mx_precision=None):
     if metadata.get("irodori_format") != FORMAT or metadata.get("component") != component:
         raise ValueError(f"Invalid optimized {component} checkpoint")
     precision = metadata.get("precision")
-    if precision not in PACKED_DTYPES:
+    if precision not in PACKED_PRECISIONS:
         raise ValueError(f"Unsupported packed {component} precision {precision!r}")
-    if PACKED_DTYPES[precision] != dtype:
+    if precision == "mxfp8":
+        matches = mx_precision == precision and dtype == torch.float16
+    else:
+        matches = mx_precision is None and PACKED_DTYPES[precision] == dtype
+    if not matches:
         raise ValueError(f"Packed {component} requires --{component}-precision {precision}")
 
 
@@ -88,12 +93,12 @@ def projection_views(checkpoint, device, dtype):
     return checkpoint._replace(state=state), projections
 
 
-def load_codec(cls, path, dtype, device, *, decoder_fp16_accum=False):
+def load_codec(cls, path, dtype, device, *, decoder_fp16_accum=False, mx_precision=None):
     from .dacvae_f16 import prepare_codec
 
     with safe_open(path, framework="pt") as f:
         metadata = f.metadata() or {}
-        check_header(metadata, "codec", dtype)
+        check_header(metadata, "codec", dtype, mx_precision=mx_precision)
         model = cls(**json.loads(metadata["kwargs"])).eval()
         prepare_codec(model, decoder_fp16_accum=decoder_fp16_accum)
         model.to(dtype=dtype)
@@ -105,6 +110,14 @@ def load_codec(cls, path, dtype, device, *, decoder_fp16_accum=False):
         wm.encoder_block.post = torch.nn.Identity()
         wm.msg_processor = None
         wm.decoder_block = torch.nn.Identity()
+    if mx_precision is not None:
+        from .mx_weights import load_decoder
+
+        if metadata.get("decoder_mean_phases", "1") != "1":
+            raise ValueError(
+                "This MXFP8 codec requires a different mean layout. Use a single-mean export."
+            )
+        load_decoder(model, state)
     # Copy into the channels-last layouts installed by prepare_codec.
     model.load_state_dict(state)
     return model.to(device)
