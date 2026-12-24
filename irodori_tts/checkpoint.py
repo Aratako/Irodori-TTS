@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -347,6 +348,16 @@ def meanflow_supports_voice_caption(model_cfg, train_cfg) -> bool:
 
 
 # ------------------------------------------------------------------------------ tokenizer
+
+
+def copy_bundled_tokenizer(input_path: Path, output_path: Path) -> Path | None:
+    source = find_bundled_tokenizer(input_path, search_parent_dir=False)
+    if source is None:
+        return None
+    destination = output_path.parent / "tokenizer"
+    if source.resolve() != destination.resolve():
+        shutil.copytree(source, destination, dirs_exist_ok=True)
+    return destination
 
 
 def find_bundled_tokenizer(checkpoint_path: str | Path, *, search_parent_dir: bool) -> Path | None:

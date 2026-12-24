@@ -66,6 +66,7 @@ class InferCliTests(unittest.TestCase):
         self.assertTrue(request.mf_cuda_graph)
         self.assertTrue(request.split_long_text)
         self.assertIs(key.split_rare_tokens, False)
+        self.assertTrue(key.model_deterministic)
         defaults = SamplingRequest(text="hi")
         for name in (
             "t_schedule_mode",
@@ -160,6 +161,7 @@ class InferCliTests(unittest.TestCase):
             "--codec-precision",
             "bf16",
             "--no-codec-deterministic-decode",
+            "--no-model-deterministic",
         )
         self.assertEqual(request.text, "hi")
         self.assertEqual(request.voice_caption, "low")
@@ -173,7 +175,18 @@ class InferCliTests(unittest.TestCase):
         self.assertIsNone(request.speaker_kv_min_t)
         self.assertEqual(key.codec_precision, "bf16")
         self.assertIs(key.codec_deterministic_decode, False)
+        self.assertIs(key.model_deterministic, False)
         self.assertEqual(key.checkpoint[-12:], ".safetensors")
+
+    def test_fp16_components_are_independent(self):
+        for model, codec in (("fp16", "fp32"), ("bf16", "fp16"), ("fp16", "fp16")):
+            key, _ = self.run_cli("--model-precision", model, "--codec-precision", codec)
+            self.assertEqual((key.model_precision, key.codec_precision), (model, codec))
+            self.assertTrue(key.model_fp16_accum)
+            self.assertFalse(key.decoder_fp16_accum)
+        key, _ = self.run_cli("--no-model-fp16-accum", "--decoder-fp16-accum")
+        self.assertFalse(key.model_fp16_accum)
+        self.assertTrue(key.decoder_fp16_accum)
 
     def test_low_vram_is_an_opt_in_runtime_setting(self):
         default, _ = self.run_cli()

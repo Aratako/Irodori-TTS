@@ -169,3 +169,7 @@ pythonpath = ["."]
 
 [tool.setuptools.packages.find]
 include = ["irodori_tts*"]
+
+[tool.setuptools.package-data]
+"irodori_tts.kernels.cutedsl.sm12x" = ["FlashInfer-LICENSE"]
+"irodori_tts.kernels.tuning" = ["profiles/*.json"]

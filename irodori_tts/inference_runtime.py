@@ -25,7 +25,6 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from importlib.util import find_spec
 from itertools import groupby
 from pathlib import Path
 
@@ -54,9 +53,11 @@ from .devices import (
     resolve_runtime_device,
     resolve_runtime_dtype,
     start_timer,
+    supports_triton_kernels,
 )
 from .generation import generate_latents
 from .guidance import DEFAULT_TAG_SCALE
+from .kernels.flash import prefer_flash_attention
 from .lfm_decoder import LFMDecoder
 from .lora import apply_lora_in_place, is_lora_adapter_dir, load_lora_adapter
 from .model import TextToLatentRFDiT
@@ -126,7 +127,7 @@ class RuntimeKey:
 
     ``checkpoint`` is a local ``.safetensors`` or ``.pt`` path (see
     :func:`download_hf_checkpoint` for a Hugging Face source). Devices are names such as
-    ``cuda``, ``cuda:1``, ``mps``, ``xpu`` or ``cpu``; precisions are ``fp32`` or ``bf16``.
+    ``cuda``, ``cuda:1``, ``mps``, ``xpu`` or ``cpu``. FP16 requires CUDA.
     """
 
     checkpoint: str
@@ -142,6 +143,9 @@ class RuntimeKey:
     split_rare_tokens: bool = False
     low_vram: bool = False
     pin_memory: bool = True
+    model_fp16_accum: bool = True
+    decoder_fp16_accum: bool = False
+    model_deterministic: bool = True
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
@@ -240,14 +244,12 @@ class InferenceRuntime:
         self._base_weights: dict[torch.Tensor, torch.Tensor] = {}
         self._adapters_disabled = False
         self._reference_wavs = ReferenceWavCache()
+        self._packed_projections = None
         self._velocity_graphs: VelocityGraphs | None = None
         self._can_replay = (
-            self.model_device.type == "cuda"
-            and torch.version.cuda is not None
-            and not key.low_vram
-            and self._model_dtype in (torch.bfloat16, torch.float32)
-            and torch.cuda.get_device_capability(self.model_device)[0] >= 8
-            and find_spec("triton") is not None
+            not key.low_vram
+            and self._model_dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and supports_triton_kernels(self.model_device)
             and not is_torchao_quantized_state_dict(self.model.state_dict())
             and (model_cfg.model_dim // model_cfg.num_heads) in (8, 16, 32, 64, 128)
         )
@@ -266,10 +268,19 @@ class InferenceRuntime:
 
         checkpoint = load_checkpoint(key.checkpoint)
         offload_model = key.low_vram and model_device.type == "cuda"
+        projections = None
+        if any(name.startswith("_packed.") for name in checkpoint.state):
+            from .checkpoint import read_safetensors_metadata
+            from .packed_weights import check_header, projection_views
+
+            check_header(read_safetensors_metadata(key.checkpoint), "model", model_dtype)
+            checkpoint, projections = projection_views(
+                checkpoint, torch.device("cpu") if offload_model else model_device, model_dtype
+            )
         if (
             offload_model
             and not key.pin_memory
-            and model_dtype == torch.bfloat16
+            and model_dtype in (torch.float16, torch.bfloat16)
             and not is_torchao_quantized_state_dict(checkpoint.state)
             and any(t.dtype == torch.float32 for t in checkpoint.state.values())
         ):
@@ -285,6 +296,22 @@ class InferenceRuntime:
             )
         load_device = torch.device("cpu") if offload_model else model_device
         model = move_module(build_model(checkpoint), device=load_device, dtype=model_dtype)
+        if (
+            model_dtype in (torch.float16, torch.bfloat16)
+            and not offload_model
+            and supports_triton_kernels(model_device)
+            and not is_torchao_quantized_state_dict(checkpoint.state)
+        ):
+            from .conditioning_graphs import FusedLatentEncoder
+            from .packed_weights import join_projections
+
+            if projections is None:
+                projections = join_projections(model.blocks)
+            if not prefer_flash_attention(model_device):
+                for name in ("speaker_encoder", "prefix_encoder"):
+                    encoder = getattr(model, name)
+                    if encoder.head_dim == 64:
+                        setattr(model, name, FusedLatentEncoder(encoder))
         model.eval()
         model_cfg = model.cfg
         tokenizer = load_tokenizer(key.checkpoint, model_cfg)
@@ -294,13 +321,14 @@ class InferenceRuntime:
             dtype=codec_dtype,
             deterministic_encode=bool(key.codec_deterministic_encode),
             deterministic_decode=bool(key.codec_deterministic_decode),
+            decoder_fp16_accum=key.decoder_fp16_accum,
         )
         if model_cfg.latent_dim != codec.latent_dim:
             raise ValueError(
                 f"Latent dimension mismatch: checkpoint latent_dim={model_cfg.latent_dim} but codec latent_dim={codec.latent_dim}. "
                 "Use a compatible codec/checkpoint pair."
             )
-        return cls(
+        runtime = cls(
             key=key,
             model_cfg=model_cfg,
             train_cfg=checkpoint.train_config,
@@ -308,11 +336,15 @@ class InferenceRuntime:
             tokenizer=tokenizer,
             codec=codec,
         )
+        if not offload_model:
+            runtime._packed_projections = projections
+        return runtime
 
     def unload(self) -> None:
         """Drop the model, tokenizer and codec and release their device memory. The runtime
         cannot be used afterwards."""
         self._velocity_graphs = None
+        self._packed_projections = None
         self._base_weights.clear()
         del self.model
         del self.tokenizer
@@ -578,6 +610,9 @@ class InferenceRuntime:
         lora_timings: list[tuple[str, float]] = []
         with (
             self._infer_lock,
+            torch.cuda.device(self.model_device)
+            if self.model_device.type == "cuda"
+            else nullcontext(),
             self._offload_after_request() if self.key.low_vram else nullcontext(),
             self._select_lora_adapter(
                 requests[0],
@@ -642,6 +677,9 @@ class InferenceRuntime:
         plan = self._plan_request(req, log_fn=log)
         with (
             self._infer_lock,
+            torch.cuda.device(self.model_device)
+            if self.model_device.type == "cuda"
+            else nullcontext(),
             self._offload_after_request() if self.key.low_vram else nullcontext(),
             self._select_lora_adapter(req, messages=[], stage_timings=[], log_fn=log),
             torch.inference_mode(),
@@ -759,7 +797,12 @@ class InferenceRuntime:
         if not self._replay_enabled(req):
             return None
         if self._velocity_graphs is None:
-            self._velocity_graphs = VelocityGraphs(self.model)
+            self._velocity_graphs = VelocityGraphs(
+                self.model,
+                projections=self._packed_projections,
+                model_fp16_accum=self.key.model_fp16_accum,
+                model_deterministic=self.key.model_deterministic,
+            )
         return self._velocity_graphs
 
     def _encode_conditions(
@@ -1282,7 +1325,8 @@ class InferenceRuntime:
                 else:
                     z = clips.transpose(1, 2).contiguous().to(self.codec_device)
                     counts = torch.tensor(lengths, device=self.codec_device)
-                    decoded = decoder.decode_frames(z, lengths=counts).cpu()
+                    with torch.cuda.device_of(z):
+                        decoded = decoder.decode_frames(z, lengths=counts).cpu()
                 keep = self._kept_samples(group, clips)
                 audios = [audio[:, :n] for audio, n in zip(decoded, keep, strict=True)]
                 _record_stage(

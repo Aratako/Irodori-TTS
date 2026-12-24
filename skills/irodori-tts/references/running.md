@@ -68,7 +68,11 @@ unless `PYTHONPATH` is set to the repository root:
 
 ```python
 from irodori_tts.inference_runtime import (
-    InferenceRuntime, RuntimeKey, SamplingRequest, download_hf_checkpoint, save_wav,
+    InferenceRuntime,
+    RuntimeKey,
+    SamplingRequest,
+    download_hf_checkpoint,
+    save_wav,
 )
 
 checkpoint = download_hf_checkpoint("Aratako/Irodori-TTS-v5-Small")

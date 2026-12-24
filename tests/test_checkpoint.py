@@ -24,14 +24,47 @@ from irodori_tts.config import ModelConfig, SamplingConfig, TrainConfig
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey
 from irodori_tts.initialization import load_base_checkpoint
 from irodori_tts.training.checkpoints import save_checkpoint
-from tests.support import tiny_config
+from tests.support import roundtrip_checkpoint, tiny_config, tiny_model
 
 
 class CheckpointFormatTests(unittest.TestCase):
     def setUp(self):
+        torch.set_num_threads(2)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_packed_model_roundtrip_and_projection_storage(self):
+        from irodori_tts.checkpoint import read_safetensors_metadata
+        from irodori_tts.packed_weights import check_header, projection_views
+        from pack_weights import export_model
+
+        source = self.root / "model.safetensors"
+        model = roundtrip_checkpoint(tiny_model(num_layers=1, mlp_ratio=2.0), source)
+        device = torch.device("cpu")
+        for precision, dtype in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
+            with self.subTest(precision=precision):
+                path = self.root / f"{precision}.safetensors"
+                export_model(source, path, precision, device)
+                metadata = read_safetensors_metadata(path)
+                check_header(metadata, "model", dtype)
+                with self.assertRaisesRegex(ValueError, f"--model-precision {precision}"):
+                    check_header(metadata, "model", torch.float32)
+                packed = load_checkpoint(path)
+                unpacked, [(qkvg, up)] = projection_views(packed, device, dtype)
+                for name, tensor in model.state_dict().items():
+                    expected = tensor.to(dtype) if tensor.is_floating_point() else tensor
+                    torch.testing.assert_close(unpacked.state[name], expected, rtol=0, atol=0)
+                wk = unpacked.state["blocks.0.attention.wk.weight"]
+                w3 = unpacked.state["blocks.0.mlp.w3.weight"]
+                self.assertEqual(wk.data_ptr(), qkvg.chunk(4)[1].data_ptr())
+                self.assertEqual(w3.data_ptr(), up.chunk(2)[1].data_ptr())
+                packed.state["_packed.0.2.weight"] = up.float()
+                with self.assertRaisesRegex(ValueError, "Invalid projection"):
+                    projection_views(packed, device, dtype)
+                packed.state.pop("_packed.0.2.weight")
+                with self.assertRaisesRegex(ValueError, "Invalid projection"):
+                    projection_views(packed, device, dtype)
 
     def test_other_config_formats_are_rejected_as_unsupported_by_every_entry_point(self):
         # A model config with a key that is not a v5 model config field.

@@ -129,6 +129,12 @@ uv run --no-sync python infer.py \
   --output-wav outputs/sample.wav
 ```
 
+On CUDA, add `--model-precision fp16 --codec-precision fp16` to the command
+above or to `gradio_app.py` for [half-precision inference](docs/inference.md#half-precision-inference).
+You can also select `bf16` for either component. Both settings default to FP32.
+Use the published checkpoints directly or
+[export packed FP16 or BF16 weights](docs/packed_weights.md).
+
 A cloned voice from reference audio:
 
 ```bash
@@ -323,7 +329,11 @@ one variant per subfolder.
 
 ```python
 from irodori_tts.inference_runtime import (
-    InferenceRuntime, RuntimeKey, SamplingRequest, download_hf_checkpoint, save_wav,
+    InferenceRuntime,
+    RuntimeKey,
+    SamplingRequest,
+    download_hf_checkpoint,
+    save_wav,
 )
 
 checkpoint = download_hf_checkpoint("Aratako/Irodori-TTS-v5-Small")
@@ -376,10 +386,12 @@ quantizes an exported checkpoint. Config keys and command-line options are liste
 Irodori-TTS/
 ├── train.py                              # Training entry point (all modes, DDP)
 ├── infer.py                              # Command-line inference
+├── profile_inference.py                  # CUDA synthesis benchmarks and Nsight capture
 ├── gradio_app.py                         # Gradio web UI
 ├── prepare_manifest.py                   # Dataset -> DACVAE latents and manifest
 ├── convert_checkpoint_to_safetensors.py  # Export a checkpoint / merge a LoRA adapter
 ├── quantize_checkpoint.py                # torchao quantization of an exported checkpoint
+├── pack_weights.py                       # Pack FP16 or BF16 model and codec weights
 ├── AGENTS.md                             # Guide for contributors and coding agents
 │
 ├── configs/
@@ -393,6 +405,8 @@ Irodori-TTS/
 │   ├── architecture.md         # The model as implemented
 │   ├── training.md             # Training guide
 │   ├── inference.md            # Inference and control guide
+│   ├── packed_weights.md       # FP16 and BF16 weight packing
+│   ├── tuning.md               # CUDA kernel selection and GPU profiles
 │   ├── tags.csv                # Frequent free-form tags with a frequency tier
 │   ├── tag_examples.md         # Texts with tags, grouped by use
 │   ├── parameters.md           # Reference of all settings
@@ -415,6 +429,12 @@ Irodori-TTS/
 │   ├── generation.py           # One sampler pass for a batch
 │   ├── request.py              # SamplingRequest, SamplingResult, request checks
 │   ├── inference_runtime.py    # InferenceRuntime, RuntimeKey (public inference API)
+│   ├── kernels/                # Triton, CuTe DSL, FlashAttention and tuning
+│   ├── velocity_graphs.py      # CUDA graph capture and replay
+│   ├── velocity_ops.py         # Shared diffusion forward and backend operations
+│   ├── conditioning_graphs.py  # Fused reference encoding and duration prediction
+│   ├── dacvae_f16.py           # FP16 and BF16 codec execution
+│   ├── packed_weights.py       # Packed model and codec loading
 │   ├── reference.py            # Loading of reference audio and preceding audio
 │   ├── checkpoint.py           # Checkpoint formats, tokenizer lookup, Hub download
 │   ├── initialization.py       # Starting weights; v4.1 -> v5 mapping

@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 
 from irodori_tts.codec import FAST_DECODER_FORMAT, DACVAECodec
+from irodori_tts.devices import supports_triton_kernels
 from irodori_tts.lfm_decoder import LFMDecoder
 
 try:
@@ -155,6 +156,37 @@ class FastDecoderCodecTests(unittest.TestCase):
         torch.testing.assert_close(
             codec.decode_latent(latent), self.decoder(latent.transpose(1, 2))
         )
+
+    @torch.no_grad()
+    def test_packed_dacvae_roundtrip(self):
+        from pack_weights import export_codec
+
+        device = torch.device("cuda")
+        if not torch.cuda.is_available() or not supports_triton_kernels(device):
+            self.skipTest("Packed DACVAE requires CUDA and Triton")
+        current = torch.cuda.current_device()
+        for index in range(torch.cuda.device_count()):
+            other = torch.device("cuda", index)
+            if index != current and supports_triton_kernels(other):
+                device = other
+                break
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "weights.pth"
+            metadata = {"kwargs": DACVAE_KWARGS}
+            torch.save({"state_dict": self.dacvae.state_dict(), "metadata": metadata}, source)
+            for precision, dtype in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
+                with self.subTest(precision=precision):
+                    path = Path(tmp) / f"{precision}.safetensors"
+                    export_codec(source, path, precision, device)
+                    original = DACVAECodec.load(str(source), device=str(device), dtype=dtype)
+                    packed = DACVAECodec.load(str(path), device=str(device), dtype=dtype)
+                    self.assertEqual(torch.cuda.current_device(), current)
+                    self.assertEqual(packed.dtype, dtype)
+                    torch.testing.assert_close(
+                        packed.model.state_dict(), original.model.state_dict(), rtol=0, atol=0
+                    )
+                    with self.assertRaisesRegex(ValueError, f"--codec-precision {precision}"):
+                        DACVAECodec.load(str(path), device=str(device), dtype=torch.float32)
 
     @torch.no_grad()
     def test_dacvae_file_loads_as_before(self):

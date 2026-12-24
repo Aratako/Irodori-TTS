@@ -341,7 +341,10 @@ without an option.
 
 ```python
 from irodori_tts.inference_runtime import (
-    InferenceRuntime, RuntimeKey, SamplingRequest, save_wav,
+    InferenceRuntime,
+    RuntimeKey,
+    SamplingRequest,
+    save_wav,
 )
 
 runtime = InferenceRuntime.from_key(
@@ -377,11 +380,14 @@ reports that in the result's `messages`.
 | `checkpoint` | - | (required) | Local path of the checkpoint (`.safetensors` or `.pt`). `infer.py` fills it from `--checkpoint` or from the download of `--hf-checkpoint`. |
 | `model_device` | `--model-device` | (required) | Device of the model: `cuda`, `cuda:1`, `mps`, `xpu`, `cpu`. `infer.py` defaults to the best available device. |
 | `codec_repo` | `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | The DACVAE codec: a Hugging Face repository with `weights.pth` (downloaded on first use), or a local path. `Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder` has the same encoder with a smaller decoder that writes 24 kHz audio; see [Fast decoder](inference.md#fast-decoder). |
-| `model_precision` | `--model-precision` | `fp32` | `fp32` or `bf16` (CUDA and XPU only). For a quantized checkpoint this sets the layers that are not quantized. |
+| `model_precision` | `--model-precision` | `fp32` | `fp32`, `bf16` (CUDA and XPU) or `fp16` (CUDA). Match the precision of a [packed model](packed_weights.md). For TorchAO this sets the floating-point layers. |
 | `low_vram` | `--low-vram` / `--no-low-vram` | `False` | Stage the model and codec from system RAM for their CUDA phases. Requires a CUDA model or codec. Transfers trade synthesis time for lower GPU residency. |
 | `pin_memory` | `--pin-memory` / `--no-pin-memory` | `True` | Use page-locked system RAM for faster CUDA transfers of ordinary (non-quantized) weights in low-VRAM mode. Disable to reduce host memory use. Has no effect without `--low-vram`. |
 | `codec_device` | `--codec-device` | `cpu` | Device of the codec. The dataclass default is `cpu`; `infer.py` defaults to the best available device. |
-| `codec_precision` | `--codec-precision` | `fp32` | `fp32` or `bf16`. The decoder of a fast-decoder codec runs in `fp32` either way. |
+| `codec_precision` | `--codec-precision` | `fp32` | `fp32`, `bf16` or `fp16`, with the same device requirements as the model. A packed codec requires CUDA, Triton and matching precision. The fast LFM decoder always runs in `fp32`. |
+| `model_fp16_accum` | `--model-fp16-accum` / `--no-model-fp16-accum` | `True` | Allow [FP16 accumulation](inference.md#fp16-accumulation) in fused FP16 DiT attention and projections. |
+| `decoder_fp16_accum` | `--decoder-fp16-accum` / `--no-decoder-fp16-accum` | `False` | Allow FP16 accumulation in selected full DACVAE synthesis kernels. Keeping this disabled reduces high-frequency rounding noise. BF16 always uses FP32 accumulation. |
+| `model_deterministic` | `--model-deterministic` / `--no-model-deterministic` | `True` | Exclude atomic split-K reductions from fused FP16 and BF16 DiT projections. Fixed-order split-K remains available. |
 | `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |
 | `codec_deterministic_decode` | `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Decode with the deterministic path of the codec. |
 | `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `False` | Encode the text without rare long tokens of the `sbintuitions/modernbert-ja-310m` tokenizer (an error for a checkpoint with another tokenizer). Captions and tags are not affected. Off by default: the rule has not been evaluated on v5. |
@@ -514,6 +520,10 @@ changes.
 | Option | Default | Description |
 | --- | --- | --- |
 | `--checkpoint` | `Aratako/Irodori-TTS-v5-Small` | Checkpoint the page starts with: a local path or a Hugging Face repository id. |
+| `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | Initial codec repository or local weights file. |
+| `--model-precision` | `fp32` | Initial model precision for the default device. |
+| `--model-deterministic` / `--no-model-deterministic` | `True` | Initial value of **Deterministic model inference**. |
+| `--codec-precision` | `fp32` | Initial codec precision for the default device. |
 | `--output-dir` | `gradio_outputs` | Directory the generated WAV files are saved to. |
 | `--server-name` | `127.0.0.1` | Address to bind. Use `0.0.0.0` to accept connections from other machines. |
 | `--server-port` | `7860` | Port. |
@@ -618,9 +628,23 @@ same defaults.
 
 Layers outside the selected profile are stored in bfloat16.
 
+## `python -m irodori_tts.kernels.tuning`
+
+See the [tuning guide](tuning.md#adding-a-gpu-profile) for the workloads and validation steps.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--export` | (required) | New JSON file for the current GPU. Parent directories are created automatically. |
+| `--device` | `cuda` | CUDA device to measure or export, for example `cuda:1`. |
+| `--tune` | - | Run the `quick` FP16 sweep or the `full` sweep across supported modes. Both export range rules. Omit to export existing SQLite measurements. |
+| `--generalize` | `False` | Extend cached measurements to nearby shapes when exporting without a sweep. |
+
 ## Environment variables
 
 | Variable | Effect |
 | --- | --- |
-| `IRODORI_ATTENTION_BACKEND=sdpa` | Disable FlashAttention 3 before runtime creation. BF16 sampling graphs can still use [PyTorch FlashAttention 2](inference.md#pytorch-flashattention-2). Use the model's graph switch to disable replay. |
+| `IRODORI_AUTOTUNE` | [Kernel selection](inference.md#tuning) during inference. Use `auto` (default), `on` or `off`. |
+| `IRODORI_TUNING_CACHE` | SQLite measurement database. Defaults to `~/.cache/irodori/tuning.sqlite3`. |
+| `IRODORI_TUNING_DIR` | Directory of local GPU profiles checked before bundled profiles. |
+| `IRODORI_ATTENTION_BACKEND=sdpa` | Disable FlashAttention 3 before runtime creation. Sampling graphs without fused attention can still use [PyTorch FlashAttention 2](inference.md#pytorch-flashattention-2). Use the model's graph switch to disable replay. |
 | `IRODORI_SDPA_CUDNN=0` | Remove cuDNN from the attention backends tried for masked attention in the latent encoders. |

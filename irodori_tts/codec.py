@@ -1,12 +1,13 @@
 """The DACVAE audio codec: waveform <-> latent frames, and helpers for stored latents.
 
-Two kinds of weights file load as a codec: a DACVAE ``weights.pth``, and a fast-decoder
+A codec can be a DACVAE ``weights.pth``, a packed FP16 or BF16 ``.safetensors`` file or a fast-decoder
 file, which holds the same DACVAE encoder with an LFM decoder (``lfm_decoder.py``) in place
 of the DACVAE one. Both produce and read the same latents; the fast decoder writes audio
 at its own, lower sample rate."""
 
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ from huggingface_hub import hf_hub_download
 from torch.nn.utils.weight_norm import WeightNorm
 
 from .audio_io import load_audio
+from .devices import supports_triton_kernels
 
 _CODEC_DEFAULT = object()
 
@@ -136,6 +138,7 @@ class DACVAECodec:
         deterministic_encode: bool = True,
         deterministic_decode: bool = True,
         normalize_db: float | None = -16.0,
+        decoder_fp16_accum: bool = False,
     ) -> DACVAECodec:
         # Prefer installed package; fallback to local clone at ../dacvae.
         try:
@@ -149,7 +152,11 @@ class DACVAECodec:
         location = str(repo_id).strip()
         if location.startswith("hf://"):
             location = location[len("hf://") :]
-        if not Path(location).exists() and "/" in location and not location.endswith(".pth"):
+        if (
+            not Path(location).exists()
+            and "/" in location
+            and not location.endswith((".pth", ".safetensors"))
+        ):
             try:
                 location = hf_hub_download(repo_id=location, filename="weights.pth")
                 print(f"[codec] dacvae: hf://{repo_id} -> {location}", flush=True)
@@ -157,13 +164,35 @@ class DACVAECodec:
                 # Let DACVAE.load surface a clearer error if this is not a valid path/repo.
                 pass
 
-        fast_decoder = _read_fast_decoder_file(location)
-        if fast_decoder is None:
+        packed = location.endswith(".safetensors")
+        fast_decoder = None if packed else _read_fast_decoder_file(location)
+        if packed:
+            if not supports_triton_kernels(torch.device(device)):
+                raise RuntimeError(
+                    "Packed codec inference requires compatible Triton kernels. "
+                    "Use the original weights.pth on this device."
+                )
+            from .packed_weights import load_codec
+
+            model = load_codec(
+                DACVAE,
+                location,
+                dtype,
+                device,
+                decoder_fp16_accum=decoder_fp16_accum,
+            )
+        elif fast_decoder is None:
             model = DACVAE.load(location)
+            if dtype in (torch.float16, torch.bfloat16) and supports_triton_kernels(
+                torch.device(device)
+            ):
+                from .dacvae_f16 import prepare_codec
+
+                prepare_codec(model.eval(), decoder_fp16_accum=decoder_fp16_accum)
         else:
             model = _build_fast_decoder_model(DACVAE, fast_decoder)
         model = model.eval().to(device)
-        if dtype is not None:
+        if dtype is not None and not packed:
             # Reduced precision costs the LFM decoder far more accuracy than the DACVAE
             # decoder, and it is small: it stays in float32.
             float32_decoder = model.decoder if fast_decoder is not None else None
@@ -195,7 +224,7 @@ class DACVAECodec:
         model_dtype = next(model.parameters()).dtype
         # Infer latent dimension by encoding a tiny random signal.
         dummy = torch.zeros(1, 1, 2048, device=device, dtype=model_dtype)
-        with torch.inference_mode():
+        with torch.inference_mode(), torch.cuda.device_of(dummy):
             z = model.encode(dummy)  # (B, D, T)
         return cls(
             model=model,
@@ -203,7 +232,7 @@ class DACVAECodec:
             decode_sample_rate=int(getattr(model.decoder, "sample_rate", model.sample_rate)),
             decode_hop_length=int(getattr(model.decoder, "samples_per_frame", model.hop_length)),
             latent_dim=int(z.shape[1]),
-            device=torch.device(device),
+            device=dummy.device,
             dtype=model_dtype,
             deterministic_encode=bool(deterministic_encode),
             deterministic_decode=bool(deterministic_decode),
@@ -294,7 +323,15 @@ class DACVAECodec:
         if waveform.shape[1] != 1:
             waveform = waveform.mean(dim=1, keepdim=True)
         if sample_rate != self.sample_rate:
-            waveform = torchaudio.functional.resample(waveform, sample_rate, self.sample_rate)
+            if self.dtype == torch.half:
+                from scipy.signal import resample_poly
+
+                data = resample_poly(
+                    waveform.detach().cpu().numpy(), self.sample_rate, sample_rate, axis=-1
+                )
+                waveform = torch.from_numpy(data)
+            else:
+                waveform = torchaudio.functional.resample(waveform, sample_rate, self.sample_rate)
 
         if normalize_db is _CODEC_DEFAULT:
             effective_normalize_db = self.normalize_db
@@ -313,7 +350,15 @@ class DACVAECodec:
             # Keep behavior deterministic per utterance by normalizing each waveform independently.
             processed: list[torch.Tensor] = []
             for wav in waveform.squeeze(1):
-                if effective_normalize_db is not None:
+                if (
+                    effective_normalize_db is not None
+                    and self.dtype in (torch.float16, torch.bfloat16)
+                    and supports_triton_kernels(wav.device)
+                ):
+                    from .dacvae_f16 import normalize_waveform
+
+                    wav = normalize_waveform(wav, self.sample_rate, effective_normalize_db)
+                elif effective_normalize_db is not None:
                     wav = self._normalize_loudness(
                         wav, sample_rate=self.sample_rate, target_db=effective_normalize_db
                     )
@@ -324,13 +369,17 @@ class DACVAECodec:
                         f"got shape={tuple(wav.shape)}"
                     )
                 if effective_ensure_max:
-                    peak = wav.abs().max()
-                    if torch.isfinite(peak) and peak > 1.0:
+                    peak = wav.abs().max().item()
+                    if math.isfinite(peak) and peak > 1.0:
                         wav = wav * (1.0 / float(peak))
                 processed.append(wav)
             waveform = torch.stack(processed, dim=0).unsqueeze(1)
 
         waveform = waveform.to(self.device, dtype=self.dtype)
+        with torch.cuda.device_of(waveform):
+            return self._encode(waveform)
+
+    def _encode(self, waveform: torch.Tensor) -> torch.Tensor:
         if self.deterministic_encode:
             required_paths_present = (
                 hasattr(self.model, "encoder")
@@ -359,10 +408,11 @@ class DACVAECodec:
         """
         if latent.ndim != 3:
             raise ValueError(f"Expected latent ndim=3, got shape={tuple(latent.shape)}")
-        # The decoder's precision: a fast decoder stays in float32 in a bf16 codec.
+        # The fast decoder stays in float32 even when the encoder uses reduced precision.
         dtype = next(self.model.decoder.parameters()).dtype
         z = latent.transpose(1, 2).contiguous().to(self.device, dtype=dtype)  # (B, D, T)
-        return self.model.decode(z)
+        with torch.cuda.device_of(z):
+            return self.model.decode(z)
 
     def encode_file(self, path: str | Path) -> torch.Tensor:
         """Encode an audio file; returns the latent (1, T_latent, D_latent) on the CPU."""

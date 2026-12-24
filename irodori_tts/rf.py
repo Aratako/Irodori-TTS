@@ -434,6 +434,15 @@ def sample_euler_rf_cfg(
             scale_speaker_kv(kv, float(speaker_kv_scale), speaker_kv_max_layers)
     speaker_kv_active = speaker_kv_scale is not None
 
+    fuse_step = (
+        reuse
+        and velocity_graphs.fused
+        and tag_rows is None
+        and (rescale_k is None or rescale_sigma is None)
+    )
+    if fuse_step:
+        from .kernels.triton.guidance import guided_step
+
     if reuse:
         # Each CFG phase shares one row of the modulation table across its branches.
         table = velocity_graphs.modulations(t_schedule, (num_steps, t_schedule_mode, sway_coeff))
@@ -450,7 +459,7 @@ def sample_euler_rf_cfg(
                     bundles[name], mask, shared_rows=shared_rows, tag_rows=tag_sizes.get(name, 0)
                 )
                 phase = name
-            return velocity(x, modulation)
+            return velocity(x, modulation, borrow=fuse_step)
 
     else:
 
@@ -462,17 +471,23 @@ def sample_euler_rf_cfg(
         if rf_cuda_graph and device.type == "cuda" and torch.version.hip is None:
             evaluate = _cuda_graph_evaluator(evaluate, device)
 
-    def independent_velocity(i, active, x_t, tt):
+    def branch_velocities(active, x_t, tt):
+        if not active:
+            return evaluate("cond", x_t, tt, latent_mask)
         pack = packs[active]
         mult = len(pack.sizes)
         if not reuse:
             tt = tt.repeat(mult) if pack.rows is None else tt[pack.rows]
-        velocities = evaluate(
-            pack.key,
-            x_t.repeat(mult, 1, 1) if pack.rows is None else x_t[pack.rows],
-            tt,
-            pack.latent_mask,
-        ).split(pack.sizes, dim=0)
+        if pack.rows is not None:
+            inputs = x_t[pack.rows]
+        elif batch_size == 1 and reuse:
+            inputs = x_t.expand(mult, -1, -1)
+        else:
+            inputs = x_t.repeat(mult, 1, 1)
+        return evaluate(pack.key, inputs, tt, pack.latent_mask)
+
+    def independent_velocity(i, active, x_t, tt):
+        velocities = branch_velocities(active, x_t, tt).split(packs[active].sizes, dim=0)
         v = velocities[0]
         for name, dropped_velocity in zip(active, velocities[1:], strict=True):
             scale = tag_coefs[i] if name == "tag" else scales[name]
@@ -512,6 +527,15 @@ def sample_euler_rf_cfg(
         tt = table[i] if reuse else t.to(dtype).expand(batch_size)
 
         active = active_per_step[i]
+        if fuse_step:
+            # Consume the graph output before another phase can overwrite it.
+            velocities = branch_velocities(active, x_t, tt)
+            factors = tuple(
+                float(tag_coefs[i] if name == "tag" else scales[name]) for name in active
+            )
+            next_time = times[i + 1] if i + 1 < num_steps else 0.0
+            x_t = guided_step(x_t, velocities, factors, next_time - times[i])
+            continue
         if not active:
             v = evaluate("cond", x_t, tt, latent_mask)
         elif independent:
