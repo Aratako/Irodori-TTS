@@ -19,6 +19,7 @@ class ChannelsLastConv(torch.nn.Module):
         )
         self.bias = layer.bias
         self.transpose = isinstance(layer, torch.nn.ConvTranspose1d)
+        self.register_buffer("smooth", None, persistent=False)
         self.channels = layer.out_channels
         self.taps = layer.kernel_size[0]
         self.kwargs = {
@@ -47,6 +48,10 @@ class ChannelsLastConv(torch.nn.Module):
         self.wide_upsample = c == 96 or not decoder_fp16_accum
 
     def forward(self, x, *, bias=True):
+        if hasattr(self, "restore"):
+            from .kernels.triton.sm12x.mx_synthesis import synthesis
+
+            return synthesis(x, self, bias=bias)
         if (
             self.fast_upsample
             and bias
@@ -104,6 +109,10 @@ class SnakeResidual(torch.nn.Module):
 
     def forward(self, x):
         first, conv, second, out = self.block
+        if hasattr(conv, "mx_data"):
+            from .kernels.triton.sm12x.mx_decoder import residual
+
+            return residual(x, self.block)
         if (
             self.fused_decoder
             and x.is_cuda

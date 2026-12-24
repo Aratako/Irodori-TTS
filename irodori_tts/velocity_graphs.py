@@ -244,7 +244,16 @@ class _Velocity:
                 c = c.index(torch.cat((rows[:context_rows], rows[-tag_rows:])))
             keys, values = project_context(c, context_rows + tag_rows)
             if fused:
-                return FusedOps(
+                ops_type, options = FusedOps, {}
+                if hasattr(model, "mx_attention_precision"):
+                    from .mx_layers import MXOps
+
+                    ops_type = MXOps
+                    options = {
+                        "precision": model.mx_attention_precision,
+                        "layers": len(model.blocks),
+                    }
+                return ops_type(
                     self.conditions.target_start,
                     self.mask,
                     valid,
@@ -254,6 +263,7 @@ class _Velocity:
                     tag_rows,
                     fp16_accum=model_fp16_accum,
                     deterministic=model_deterministic,
+                    **options,
                 )
             head_dim = model.cfg.model_dim // model.cfg.num_heads
             pos = self.conditions.target_start[:, None] + torch.arange(
@@ -371,6 +381,9 @@ class VelocityGraphs:
                 )
         self.context_norm = torch.stack([a.k_norm.weight for a in layers], out=self.context_norm)
         for name in (*CONDITION_NAMES, "latent"):
+            if hasattr(model, "context_kv"):
+                self.context_weights[name] = model.context_kv[name]
+                continue
             wk, wv = self.context_weights.get(name, (None, None))
             self.context_weights[name] = (
                 torch.cat([getattr(a, "wk_" + name).weight for a in layers], out=wk),
@@ -382,12 +395,17 @@ class VelocityGraphs:
         keys, values = [], []
         layers, heads, dim = self.context_norm.shape
         eps = self.model.cfg.norm_eps
-        for name, (wk, wv) in self.context_weights.items():
+        for name, projection in self.context_weights.items():
             state = (c.prefix if name == "latent" else getattr(c, name))[:rows]
             if state.shape[1] == 0:
                 continue
             shape = (rows, state.shape[1], layers, heads, dim)
-            k = F.linear(state, wk).view(shape)
+            if isinstance(projection, tuple):
+                wk, wv = projection
+                k = F.linear(state, wk).view(shape)
+                v = F.linear(state, wv).view(shape)
+            else:
+                k, v = projection(state).view(rows, state.size(1), 2, layers, heads, dim).unbind(2)
             if self.fused:
                 from .kernels.triton.norm import norm
 
@@ -399,7 +417,7 @@ class VelocityGraphs:
                 k = half_rotary(k.transpose(1, 2).flatten(0, 1), pos.flatten(0, 1))
                 k = k.view(rows, layers, -1, heads, dim).transpose(1, 2)
             keys.append(k)
-            values.append(F.linear(state, wv).view(shape))
+            values.append(v)
         return torch.cat(keys, 1), torch.cat(values, 1)
 
     def _duration_layout(self, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor | None:

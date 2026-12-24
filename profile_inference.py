@@ -7,7 +7,7 @@ from statistics import median
 
 import torch
 
-from irodori_tts.devices import RUNTIME_PRECISIONS
+from irodori_tts.devices import MX_PRECISIONS, QK_PRECISIONS, RUNTIME_PRECISIONS
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
 from irodori_tts.packed_weights import PACKED_DTYPES
 
@@ -36,6 +36,9 @@ def main():
         type=Path,
         help="Root directory produced by pack_weights.py",
     )
+    parser.add_argument(
+        "--attention-precision", choices=QK_PRECISIONS, default=RuntimeKey.attention_precision
+    )
     parser.add_argument("--capture", action="store_true")
     for name in ("model", "decoder"):
         parser.add_argument(
@@ -58,16 +61,17 @@ def main():
         parser.error("Use positive --runs and select one duration per --capture.")
     key = RuntimeKey(
         str(args.packed_dir / args.model_precision / "model.safetensors")
-        if args.packed_dir and args.model_precision in PACKED_DTYPES
+        if args.packed_dir and args.model_precision in (*PACKED_DTYPES, *MX_PRECISIONS)
         else args.checkpoint,
         "cuda",
         str(args.packed_dir / args.codec_precision / "codec.safetensors")
-        if args.packed_dir and args.codec_precision in PACKED_DTYPES
+        if args.packed_dir and args.codec_precision in (*PACKED_DTYPES, *MX_PRECISIONS)
         else args.codec_repo,
         args.model_precision,
         "cuda",
         args.codec_precision,
         model_fp16_accum=args.model_fp16_accum,
+        attention_precision=args.attention_precision,
         model_deterministic=args.model_deterministic,
         decoder_fp16_accum=args.decoder_fp16_accum,
     )

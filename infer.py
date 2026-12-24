@@ -14,7 +14,7 @@ import math
 from dataclasses import MISSING, fields
 from pathlib import Path
 
-from irodori_tts.devices import RUNTIME_PRECISIONS
+from irodori_tts.devices import QK_PRECISIONS, RUNTIME_PRECISIONS
 from irodori_tts.inference_runtime import (
     InferenceRuntime,
     RuntimeKey,
@@ -135,6 +135,12 @@ def build_parser() -> argparse.ArgumentParser:
         "codec_precision",
         choices=RUNTIME_PRECISIONS,
         help="Codec precision for weights/compute.",
+    )
+    _add(
+        runtime,
+        "attention_precision",
+        choices=QK_PRECISIONS,
+        help="Attention Q/K format for MXFP8 and W4A8 model checkpoints.",
     )
     _add_flag(
         runtime,

@@ -25,7 +25,8 @@ class FusedLatentEncoder(LatentEncoder):
         self.blocks = source.blocks
         self.head_dim = source.head_dim
         self.register_buffer("_freqs_cis_cache", source._freqs_cis_cache, persistent=False)
-        self.projections = join_projections(self.blocks)
+        dense = iter(join_projections(b for b in self.blocks if not hasattr(b, "packed")))
+        self.projections = [None if hasattr(b, "packed") else next(dense) for b in self.blocks]
 
     def forward(self, latent, mask):
         if not self.blocks or any(hasattr(module, "base_layer") for module in self.modules()):
@@ -36,23 +37,21 @@ class FusedLatentEncoder(LatentEncoder):
         # Amortize mask packing over the encoder blocks on longer inputs.
         key_mask = pack_key_mask(mask, prefix=False) if mask.size(1) >= 96 else mask
         residual = None
-        for block, (qkv, up) in zip(self.blocks, self.projections, strict=True):
-            a, mlp = block.attention, block.mlp
-            out, down = a.wo.weight, mlp.w2.weight
+        for block, weights in zip(self.blocks, self.projections, strict=True):
+            if weights is None:
+                from .mx_layers import latent_block
+
+                x, residual = latent_block(block, x, residual, factors, key_mask)
+                continue
+            qkv, up = weights
             ln = block.attention_norm
             h = norm(x, ln.weight, ln.eps, residual=residual)
             if residual is None:
                 residual = x
-            combined = project(h, qkv)
-            y = latent_attention(combined, block.attention, factors, key_mask)
+            y = latent_attention(project(h, qkv), block.attention, factors, key_mask)
             ln = block.mlp_norm
-            h = norm(
-                project(y, out),
-                ln.weight,
-                ln.eps,
-                residual=residual,
-            )
-            x = project(project(h, up), down, glu=True)
+            h = norm(project(y, block.attention.wo.weight), ln.weight, ln.eps, residual=residual)
+            x = project(project(h, up), block.mlp.w2.weight, glu=True)
         # Only attention mixes positions and it excludes masked keys at every layer.
         return (residual + x).masked_fill(~mask[..., None], 0)
 

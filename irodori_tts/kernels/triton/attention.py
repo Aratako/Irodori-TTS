@@ -95,6 +95,9 @@ def _attention(
     FP16_ACCUM: tl.constexpr,
     PREFIX: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
+    Store: tl.constexpr,
+    Scales,
+    Smooth,
 ):
     D: tl.constexpr = HEADS * 64
     pid = tl.program_id(1)
@@ -153,10 +156,28 @@ def _attention(
     gate = tl.load(Gate + (batch * T + m[:, None]) * GATE_STRIDE + d[None, :], m[:, None] < T, 0.0)
     y = (acc / tl.maximum(denom, 1.0)[:, None]).to(gate.dtype)
     y *= tl.sigmoid(gate.to(tl.float32)).to(gate.dtype)
-    tl.store(Y + qoff, y, m[:, None] < T)
+    if Store is None:
+        tl.store(Y + qoff, y, m[:, None] < T)
+    else:
+        Store(y, Y, Scales, Smooth, T, M, HEADS)
 
 
-def gated_attention(q, k, v, mask, gate, y, config, *, encoder, fp16_accum, context=None):
+def gated_attention(
+    q,
+    k,
+    v,
+    mask,
+    gate,
+    y,
+    config,
+    *,
+    encoder,
+    fp16_accum,
+    context=None,
+    store=None,
+    scales=None,
+    smooth=None,
+):
     b, t, heads, size = q.shape
     d = heads * size
     assert size == 64 and q.is_contiguous() and k.is_contiguous() and mask.is_contiguous()
@@ -192,6 +213,9 @@ def gated_attention(q, k, v, mask, gate, y, config, *, encoder, fp16_accum, cont
         fp16_accum,
         prefix,
         gate.stride(-2),
+        store,
+        scales,
+        smooth,
         num_warps=warps,
         num_stages=stages,
     )

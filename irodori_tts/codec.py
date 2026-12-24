@@ -1,6 +1,6 @@
 """The DACVAE audio codec: waveform <-> latent frames, and helpers for stored latents.
 
-A codec can be a DACVAE ``weights.pth``, a packed FP16 or BF16 ``.safetensors`` file or a fast-decoder
+A codec can be a DACVAE ``weights.pth``, a packed ``.safetensors`` file or a fast-decoder
 file, which holds the same DACVAE encoder with an LFM decoder (``lfm_decoder.py``) in place
 of the DACVAE one. Both produce and read the same latents; the fast decoder writes audio
 at its own, lower sample rate."""
@@ -139,6 +139,7 @@ class DACVAECodec:
         deterministic_decode: bool = True,
         normalize_db: float | None = -16.0,
         decoder_fp16_accum: bool = False,
+        mx_precision: str | None = None,
     ) -> DACVAECodec:
         # Prefer installed package; fallback to local clone at ../dacvae.
         try:
@@ -150,6 +151,8 @@ class DACVAECodec:
             from dacvae import DACVAE
 
         location = str(repo_id).strip()
+        if mx_precision is not None and not location.endswith(".safetensors"):
+            raise ValueError(f"{mx_precision} codec inference requires a packed codec.safetensors")
         if location.startswith("hf://"):
             location = location[len("hf://") :]
         if (
@@ -180,6 +183,7 @@ class DACVAECodec:
                 dtype,
                 device,
                 decoder_fp16_accum=decoder_fp16_accum,
+                mx_precision=mx_precision,
             )
         elif fast_decoder is None:
             model = DACVAE.load(location)

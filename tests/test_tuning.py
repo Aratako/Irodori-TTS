@@ -56,6 +56,18 @@ class ProfileTests(unittest.TestCase):
             self.assertIsNone(profile.lookup(0, sig(640, half=False)))
             self.assertIsNone(profile.lookup(0, ("gemm", "fp16", 640, 1280, 1280, True)))
 
+    def test_mx_ranges_filter_illegal_split(self):
+        split = ("cutedsl", (64, 64, 2, 2, 4, 2, 1, 4))
+
+        def sig(m):
+            return ("mxfp8", "mxfp8", m, 1280, 3680)
+
+        with self.generated_profile([(sig(64), split), (sig(192), TORCH)]):
+            self.assertEqual(profile.lookup(0, sig(48), (split, CUTE64)), split)
+            # 96 is closer to 64, but the four-way split is ineligible there.
+            self.assertEqual(profile.lookup(0, sig(96), (TORCH, CUTE64)), CUTE64)
+            self.assertEqual(profile.lookup(0, sig(320), (TORCH, CUTE64)), TORCH)
+
     def test_atomic_and_deterministic_gemm_ranges_share_boundaries(self):
         def sig(m):
             return ("gemm", "fp16", m, 1280, 3680, True)
@@ -298,6 +310,14 @@ class ProjectionTimingTests(unittest.TestCase):
             )
             self.assertTrue(all(torch.equal(w, weight) for w in copies))
             self.assertEqual(trial(None).data_ptr(), first.data_ptr())
+            scales = torch.arange(512, device="cuda").byte().view(torch.float8_e8m0fnu)
+            packed = ProjectionTrial(lambda _, w: w, (weight, scales), 64)
+            first = packed(None)
+            second = packed(None)
+            for orig, a, b in zip((weight, scales), first, second, strict=True):
+                self.assertNotEqual(a.data_ptr(), b.data_ptr())
+                self.assertEqual(a.dtype, orig.dtype)
+                self.assertTrue(torch.equal(orig.view(torch.uint8), b.view(torch.uint8)))
         with patch.object(torch.cuda, "mem_get_info", return_value=(0, 1 << 30)):
             low = ProjectionTrial(lambda _, w: w, weight, 64)
             self.assertIs(low(None), weight)
@@ -347,34 +367,40 @@ class TuningTests(unittest.TestCase):
         return self.tuning.dispatch(self.x, self.signature, options, lambda choice: choice)
 
     def test_quick_sweep_exports_only_its_workload_even_on_cache_hits(self):
-        from irodori_tts.kernels.tuning import sweep
+        from irodori_tts.kernels.tuning import mx_sweep, sweep
 
         # A shared database can hold both measurements from an unrelated model
         # and some results from an interrupted sweep.
         self.run_kernel()
-        self.signature = ("gemm", 128, 1280, 3680, True)
-        self.measure.side_effect = [2.0, 1.0]
-        self.run_kernel()
-        self.measure.reset_mock()
-        os.environ["IRODORI_AUTOTUNE"] = "off"
-        path = self.folder / "sweep.json"
-        with (
-            patch.object(sweep, "run", side_effect=lambda device, full: self.run_kernel()) as run,
-            patch.object(torch.version, "cuda", "13.4"),
-            patch.object(torch.cuda, "is_available", return_value=True),
-            patch(
-                "sys.argv",
-                ["tuning", "--device", "cuda:99", "--tune", "quick", "--export", str(path)],
-            ),
-            patch("builtins.print"),
+        for mode, module, n, k in (
+            ("quick", sweep, 1280, 3680),
+            ("mx-quick", mx_sweep, 5376, 768),
         ):
-            self.tuning.main()
-        run.assert_called_once_with(self.x.device, False)
-        self.measure.assert_not_called()
-        _, rules = profile.read_profile(path)
-        self.assertEqual({r["when"]["n"] for r in rules["gemm"]}, {1280})
-        self.assertNotIn("m", rules["gemm"][0]["when"])
-        self.assertEqual(rules["gemm"][0]["backend"], "cublas")
+            self.signature = ("gemm", 128, n, k, True)
+            self.measure.side_effect = [2.0, 1.0]
+            self.run_kernel()
+            self.measure.reset_mock()
+            os.environ["IRODORI_AUTOTUNE"] = "off"
+            path = self.folder / f"{mode}.json"
+            with (
+                patch.object(
+                    module, "run", side_effect=lambda device, full: self.run_kernel()
+                ) as run,
+                patch.object(torch.version, "cuda", "13.4"),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch(
+                    "sys.argv",
+                    ["tuning", "--device", "cuda:99", "--tune", mode, "--export", str(path)],
+                ),
+                patch("builtins.print"),
+            ):
+                self.tuning.main()
+            run.assert_called_once_with(self.x.device, False)
+            self.measure.assert_not_called()
+            _, rules = profile.read_profile(path)
+            self.assertEqual({r["when"]["n"] for r in rules["gemm"]}, {n})
+            self.assertNotIn("m", rules["gemm"][0]["when"])
+            self.assertEqual(rules["gemm"][0]["backend"], "cublas")
 
     def test_cudnn_workspace_exhaustion_keeps_measured_tile(self):
         self.signature = ("conv", 1, 2880000, 96, 9, False, True)
