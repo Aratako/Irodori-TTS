@@ -103,9 +103,10 @@ The backend extras are mutually exclusive. `cu128` and `cu132` use the matching 
 the PyTorch ROCm index on Linux, and `xpu` the PyTorch XPU index on Linux/Windows.
 Add `--extra dev` to install `ruff`.
 
-The `cpu` extra uses PyTorch 2.10 from the CPU index on Linux/Windows and PyTorch 2.15
-from PyPI on macOS. If you hear [background noise on MPS](https://github.com/Aratako/Irodori-TTS/issues/84)
-with an older installation, run `uv sync --extra cpu` again after updating the repository.
+The `cpu` extra uses PyTorch 2.10 from the CPU index on Linux/Windows. On macOS it uses
+PyTorch 2.14.1 from PyPI to avoid [background noise on MPS](https://github.com/Aratako/Irodori-TTS/issues/84)
+and keep MPS support on macOS 14. After updating the repository, run `uv sync --extra cpu`
+again to update an existing installation.
 
 After syncing with a backend extra, run the commands below with `uv run --no-sync ...`, so
 that the environment is not re-synced without the selected backend.
