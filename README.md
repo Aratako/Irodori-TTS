@@ -95,14 +95,18 @@ uv sync --extra rocm
 # Intel XPU on Linux/Windows
 uv sync --extra xpu
 
-# CPU-only, or macOS CPU/MPS via PyPI
+# CPU-only, or CPU/MPS on Apple Silicon with macOS 14 or later
 uv sync --extra cpu
 ```
 
 The backend extras are mutually exclusive. `cu128` and `cu132` use the matching PyTorch CUDA indexes, `rocm`
-the PyTorch ROCm index on Linux, and `xpu` the PyTorch XPU index on Linux/Windows. `cpu`
-uses the CPU PyTorch index on Linux/Windows and falls back to the standard PyPI wheels on
-macOS. Add `--extra dev` to install `ruff`.
+the PyTorch ROCm index on Linux, and `xpu` the PyTorch XPU index on Linux/Windows.
+Add `--extra dev` to install `ruff`.
+
+The `cpu` extra uses PyTorch 2.10 from the CPU index on Linux/Windows. On macOS it uses
+PyTorch 2.14.1 from PyPI to avoid [background noise on MPS](https://github.com/Aratako/Irodori-TTS/issues/84)
+and keep MPS support on macOS 14. After updating the repository, run `uv sync --extra cpu`
+again to update an existing installation.
 
 After syncing with a backend extra, run the commands below with `uv run --no-sync ...`, so
 that the environment is not re-synced without the selected backend.
