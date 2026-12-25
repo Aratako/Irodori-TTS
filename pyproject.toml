@@ -29,10 +29,15 @@ dependencies = [
 
 [project.optional-dependencies]
 cpu = [
-    "torch>=2.10.0,<2.11.0",
-    "torchao>=0.16.0,<0.17.0",
-    "torchaudio>=2.10.0,<2.11.0",
-    "torchcodec>=0.10.0,<0.11.0",
+    "torch>=2.10.0,<2.11.0; sys_platform != 'darwin'",
+    "torchao>=0.16.0,<0.17.0; sys_platform != 'darwin'",
+    "torchaudio>=2.10.0,<2.11.0; sys_platform != 'darwin'",
+    "torchcodec>=0.10.0,<0.11.0; sys_platform != 'darwin'",
+    # On MPS, PyTorch < 2.12 can return incorrect SiLU results for tensor views (#84).
+    "torch>=2.15.0,<2.16.0; sys_platform == 'darwin'",
+    "torchao>=0.18.0,<0.19.0; sys_platform == 'darwin'",
+    "torchaudio>=2.11.1,<2.12.0; sys_platform == 'darwin'",
+    "torchcodec>=0.17.0,<0.18.0; sys_platform == 'darwin'",
 ]
 # Distinct wheel URLs let uv replace FA3 when switching CUDA versions with the same FA3 release.
 cu128 = [
