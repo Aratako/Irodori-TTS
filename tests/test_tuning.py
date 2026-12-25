@@ -24,6 +24,18 @@ DESKTOP = profile.Device("GeForce RTX 5080", (12, 0), 84)
 
 
 class ProfileTests(unittest.TestCase):
+    def test_projection_order_depends_on_activation_footprint(self):
+        from irodori_tts.kernels.tuning import projection_orders
+
+        props = SimpleNamespace(L2_cache_size=48 << 20)
+        with patch.object(torch.cuda, "get_device_properties", return_value=props):
+            x = torch.empty(25, 1024, 1024, device="meta", dtype=torch.half)
+            self.assertEqual(projection_orders(x[:7], 1280), (0,))
+            self.assertEqual(projection_orders(x[:8], 1280), (0, 1))
+            self.assertEqual(projection_orders(x[:24], 1280), (1, 0))
+            self.assertEqual(projection_orders(x.to(torch.bfloat16), 1280), (1,))
+            self.assertEqual(projection_orders(x, 32768), (0,))
+
     def tearDown(self):
         profile.lookup.cache_clear()
         profile._profiles.cache_clear()
@@ -55,6 +67,24 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile.lookup(0, sig(640), (TORCH,)), TORCH)
             self.assertIsNone(profile.lookup(0, sig(640, half=False)))
             self.assertIsNone(profile.lookup(0, ("gemm", "fp16", 640, 1280, 1280, True)))
+
+    def test_projection_order_survives_profile_export_and_cache_boundaries(self):
+        sig = ("gemm", "fp16", 8192, 1280, 3680, True)
+        tile = ("triton", (128, 128))
+        row = ("triton", (128, 128, 0))
+        column = ("triton", (128, 128, 1))
+
+        def options(orders):
+            return profile.projection_options("gemm", (CUBLAS, tile), orders)
+
+        self.assertEqual(options((1, 0)), (CUBLAS, column, row))
+        with self.generated_profile([(sig, row)]):
+            self.assertEqual(profile.lookup(0, sig, options((1, 0))), row)
+            self.assertEqual(profile.lookup(0, sig, options((1,))), column)
+            self.assertEqual(profile.lookup(0, sig, options((0,))), tile)
+        profile.lookup.cache_clear()
+        with self.generated_profile([(sig, tile)]):
+            self.assertEqual(profile.lookup(0, sig, options((1, 0))), column)
 
     def test_atomic_and_deterministic_gemm_ranges_share_boundaries(self):
         def sig(m):
@@ -229,6 +259,7 @@ class ProfileTests(unittest.TestCase):
                 {"backend": "cutedsl"},
                 {"backend": "triton", "param": [64]},
                 {"backend": "triton", "param": [64, False]},
+                {"backend": "triton", "param": [64, 64, 2]},
                 {"backend": "triton_split", "param": [64, 64, 1]},
                 {"param": None},
                 {"when": {"fp16_accum": 1}},
@@ -276,8 +307,15 @@ class ProjectionTimingTests(unittest.TestCase):
 
         # Keep both captures alive so a released pool cannot be recycled between trials.
         with patch.object(torch.cuda, "CUDAGraph", record_graph):
-            for option in (1, 2):
-                autotune._measure(lambda n: x + n, option, projection=True)
+            for rows, launches in ((64, 8), (8192, 1)):
+                calls = []
+
+                def run(n, calls=calls):
+                    calls.append(n)
+                    return x + n
+
+                autotune._measure(run, 1, rows=rows)
+                self.assertEqual(len(calls), 1 + launches)
         self.assertGreaterEqual(len(graphs), 2)
         self.assertEqual(len({graph.pool() for graph in graphs}), 1)
 
@@ -346,6 +384,49 @@ class TuningTests(unittest.TestCase):
     def run_kernel(self, options=(TORCH, CUBLAS)):
         return self.tuning.dispatch(self.x, self.signature, options, lambda choice: choice)
 
+    def test_batched_sweep_scales_projections_and_shares_context_across_guidance(self):
+        from irodori_tts.kernels.tuning import sweep
+
+        workload = sweep.Sweep("meta", torch.float16, True, (1, 8))
+        rows = workload.scaled_rows(sweep.projection_rows(True))
+        self.assertIn(8 * 3 * 1504, rows)
+        self.assertEqual(rows.count(8 * 128), 1)
+        self.assertEqual(workload.fused_layouts()[8 * 3 * 1504], (24, 1504))
+
+        with patch.object(sweep.f16, "attention") as attention:
+            workload.attention(True)
+        layouts = set()
+        for call in attention.call_args_list:
+            q, k, v, mask, _ = call.args
+            b, t = q.shape[:2]
+            ctx = call.kwargs["context"]
+            self.assertEqual(ctx.base, b * t)
+            self.assertEqual(mask.shape, (b, ctx.length))
+            self.assertEqual(k.shape, v.shape)
+            self.assertEqual(k.size(0), b * t + ctx.rows * (ctx.length - t))
+            layouts.add((ctx.rows, b, t))
+        self.assertIn((1, 3, 1504), layouts)
+        self.assertIn((8, 24, 1504), layouts)
+        self.assertIn((8, 32, 128), layouts)
+
+    def test_invalid_batch_sizes_are_not_exported(self):
+        path = self.folder / "invalid.json"
+        for args in (
+            ["--tune", "quick", "--batch-size", "8", "0"],
+            ["--tune", "full", "--batch-size", "-1"],
+            ["--batch-size", "8"],
+        ):
+            with (
+                self.subTest(args=args),
+                patch("sys.argv", ["tuning", *args, "--export", str(path)]),
+                patch("sys.stderr") as stderr,
+                self.assertRaises(SystemExit) as error,
+            ):
+                self.tuning.main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("error: --batch-size", stderr.write.call_args.args[0])
+            self.assertFalse(path.exists())
+
     def test_quick_sweep_exports_only_its_workload_even_on_cache_hits(self):
         from irodori_tts.kernels.tuning import sweep
 
@@ -359,7 +440,9 @@ class TuningTests(unittest.TestCase):
         os.environ["IRODORI_AUTOTUNE"] = "off"
         path = self.folder / "sweep.json"
         with (
-            patch.object(sweep, "run", side_effect=lambda device, full: self.run_kernel()) as run,
+            patch.object(
+                sweep, "run", side_effect=lambda device, full, batches: self.run_kernel()
+            ) as run,
             patch.object(torch.version, "cuda", "13.4"),
             patch.object(torch.cuda, "is_available", return_value=True),
             patch(
@@ -369,7 +452,7 @@ class TuningTests(unittest.TestCase):
             patch("builtins.print"),
         ):
             self.tuning.main()
-        run.assert_called_once_with(self.x.device, False)
+        run.assert_called_once_with(self.x.device, False, (1,))
         self.measure.assert_not_called()
         _, rules = profile.read_profile(path)
         self.assertEqual({r["when"]["n"] for r in rules["gemm"]}, {1280})

@@ -13,7 +13,9 @@ from .triton.norm import gated_product
 from .triton.norm import qk as triton_qk
 from .triton.qkvg import project as triton_qkvg
 from .triton.swiglu import swiglu as triton_swiglu
+from .tuning import projection_orders
 from .tuning.autotune import ProjectionTrial, dispatch
+from .tuning.profile import projection_options, split_order
 
 # Both vector kernels use the same CuTe thread counts.
 _VECTOR_OPTIONS = (("triton", ()), ("cutedsl", (64,)), ("cutedsl", (128,)))
@@ -140,7 +142,8 @@ def half_linear(x, weight, *, fp16_accum=True, deterministic=False):
         options += _cute_gemm_options(x.device, n, k)
 
     def run(choice, weight=weight):
-        backend, param = choice
+        backend = choice[0]
+        param, n_first = split_order("gemm", choice)
         if backend == "torch":
             return F.linear(x, weight)
         if backend == "cublas":
@@ -148,21 +151,21 @@ def half_linear(x, weight, *, fp16_accum=True, deterministic=False):
         if backend == "cutedsl":
             from .cutedsl.sm12x.gemm import linear
 
-            return linear(x, weight, param)
+            return linear(x, weight, param, n_first=n_first)
         if backend == "cutedsl_tma":
             from .cutedsl.sm12x.gemm_tma import linear
 
-            return linear(x, weight, param)
+            return linear(x, weight, param, n_first=n_first)
         if backend in ("triton_split", "triton_atomic"):
             return gemm.split_linear(
                 x, weight, param, fp16_accum=fp16_accum, atomic=backend == "triton_atomic"
             )
-        return gemm.linear(x, weight, param, fp16_accum=fp16_accum)
+        return gemm.linear(x, weight, param, fp16_accum=fp16_accum, n_first=n_first)
 
     return dispatch(
         x,
         ("gemm", m, n, k, fp16_accum),
-        options,
+        projection_options("gemm", options, projection_orders(x, n)),
         run,
         trial=ProjectionTrial(run, weight, m),
     )
@@ -231,20 +234,22 @@ def swiglu(x, weight, *, fp16_accum=True, deterministic=False):
         return separate()
 
     def run(choice):
-        backend, tile = choice
+        backend = choice[0]
+        tile, n_first = split_order("swiglu", choice)
         if backend == "gemm":
             return separate()
         if backend == "cutedsl":
             from .cutedsl.gemm import swiglu as cute_swiglu
 
-            return cute_swiglu(x, weight, tile, fp16_accum=fp16_accum)
+            return cute_swiglu(x, weight, tile, fp16_accum=fp16_accum, n_first=n_first)
         if backend == "cutedsl_tma":
             from .cutedsl.sm12x.gemm_tma import linear
 
-            return linear(x, weight, tile, glu=True)
+            return linear(x, weight, tile, glu=True, n_first=n_first)
         return triton_swiglu(x, weight, tile, fp16_accum=fp16_accum, tma=backend == "triton_tma")
 
     options = _swiglu_options(x.device, fp16_accum)
+    options = projection_options("swiglu", options, projection_orders(x, 7360))
     return dispatch(x, ("swiglu", x.numel() // 1280, fp16_accum), options, run)
 
 
@@ -305,7 +310,8 @@ def qkvg(x, weight, attn, start, kv, *, fp16_accum, deterministic=False):
     half = fp16_accum and x.dtype == torch.float16
 
     def run(choice, weight=weight):
-        backend, tile = choice
+        backend = choice[0]
+        tile, n_first = split_order("qkvg", choice)
         if backend == "gemm":
             combined = half_linear(x, weight, fp16_accum=half, deterministic=deterministic)
             q, k = qk(combined, attn, start, kv)
@@ -313,7 +319,7 @@ def qkvg(x, weight, attn, start, kv, *, fp16_accum, deterministic=False):
         if backend == "cutedsl":
             from .cutedsl.sm12x.gemm import qkvg as cute_qkvg
 
-            q, gate = cute_qkvg(x, weight, attn, start, kv, tile)
+            q, gate = cute_qkvg(x, weight, attn, start, kv, tile, n_first=n_first)
             return q, kv[0], gate
         q, gate = triton_qkvg(
             x, weight, attn, start, kv, tile, fp16_accum=half, tma=backend == "triton_tma"
@@ -329,10 +335,11 @@ def qkvg(x, weight, attn, start, kv, *, fp16_accum, deterministic=False):
     ):
         return run(("gemm", ()))
     m = x.numel() // 1280
+    options = _qkvg_options(x.device, half)
     return dispatch(
         x,
         ("qkvg", m, half),
-        _qkvg_options(x.device, half),
+        projection_options("qkvg", options, projection_orders(x, 5120)),
         run,
         trial=ProjectionTrial(run, weight, m),
     )

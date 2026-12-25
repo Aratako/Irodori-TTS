@@ -193,6 +193,17 @@ class KernelTests(unittest.TestCase):
             target = F.linear(y, w)
             self.assertLess((actual - target).norm() / target.norm(), 0.005)
 
+    def test_column_first_projection_tails(self):
+        from irodori_tts.kernels.triton.gemm import linear
+
+        # Use an asymmetric grid with a partial tile on each axis.
+        x = self.rand(3, 67, 128)
+        w = self.rand(139, 128)
+        half = self.dtype == torch.float16
+        expected = linear(x, w, (64, 64), fp16_accum=half)
+        actual = linear(x, w, (64, 64), fp16_accum=half, n_first=True)
+        self.assertTrue(torch.equal(actual, expected))
+
     @torch.inference_mode()
     def test_swiglu_joined_weights_and_replay(self):
         from irodori_tts.kernels import f16_dispatcher as f16
@@ -342,6 +353,8 @@ class KernelTests(unittest.TestCase):
             w = self.rand(n, k) * 0.02
 
             def select(tensor, signature, options, run, *, trial, choice=(backend, tile)):
+                if choice not in options:
+                    choice = (choice[0], (*choice[1], 1))
                 self.assertIn(choice, options)
                 return run(choice)
 
@@ -353,6 +366,8 @@ class KernelTests(unittest.TestCase):
                 self.assertEqual(actual.dtype, self.dtype)
                 expected = F.linear(x.float(), w.float())
                 self.assertLess((actual.float() - expected).norm() / expected.norm(), 0.009)
+                with patch.object(f16, "projection_orders", return_value=(1,)):
+                    self.assertTrue(torch.equal(actual, f16.half_linear(x, w)))
                 del actual, graph
 
     def test_tuned_gemm_graph_replay(self):

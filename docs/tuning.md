@@ -49,6 +49,21 @@ For the coverage of a bundled profile, run
 python -m irodori_tts.kernels.tuning --tune full --export ../tuning/full/my-gpu.json
 ```
 
+Both sweeps default to batch size 1. To pre-tune one profile for generating
+one, four or eight candidates from a prompt, run
+
+```bash
+python -m irodori_tts.kernels.tuning --tune quick --batch-size 1 4 8 --export ../tuning/batched/my-gpu.json
+```
+
+`--batch-size` counts model inputs before classifier-free guidance (CFG).
+Include 1 if you also want single-candidate measurements. The tuner multiplies
+the projection row counts below by each requested size and measures overlapping
+shapes once. For example, eight candidates with three guidance branches use
+24 attention rows and eight sets of context keys and values. Larger batches
+require more GPU memory. The decoder sweep uses one clip at a time to match
+the default `--decode-mode sequential`.
+
 | Workload | Quick | Full |
 | --- | --- | --- |
 | Model | FP16 with FP16 accumulation | Both FP16 accumulation settings, plus BF16 where supported |
@@ -354,6 +369,23 @@ The `gemm` list selects the projection implementation in one pass. Each
 projection multiplies an M × K activation by the transpose of an N × K
 weight. Tune all three model modes using the same database before exporting.
 
+M includes the padded frames of every request and guidance branch in the
+launch. M-first traversal reuses a weight tile across rows. N-first traversal
+reuses an activation tile across output columns. For M ≥ N, the tuner uses
+the size of the input activation relative to the device's L2 capacity to
+choose the order that uses L2 more efficiently.
+
+| Activation bytes / L2 capacity | Eligible traversal orders |
+| --- | --- |
+| Below 1/3 | M-first |
+| 1/3 through 1, inclusive | Both |
+| Above 1 | N-first |
+
+The Triton `gemm` and CuTe DSL `gemm`, `qkvg` and `swiglu` tiles accept
+an optional final integer after the parameters listed below. Use 0 for
+M-first and 1 for N-first. Triton `swiglu` already expresses these orders
+through row grouping. Library GEMMs and split-K keep their own schedules.
+
 | Model flags | Inputs | Accumulation |
 | --- | --- | --- |
 | `--model-precision fp16` | FP16 | FP16 allowed |
@@ -391,8 +423,9 @@ thread blocks. Both take tile height, tile width and partition count.
 fixed order in FP32. `triton_atomic` clears its accumulator and adds the
 partials directly. The addition order can vary across replays.
 
-The tuner times consecutive projections per CUDA graph replay, including
-any initialization and reduction. For small GEMMs it rotates through
+The tuner includes initialization and reduction in each timed CUDA graph.
+It captures one projection per replay at 8192 rows and above, and multiple
+projections for shorter inputs. For small GEMMs it rotates through
 copies of the weight to simulate consecutive DiT layers. These temporary
 copies use at most 128 MiB and are skipped when free memory is low.
 By default, `infer.py` and `profile_inference.py` exclude `triton_atomic`
@@ -440,7 +473,9 @@ separately tuned down projection.
 | `cutedsl_tma` | The eight TMA projection GEMM parameters, with N measured before activation |
 
 The Triton kernels use 128 rows per tile. Row grouping zero traverses all
-rows of a column tile first. The `cutedsl` kernel uses a K tile of 32 and
+rows of a column tile first. Grouping one visits all columns of a row tile
+first. The [projection rule](#projection-gemms) replaces grouping zero with
+one above the L2 limit for M ≥ N. The `cutedsl` kernel uses a K tile of 32 and
 interleaves groups of eight gate and up rows during the asynchronous copy.
 Its candidates cover N widths from 64 through 224 in steps of 32. Each
 tile produces N/2 output columns. For example, a width of 160 covers the

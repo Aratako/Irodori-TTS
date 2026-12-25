@@ -146,15 +146,16 @@ def _store_qkvg(ptr, y, i, j, m, tid, bm: c.Constexpr, bn: c.Constexpr, nthreads
                     write(gate, r * 160 + offset - 480, reg.load())
 
 
-def linear(x, weight, tile):
+def linear(x, weight, tile, *, n_first=False):
     n, k = weight.shape
     y = x.new_empty(*x.shape[:-1], n)
-    kernel = compile_gemm(x.device, x.dtype, True, n, k, tile, shared_store=shared_store)
+    group = (n + tile[1] - 1) // tile[1] if n_first else 1
+    kernel = compile_gemm(x.device, x.dtype, True, n, k, tile, group, shared_store=shared_store)
     kernel(x.view(-1, k), weight, y.view(-1))
     return y
 
 
-def qkvg(x, w, attn, start, kv, tile):
+def qkvg(x, w, attn, start, kv, tile, *, n_first=False):
     b, t, _ = x.shape
     q = x.new_empty(b, t, 20, 64)
     gate = x.new_empty(b, t, 1280)
@@ -165,8 +166,9 @@ def qkvg(x, w, attn, start, kv, tile):
         kv[0].size(1),
         attn.q_norm.eps,
     )
+    group = 5120 // tile[1] if n_first else 1
     kernel = compile_gemm(
-        x.device, x.dtype, True, 5120, 1280, tile, shared_store=shared_store, qkvg=True
+        x.device, x.dtype, True, 5120, 1280, tile, group, shared_store=shared_store, qkvg=True
     )
     kernel(x.view(-1, 1280), w, args)
     return q, gate
