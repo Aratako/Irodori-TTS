@@ -506,6 +506,16 @@ precision setting to its file. You can mix packed and original files.
 The [fast decoder](#fast-decoder) always runs in FP32, so its codec precision
 setting applies only to the encoder.
 
+### Block-scaled inference
+
+On SM12x GPUs, use [packed MXFP8 or W4A8 files](packed_weights.md#mxfp8-and-w4a8)
+for the model, the full codec or both. The model defaults to INT8 Q/K and
+MXFP8 P/V. Select `--attention-precision mxfp8` for block-scaled Q/K or
+`--attention-precision fp16` for FP16 attention throughout. The last two
+layers always use FP16 attention. The same packed model supports all three.
+Both low-bit decoders retain a higher-precision projection of the window
+mean to reduce periodic noise in quiet speech.
+
 ### FP16 accumulation
 
 FP16 matrix multiplication can use FP16 accumulation to speed up inference on

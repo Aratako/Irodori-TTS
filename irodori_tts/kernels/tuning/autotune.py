@@ -26,8 +26,8 @@ _log = logging.getLogger(__name__)
 # Timing separate GEMM and SwiGLU launches can itself tune the GEMM.
 _lock = RLock()
 # Increment when the implementation changes without a change in shape or choices.
-KERNEL_REVISION = 16
-_DTYPES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
+KERNEL_REVISION = 18
+_DTYPES = {torch.float16: "fp16", torch.bfloat16: "bf16", torch.float8_e4m3fn: "mxfp8"}
 
 
 @cache
@@ -130,19 +130,28 @@ class ProjectionTrial:
 
     def _prepare(self):
         weight = self.weight
-        size = weight.nbytes
-        if self.rows > 512 or not size or size % 256 or weight.data_ptr() % 256:
+        tensors = weight if isinstance(weight, tuple) else (weight,)
+        size = sum(t.nbytes for t in tensors)
+        if (
+            self.rows > 512
+            or not size
+            or any(t.nbytes % 256 or t.data_ptr() % 256 for t in tensors)
+        ):
             return (weight,)
         # Consecutive DiT blocks read different weights. Reusing a single
         # matrix in L2 overestimates the benefit of parallel K partitions.
-        props = torch.cuda.get_device_properties(weight.device)
+        props = torch.cuda.get_device_properties(tensors[0].device)
         target = min(2 * props.L2_cache_size, 128 << 20)
         count = min(48, target // size)
-        if count < 2 or torch.cuda.mem_get_info(weight.device)[0] < target + (256 << 20):
+        if count < 2 or torch.cuda.mem_get_info(tensors[0].device)[0] < target + (256 << 20):
             return (weight,)
-        copies = weight.detach().expand(count, -1, -1).contiguous()
+        # Move E8M0 scales with their matrix. Byte copies also work for packed FP4.
+        copies = []
+        for tensor in tensors:
+            data = tensor.detach().view(torch.uint8)
+            copies.append(data.expand(count, *data.shape).contiguous().view(tensor.dtype).unbind())
         self.repeats = count
-        return copies.unbind()
+        return tuple(zip(*copies, strict=True)) if isinstance(weight, tuple) else copies[0]
 
     def __call__(self, option):
         if self.weights is None:
@@ -219,7 +228,14 @@ def _choose(device, signature, options, run):
     timings = {}
     for option in options:
         try:
-            if signature[0] in ("gemm", "swiglu", "qkvg"):
+            if isinstance(run, ProjectionTrial) or signature[0] in (
+                "gemm",
+                "swiglu",
+                "qkvg",
+                "int8_attention",
+                "mx_attention",
+                "mx_swiglu",
+            ):
                 timings[option] = _measure(run, option, projection=True)
             else:
                 timings[option] = _measure(run, option)
@@ -266,7 +282,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="cuda")
     parser.add_argument(
-        "--tune", choices=("quick", "full"), help="Measure v5 Small kernels and export range rules"
+        "--tune",
+        choices=("quick", "full", "mx-quick", "mx-full"),
+        help="Measure v5 Small kernels and export range rules",
     )
     parser.add_argument(
         "--generalize", action="store_true", help="Extend cached measurements to nearby shapes"
@@ -282,17 +300,21 @@ def main():
         device = torch.device("cuda", torch.cuda.current_device())
     start = time.perf_counter()
     if args.tune:
-        from .sweep import run
+        if args.tune.startswith("mx-"):
+            from .mx_sweep import run
+        else:
+            from .sweep import run
 
         # A sweep should be reproducible with profiles installed, even when
         # the user's inference environment normally disables tuning.
         os.environ["IRODORI_AUTOTUNE"] = "on"
         _mode.cache_clear()
         _choices.clear()
-        run(device, args.tune == "full")
+        run(device, args.tune.endswith("full"))
         # Export only the requested workload. The database may also contain
         # unrelated requests or measurements for different candidate lists.
         results = _results(device)
+        # The packed decoder also measures FP16 projections of window means.
         profile = document(results.gpu, results.environment, measurements(device))
     else:
         profile = Results(device).export()

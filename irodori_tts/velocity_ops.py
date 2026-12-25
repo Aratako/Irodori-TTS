@@ -15,9 +15,9 @@ def velocity(model, x, mask, modulation, projections, ops):
         attn_mod, mlp_mod = modulation[i].chunk(2)
         qkvg, up = projections[i]
         # Each norm commits the pending gated update to the residual in place.
-        h = ops.normalize(residual, attn_mod, block.attention_adaln.eps, update, gate)
+        h = ops.normalize(residual, attn_mod, block.attention_adaln.eps, update, gate, qkvg)
         y = ops.attention(i, block.attention, h, qkvg)
-        h = ops.normalize(residual, mlp_mod, block.mlp_adaln.eps, y, attn_mod[2])
+        h = ops.normalize(residual, mlp_mod, block.mlp_adaln.eps, y, attn_mod[2], up)
         update = ops.mlp(block.mlp, h, up)
         gate = mlp_mod[2]
     out = model.out_proj(ops.final_norm(model.out_norm, residual, update, gate))
@@ -42,7 +42,7 @@ class TorchOps:
         return out[0][self.layout.restore] if self.packed else out
 
     @staticmethod
-    def normalize(residual, modulation, eps, update, gate):
+    def normalize(residual, modulation, eps, update, gate, projection):
         from .kernels.triton.norm import modulated_rms
 
         return modulated_rms(residual, modulation[0], modulation[1], eps, update, gate)
@@ -137,7 +137,7 @@ class FusedOps:
         return out
 
     @staticmethod
-    def normalize(residual, modulation, eps, update, gate):
+    def normalize(residual, modulation, eps, update, gate, projection):
         from .kernels.triton.norm import norm
 
         if update is None:

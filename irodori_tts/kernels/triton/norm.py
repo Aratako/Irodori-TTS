@@ -103,11 +103,10 @@ def bert_rope(qkv, cos, sin):
 
 
 @triton.jit
-def _modulated_rms(
+def _rms_values(
     X,
     Shift,
     Scale,
-    Y,
     Update,
     Gate,
     Groups: tl.constexpr,
@@ -136,6 +135,26 @@ def _modulated_rms(
     result = x * inv * scale.to(tl.float32)
     if Shift is not None:
         result += tl.load(Shift + col, col < DIM, 0.0).to(tl.float32)
+    return result, offset, col
+
+
+@triton.jit
+def _modulated_rms(
+    X,
+    Shift,
+    Scale,
+    Y,
+    Update,
+    Gate,
+    Groups: tl.constexpr,
+    Prescaled: tl.constexpr,
+    EPS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    result, offset, col = _rms_values(
+        X, Shift, Scale, Update, Gate, Groups, Prescaled, EPS, DIM, BLOCK
+    )
     tl.store(Y + offset, result, col < DIM)
 
 

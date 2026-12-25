@@ -31,6 +31,10 @@ compute capability 12.x use the CuTe dense and QKVG projections and the
 CuTe and Triton TMA variants. This is a tuning policy. Hopper and datacenter
 Blackwell support TMA and use the FlashAttention path for the model.
 
+The `triton/sm12x` and `cutedsl/sm12x` modules handle packed MXFP8 and W4A8
+inference on SM12x. The dense and block-scaled sweeps can run independently.
+Both use synthetic inputs and require no checkpoints.
+
 ## Adding a GPU profile
 
 Run **one** of these Bash commands from the repository root on an idle target GPU.
@@ -43,7 +47,7 @@ For a quick profile using the default FP16 accumulation settings, run
 python -m irodori_tts.kernels.tuning --tune quick --export ../tuning/quick/my-gpu.json
 ```
 
-For the coverage of a bundled profile, run
+For full dense coverage, run
 
 ```bash
 python -m irodori_tts.kernels.tuning --tune full --export ../tuning/full/my-gpu.json
@@ -71,6 +75,78 @@ and time missing candidates. An interrupted sweep can reuse completed measuremen
 on the next run. Only the selected workload is exported. Set
 `IRODORI_TUNING_CACHE` to a new SQLite path before starting for independent
 measurements. The output depends on the GPU, available libraries and timings.
+
+### MXFP8 and W4A8 on SM12x
+
+Install the CUDA 13 and CuTe DSL dependencies for W4A8. For a quick sweep of
+both packed formats, including both Q/K precisions, run
+
+```bash
+python -m irodori_tts.kernels.tuning --tune mx-quick --export ../tuning/mx-quick/my-gpu.json
+```
+
+The quick sweep samples 15 projection lengths through 4512 rows, attention
+with one and three branches at 128, 256, 384, 768 and 1504 frames, and the four
+decoder stages at 1, 5, 15 and 60 seconds. For the full grid of projection rows,
+attention with one to four branches and several context lengths, and additional
+conditioning and decoder shapes, run
+
+```bash
+python -m irodori_tts.kernels.tuning --tune mx-full --export ../tuning/mx-full/my-gpu.json
+```
+
+The MX export includes the FP16 GEMMs that project the decoder's window
+means. They share the `gemm` rule list with the model's dense projections
+and use different weight shapes. To ship both sets of measurements, run
+both full sweeps on the same device and stack, then combine the files in
+a fresh directory.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+root = Path("../tuning")
+dense, mx = (json.loads((root / d / "my-gpu.json").read_text()) for d in ("full", "mx-full"))
+for field in ("device", "environment", "schema"):
+    assert dense[field] == mx[field], field
+for op, rules in mx["rules"].items():
+    assert op == "gemm" or op not in dense["rules"]
+    dense["rules"].setdefault(op, []).extend(rules)
+target = root / "combined" / "my-gpu.json"
+target.parent.mkdir(exist_ok=True)
+with target.open("x") as f:
+    json.dump(dense, f, indent=2)
+    f.write("\\n")
+PY
+```
+
+The projection trial streams the codes and their 128×4 E8M0 scale tiles
+together for short inputs. The `mx_mlp` trial compares the complete gate/up
+operation, including the calibrated rotation or smoothing and the down
+projection's input packing. Split-K writes independent partials and adds
+them in a fixed order. MXFP8 `torch` uses PyTorch's scaled matrix multiply.
+The dispatcher checks each candidate against the actual shape.
+
+For CuTe block-scaled GEMMs, a single parameter selects a preset by tile
+width. The full list is `[M, N, warp_rows, warp_cols, stages, unroll,
+n_first, split_k]`. The 32×64 projection tile covers a quarter of a
+128-row scale tile and is eligible for up to 128 input rows. When tuning
+the W4A8 decoder, compare the two-stage 64×64 tile with the four-stage
+tile on the 192-channel pointwise layer. The two-stage kernel schedules
+two persistent blocks per SM to overlap loads and computation.
+
+The Triton `mx_decoder` parameters are `[M, N, K]` with an optional fourth
+value for the warp count, which defaults to four. The seven-tap sweep
+tests two warps at 192 channels and wider 128-column tiles at 384 and
+768 channels. Check short and long sequences separately because a wider
+tile reduces the number of blocks available to fill the GPU.
+
+To check a packed profile with real inputs, use `profile_inference.py`
+with `--packed-dir` and set both `--model-precision` and `--codec-precision`
+to the format being tested. Check both `--attention-precision int8` and
+`--attention-precision mxfp8`. Include a case with a reference, multiple
+candidates, and a duration between the sweep points.
 
 ### Using a profile
 
