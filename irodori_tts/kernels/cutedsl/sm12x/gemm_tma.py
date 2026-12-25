@@ -19,8 +19,9 @@ from .gemm import shared_store
 
 
 class _Projection:
-    def __init__(self, n, k, tile, glu):
+    def __init__(self, n, k, tile, glu, n_first):
         self.glu = glu
+        self.n_first = n_first
         bm, bn, bk, st, wm, wn, unroll, trans = tile
         self.tile_m, self.tile_n, self.tile_k, self.num_stages = bm, bn, bk, st
         self.dtype = cutlass.Float16
@@ -87,7 +88,7 @@ class _Projection:
         mma = self._get_tiled_mma()
         gm = (m + self.tile_m - 1) // self.tile_m
         self.fused(ga, gb, y, a, b, la, lb, mma, m).launch(
-            grid=(gm, self.n_tiles, 1),
+            grid=(self.n_tiles, gm, 1) if const_expr(self.n_first) else (gm, self.n_tiles, 1),
             block=[self.num_threads, 1, 1],
             stream=stream,
             min_blocks_per_mp=1,
@@ -108,6 +109,8 @@ class _Projection:
     ):
         tid, _, _ = cute.arch.thread_idx()
         i, j, _ = cute.arch.block_idx()
+        if const_expr(self.n_first):
+            i, j = j, i
         warp_id = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         smem = SmemAllocator()
         bar = smem.allocate_tensor(
@@ -221,9 +224,9 @@ class _Projection:
 
 
 @cache
-def _compile(device, n, k, tile, glu):
+def _compile(device, n, k, tile, glu, n_first):
     dt = cutlass.Float16
-    op = _Projection(n, k, tile, glu)
+    op = _Projection(n, k, tile, glu, n_first)
     m = cute.sym_int()
 
     def fake(rows, cols):
@@ -245,9 +248,10 @@ def _compile(device, n, k, tile, glu):
     )
 
 
-def linear(x, w, tile, *, glu=False):
+def linear(x, w, tile, *, glu=False, n_first=False):
     n, k = w.shape
     m = x.numel() // k
     y = x.new_empty(*x.shape[:-1], n // 2 if glu else n)
-    _compile(x.device, n, k, tile, glu)(x.view(m, k), w, y.view(-1), m)
+    kernel = _compile(x.device, n, k, tile, glu, n_first)
+    kernel(x.view(m, k), w, y.view(-1), m)
     return y

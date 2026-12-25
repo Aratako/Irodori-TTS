@@ -613,8 +613,9 @@ Measurements persist in `~/.cache/irodori/tuning.sqlite3`. Point
 `IRODORI_TUNING_CACHE` at a new file to repeat measurements with `on`.
 Set `IRODORI_TUNING_DIR` to a directory of local JSON profiles to try them
 before bundled ones. For a new GPU, the [quick and full sweeps](tuning.md#adding-a-gpu-profile)
-generate rules for neighboring lengths without loading weights. Use `auto`
-or `off` when running with an exported profile.
+generate rules for neighboring lengths without loading weights. Add
+`--batch-size 1 4 8` to either sweep to pre-tune for those candidate counts
+in one profile. Use `auto` or `off` when running with an exported profile.
 
 **Deterministic model inference** is enabled by default. It excludes
 atomic split-K reductions from fused DiT projections. To allow these

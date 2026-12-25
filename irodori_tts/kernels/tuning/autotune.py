@@ -26,7 +26,7 @@ _log = logging.getLogger(__name__)
 # Timing separate GEMM and SwiGLU launches can itself tune the GEMM.
 _lock = RLock()
 # Increment when the implementation changes without a change in shape or choices.
-KERNEL_REVISION = 16
+KERNEL_REVISION = 17
 _DTYPES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
 
 
@@ -179,8 +179,8 @@ def _projection_resources(device):
     return stream, owner
 
 
-def _measure(run, option, *, projection=False):
-    if not projection:
+def _measure(run, option, *, rows=None):
+    if rows is None:
         run(option)
         return _time_launches(lambda: run(option))
 
@@ -190,7 +190,10 @@ def _measure(run, option, *, projection=False):
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         run(option)
+        # A single large launch already amortizes graph replay overhead.
         repeats = run.repeats if isinstance(run, ProjectionTrial) else 8
+        if rows >= 8192:
+            repeats = 1
         graph = torch.cuda.CUDAGraph()
         graph.capture_begin(pool=owner.pool(), capture_error_mode="thread_local")
         try:
@@ -220,7 +223,7 @@ def _choose(device, signature, options, run):
     for option in options:
         try:
             if signature[0] in ("gemm", "swiglu", "qkvg"):
-                timings[option] = _measure(run, option, projection=True)
+                timings[option] = _measure(run, option, rows=signature[2])
             else:
                 timings[option] = _measure(run, option)
         except OutOfResources:
@@ -269,10 +272,23 @@ def main():
         "--tune", choices=("quick", "full"), help="Measure v5 Small kernels and export range rules"
     )
     parser.add_argument(
+        "--batch-size",
+        type=int,
+        nargs="+",
+        action="extend",
+        metavar="N",
+        help="Model batch sizes before guidance expansion (default: 1)",
+    )
+    parser.add_argument(
         "--generalize", action="store_true", help="Extend cached measurements to nearby shapes"
     )
     parser.add_argument("--export", required=True, type=Path, help="New JSON profile path")
     args = parser.parse_args()
+    if args.batch_size and not args.tune:
+        parser.error("--batch-size requires --tune")
+    batches = tuple(sorted(set(args.batch_size or (1,))))
+    if batches[0] < 1:
+        parser.error("--batch-size must be positive")
     if args.export.exists():
         parser.error(f"Output already exists: {args.export}")
     device = torch.device(args.device)
@@ -289,7 +305,7 @@ def main():
         os.environ["IRODORI_AUTOTUNE"] = "on"
         _mode.cache_clear()
         _choices.clear()
-        run(device, args.tune == "full")
+        run(device, args.tune == "full", batches)
         # Export only the requested workload. The database may also contain
         # unrelated requests or measurements for different candidate lists.
         results = _results(device)

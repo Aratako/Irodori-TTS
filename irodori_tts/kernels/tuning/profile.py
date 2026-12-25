@@ -45,6 +45,37 @@ PARAM_COUNTS = {
     "snake": {"triton": 0, "cutedsl": 1},
 }
 
+# These kernels can visit either axis first without changing the tile.
+_ORDERED = {
+    "gemm": ("triton", "cutedsl", "cutedsl_tma"),
+    "qkvg": ("cutedsl",),
+    "swiglu": ("cutedsl", "cutedsl_tma"),
+}
+
+
+@cache
+def projection_options(op, options, orders):
+    """Expand only the tiles whose traversal is selectable."""
+    if orders == (0,):
+        return options
+    result = []
+    for backend, tile in options:
+        if backend in _ORDERED[op]:
+            result.extend((backend, (*tile, order)) for order in orders)
+        elif op == "swiglu" and backend in ("triton", "triton_tma") and tile[-1] == 0:
+            # Triton already encodes traversal in its row grouping parameter.
+            result.extend((backend, (*tile[:-1], order)) for order in orders)
+        else:
+            result.append((backend, tile))
+    return tuple(dict.fromkeys(result))
+
+
+def split_order(op, choice):
+    backend, tile = choice
+    if backend in _ORDERED[op] and len(tile) > PARAM_COUNTS[op][backend]:
+        return tile[:-1], bool(tile[-1])
+    return tile, False
+
 
 @dataclass(frozen=True)
 class Device:
@@ -96,9 +127,13 @@ def _validate(op, rule):
     if backend not in PARAM_COUNTS[op]:
         raise ValueError(f"Unknown backend {backend!r} for {op}")
     count = PARAM_COUNTS[op][backend]
+    ordered = backend in _ORDERED.get(op, ())
     if (
         not isinstance(param, list)
-        or len(param) != count
+        or (
+            len(param) != count
+            and not (ordered and len(param) == count + 1 and param[-1] in (0, 1))
+        )
         or any(type(v) is not int or not 0 <= v < 2**31 for v in param)
     ):
         raise ValueError(f"Expected {count} integer parameters for {op}/{backend}")
@@ -167,6 +202,18 @@ def lookup(device, signature, options=None):
                 choice = (rule["backend"], tuple(rule["param"]))
                 if options is None or choice in options:
                     return choice
+                # Keep the profiled tile when an open-ended rule crosses the
+                # cache boundary or leaves the traversal order unspecified.
+                backend, tile = choice
+                if backend in _ORDERED.get(op, ()):
+                    base, _ = split_order(op, choice)
+                    for candidate in options:
+                        if candidate[0] == backend and split_order(op, candidate)[0] == base:
+                            return candidate
+                elif op == "swiglu" and backend in ("triton", "triton_tma") and tile[-1] == 0:
+                    column_first = (backend, (*tile[:-1], 1))
+                    if column_first in options:
+                        return column_first
     return None
 
 
