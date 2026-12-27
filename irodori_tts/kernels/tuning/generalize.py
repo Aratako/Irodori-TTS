@@ -13,6 +13,7 @@ _AXIS = {
     "qk": "rows",
     "duration_readout": "rows",
     "attention": "time",
+    "paged_attention": "time",
     "snake": "rows",
     "conv": "time",
     "decoder_residual": "time",
@@ -53,7 +54,7 @@ def _fallbacks(op, when):
         yield "conv", ()
     elif op in ("qk", "snake"):
         yield "triton", ()
-    elif op == "attention":
+    elif op in ("attention", "paged_attention"):
         yield "triton", (64, 4, 3)
 
 
@@ -68,17 +69,19 @@ def _generalize(op, rules):
         fields = rule["when"].copy()
         size = fields.pop(axis)
         choice = (rule["backend"], tuple(rule["param"]))
-        if op == "attention":
+        if op == "paged_attention":
+            fields.pop("tokens")
+        if op in ("attention", "paged_attention"):
             fields.pop("length")
             batches[tuple(fields.items())][size][choice] += 1
-        if op in ("attention", "upsample", "conv", "decoder_residual"):
+            fields.pop("batch")
+        elif op in ("upsample", "conv", "decoder_residual"):
             fields.pop("batch")
         key = tuple(fields.items())
         groups[key][size][choice] += 1
         exact.append((rule, key, size))
 
-    # Preserve every measured exception before collapsing the context lengths
-    # and batch sizes. In particular, a tile of 64 needs aligned key lengths.
+    # Preserve exceptions before collapsing token capacities, context lengths and batches.
     output = [rule for rule, key, size in exact if len(groups[key][size]) > 1]
     for key, points in batches.items():
         output.extend(_intervals(axis, dict(key), points))
@@ -93,7 +96,7 @@ def _generalize(op, rules):
         if any(("cudnn", ()) in p for p in points.values()):
             tile = (64, 64) if op == "upsample" else (64, 32, 32)
             output.append(_rule(when, ("triton", tile)))
-        if op == "attention" and any(("cutedsl", (32,)) in p for p in points.values()):
+        if op == "paged_attention" and any(("cutedsl", (32,)) in p for p in points.values()):
             output.append(_rule(when, ("cutedsl", (32,))))
         for choice in _fallbacks(op, when):
             fallback = _rule(when, choice)

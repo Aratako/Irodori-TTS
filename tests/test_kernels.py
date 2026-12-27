@@ -92,28 +92,30 @@ class KernelTests(unittest.TestCase):
             return run(("cutedsl", (128,)))
 
         eps = 1e-3
-        start = torch.tensor([0, 11, 79], device="cuda")
+        positions = torch.tensor([0, 11, 79], device="cuda")[:, None] + torch.arange(
+            129, device="cuda"
+        )
         norm = SimpleNamespace(weight=self.rand(1280), eps=eps)
         attn = SimpleNamespace(q_norm=norm, k_norm=norm, heads=20, head_dim=64)
         combined = self.rand(3, 129, 5120)
-        kv = tuple(self.rand(3, 192, 20, 64) for _ in range(2))
+        kv = tuple(self.rand(3 * 192, 1, 20, 64) for _ in range(2))
         expected = tuple(v.clone() for v in kv)
         with patch.object(f16, "_cute", return_value=None):
-            ref_q, ref_k = f16.qk(combined, attn, start, expected)
+            ref_q, ref_k = f16.qk(combined, attn, positions, expected)
         with patch.object(f16, "dispatch", choose):
-            q, k = f16.qk(combined, attn, start, kv)
+            q, k = f16.qk(combined, attn, positions, kv)
         for actual, target in ((q, ref_q), (k, ref_k), (kv[1], expected[1])):
             torch.testing.assert_close(actual, target, atol=0.004, rtol=0.002)
 
         with patch.object(f16, "dispatch", choose):
             graph, (q, k) = capture(
-                lambda x: f16.qk(x, attn, start, kv), (combined,), torch.cuda.Stream()
+                lambda x: f16.qk(x, attn, positions, kv), (combined,), torch.cuda.Stream()
             )
         combined.neg_()
         graph.replay()
         torch.testing.assert_close(q, -ref_q, atol=0.004, rtol=0.002)
-        torch.testing.assert_close(k[:, :129], -ref_k[:, :129], atol=0.004, rtol=0.002)
-        self.assertTrue(torch.equal(k[:, 129:], expected[0][:, 129:]))
+        torch.testing.assert_close(k[: 3 * 129], -ref_k[: 3 * 129], atol=0.004, rtol=0.002)
+        self.assertTrue(torch.equal(k[3 * 129 :], expected[0][3 * 129 :]))
 
         x = self.rand(2, 97, 768).transpose(1, 2)
         alpha = self.rand(768).abs() + 0.1
@@ -439,44 +441,11 @@ class KernelTests(unittest.TestCase):
         mask[1, 31] = False
         mask[2, 64 * 32 + 1] = False
         mask[3] = False
-        prefix = self.dtype == torch.float16
-        packed = pack_key_mask(mask, prefix=prefix)
-        self.assertEqual(packed.shape, (4, 67 + int(prefix)))
+        packed = pack_key_mask(mask)
+        self.assertEqual(packed.shape, (4, 67))
         shifts = torch.arange(32, device=mask.device)
-        actual = (packed[:, :67, None] >> shifts) & 1
+        actual = (packed[:, :, None] >> shifts) & 1
         self.assertTrue(torch.equal(actual.bool().flatten(1), mask))
-        if prefix:
-            self.assertEqual(packed[:, -1].tolist(), [67, 0, 64, 0])
-
-    @unittest.skipUnless(
-        importlib.util.find_spec("cutlass") and importlib.util.find_spec("tvm_ffi"),
-        "requires CuTe DSL and TVM FFI",
-    )
-    def test_packed_mask_replay_changes_dense_prefix(self):
-        from irodori_tts.kernels.cutedsl.attention import attention
-        from irodori_tts.kernels.f16_dispatcher import prepare_key_mask
-
-        q, combined = self.rand(3, 77, 20, 64), self.rand(3, 77, 5120)
-        k, v = self.rand(3, 192, 20, 64), self.rand(3, 192, 20, 64)
-        mask = torch.ones(3, 192, dtype=torch.bool, device="cuda")
-        stream = torch.cuda.Stream()
-        project, packed = capture(prepare_key_mask, (mask, self.dtype), stream)
-        project.replay()
-        tiles = (32, 64) if self.dtype == torch.bfloat16 else (32,)
-        for n in tiles:
-
-            def attend(keys, tile=n):
-                return attention(q, k, v, keys, combined, n=tile)
-
-            step, out = capture(attend, (packed,), stream)
-            for first in (0, 31, 32, 64, 95, 161, 192):
-                mask.fill_(True)
-                mask[0, first::7] = False
-                mask[1, :first] = False
-                mask[2, first:] = False
-                project.replay()
-                step.replay()
-                torch.testing.assert_close(out, attend(mask), atol=0, rtol=0)
 
     def test_chunked_projection_promotes_partial_sums_and_replays(self):
         from irodori_tts.kernels.triton.gemm import linear
@@ -513,6 +482,7 @@ class KernelTests(unittest.TestCase):
 
     def test_wide_accumulation_avoids_intermediate_overflow(self):
         from irodori_tts.kernels import f16_dispatcher as f16
+        from irodori_tts.velocity_graphs import _PackedFrames
 
         # The first half of the dot product exceeds FP16 range before cancellation.
         x = torch.full((32, 64), 64, device="cuda", dtype=self.dtype)
@@ -523,7 +493,10 @@ class KernelTests(unittest.TestCase):
         k = k.repeat(1, 2, 1, 1)
         v = torch.ones_like(k)
         mask = torch.ones(1, 64, device="cuda", dtype=torch.bool)
-        packed = f16.prepare_key_mask(mask, self.dtype)
+        layout = _PackedFrames(mask[:, :32], mask, 32, 1, paged_layers=1)
+        layout.prepare_pages(k[:, 32:, None], v[:, 32:, None])
+        layout.keys[:32].copy_(k[0, :32, None])
+        layout.values[:32].copy_(v[0, :32, None])
         combined = x.new_zeros(1, 32, 5120)
 
         def check_options(x, signature, options, run, **kwargs):
@@ -532,57 +505,64 @@ class KernelTests(unittest.TestCase):
             for choice in options:
                 with self.subTest(op=signature[0], choice=choice):
                     actual = run(choice)
-                    expected = 0.5 if signature[0] == "attention" else 0.0
+                    expected = 0.5 if signature[0] == "paged_attention" else 0.0
                     self.assertTrue((actual == expected).all())
 
         with patch.object(f16, "dispatch", check_options):
             f16.half_linear(x, w, fp16_accum=False)
-            f16.attention(q, k, v, mask, combined, packed_mask=packed, fp16_accum=False)
+            f16.warp_paged_attention(q[0], layout, 0, combined, fp16_accum=False)
 
     @torch.inference_mode()
     def test_shared_context_matches_expanded_cfg_rows(self):
         from irodori_tts.kernels import f16_dispatcher as f16
-        from irodori_tts.velocity_ops import FusedOps
+        from irodori_tts.velocity_graphs import _PackedFrames
 
-        # Two original rows, two mask-only copies, and one distinct tag-drop row.
-        # A 64-key tile crosses from target into context at position 96.
+        # Two candidates, two mask-only copies, and a distinct tag-drop row.
+        # The live frame lengths straddle both 32- and 64-key tiles.
         b, t, width = 5, 96, 75
-        q = self.rand(b, t, 20, 64)
+        q, k, v = self.rand(3, b, t, 20, 64)
         gate = self.rand(b, t, 1280)
-        valid = self.rand(b, t + width) > -1
-        valid[0, :t] = True
-        valid[2, t:] = False
-        start = torch.zeros(b, dtype=torch.long, device="cuda")
         sources = self.rand(2, 3, width, 2, 20, 64)
-        ops = FusedOps(
-            start, valid[:, :t], valid, *sources, 2, 1, fp16_accum=True, deterministic=True
-        )
-        self.assertEqual(ops.kv[0].size(0), b * t + 2 * 3 * (192 - t))
         index = torch.tensor([0, 1, 0, 1, 2], device="cuda")
-        for layer, layout in enumerate(ops.layouts):
-            expanded = []
-            for dst, src in zip(ops.target, sources, strict=True):
-                dst.copy_(self.rand(*q.shape))
-                context = F.pad(src[index, :, layer], (0, 0, 0, 0, 0, 192 - t - width))
-                expanded.append(torch.cat((dst, context), 1))
+        lengths = torch.tensor([96, 63, 96, 63, 33], device="cuda")
+        mask = torch.arange(t, device="cuda")[None] < lengths[:, None]
+        valid = torch.cat((mask, self.rand(b, width) > -1), 1)
+        valid[2, t:] = False
+        tokens = 384
+        layout = _PackedFrames(mask, valid, tokens, 2, paged_layers=2, tag_rows=1)
+        layout.prepare_pages(*sources)
+        self.assertEqual(len(layout.keys), tokens + 2 * 3 * width)
+        for dst, src in ((layout.keys, k), (layout.values, v)):
+            dst[:tokens, 0].copy_(src.flatten(0, 1)[layout.take])
+        packed_q = q.flatten(0, 1)[layout.take]
+        packed_gate = gate.flatten(0, 1)[layout.take][None]
 
-            def attend(kv, context=None):
-                return f16.attention(
-                    q, *kv, ops.valid, gate, packed_mask=ops.packed_mask, context=context
-                )
+        def run_all(x, signature, options, run):
+            return {choice: run(choice).clone() for choice in options}
 
-            def run_all(x, signature, options, run):
-                return {choice: run(choice).clone() for choice in options}
-
+        for layer in range(2):
+            expanded = [
+                torch.cat((dst, src[index, :, layer]), 1).transpose(1, 2)
+                for dst, src in zip((k, v), sources, strict=True)
+            ]
+            ref = F.scaled_dot_product_attention(
+                q.transpose(1, 2).float(),
+                *[x.float() for x in expanded],
+                attn_mask=valid[:, None, None, :],
+            )
+            ref = ref.transpose(1, 2).reshape_as(gate) * gate.float().sigmoid()
+            tol = 0.016 if self.dtype == torch.bfloat16 else 0.003
             with patch.object(f16, "dispatch", run_all):
-                expected = attend(expanded)
-                actual = attend(ops.kv, layout)
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                outputs = f16.warp_paged_attention(packed_q, layout, layer, packed_gate, True)
+            for choice, out in outputs.items():
+                with self.subTest(choice=choice, layer=layer):
+                    actual = out[0][layout.restore]
+                    torch.testing.assert_close(actual[mask].float(), ref[mask], rtol=tol, atol=tol)
 
     @torch.inference_mode()
     def test_shared_context_past_int32_element_offset(self):
         from irodori_tts.kernels import f16_dispatcher as f16
-        from irodori_tts.kernels.workspace import ContextLayout
+        from irodori_tts.velocity_graphs import _PackedFrames
 
         torch.cuda.empty_cache()
         if torch.cuda.mem_get_info()[0] < 10 << 30:
@@ -596,68 +576,45 @@ class KernelTests(unittest.TestCase):
         kv = storage[pad:].view(-1, 20, 64)
         kv[:64].zero_()
         kv[base:].fill_(1)
-        q = kv.new_zeros(2, 32, 20, 64)
-        mask = torch.zeros(2, 64, device="cuda", dtype=torch.bool)
-        mask[:, -1] = True
-        layout = ContextLayout(64, base, 1, 1)
+        q = kv.new_zeros(64, 20, 64)
+        mask = torch.ones(2, 64, device="cuda", dtype=torch.bool)
+        layout = _PackedFrames(mask[:, :32], mask, 64, 1, paged_layers=1, tag_rows=1)
+        layout.keys = layout.values = kv[:, None]
+        layout.pages[:, :2, 32:] += base - 64
 
         def check_all(x, signature, options, run):
             for choice in options:
                 with self.subTest(choice=choice):
                     y = run(choice)
-                    self.assertTrue((y == 0.5).all().item())
+                    self.assertTrue((y == 0.25).all().item())
 
         with patch.object(f16, "dispatch", check_all):
-            f16.attention(q, kv, kv, mask, q.view(2, 32, 1280), context=layout)
+            f16.warp_paged_attention(q, layout, 0, q.view(1, 64, 1280), True)
 
-    def test_gated_attention_partial_tiles_and_empty_mask(self):
-        for width in (64, 192, 193, 224):
-            with self.subTest(width=width):
-                self.check_gated_attention(width)
-
-    def check_gated_attention(self, width):
-        from irodori_tts.kernels.f16_dispatcher import attention as gated_attention
+    def test_encoder_attention_partial_tiles_and_empty_mask(self):
+        from irodori_tts.kernels.f16_dispatcher import encoder_attention
         from irodori_tts.kernels.triton.attention import pack_key_mask
 
-        q = self.rand(3, 121, 20, 64)
-        k, v = self.rand(3, width, 20, 64), self.rand(3, width, 20, 64)
-        mask = self.rand(3, width) > 0
-        mask[0] = False
-        mask[1, :128] = False
-        combined = self.rand(3, 121, 5120)
-        gate = combined[..., 3840:]
-        y = gated_attention(q, k, v, mask, combined)
-        self.assertTrue(torch.equal(y, gated_attention(q, k, v, mask, gate.contiguous())))
-        ref = F.scaled_dot_product_attention(
-            q.transpose(1, 2),
-            k.transpose(1, 2),
-            v.transpose(1, 2),
-            attn_mask=mask[:, None, None, :],
-        )
-        ref = ref.transpose(1, 2).reshape_as(y) * gate.sigmoid()
-        tol = 0.012 if self.dtype == torch.bfloat16 else 0.002
-        torch.testing.assert_close(y, ref, atol=tol, rtol=tol)
-        for prefix in (False, True):
-            bits = pack_key_mask(mask, prefix=prefix)
-            actual = gated_attention(q, k, v, bits, combined)
-            torch.testing.assert_close(actual, ref, atol=tol, rtol=tol)
-            self.assertEqual(actual[0].count_nonzero(), 0)
-        if (
-            width % 32 == 0
-            and importlib.util.find_spec("cutlass")
-            and importlib.util.find_spec("tvm_ffi")
-        ):
-            from irodori_tts.kernels.cutedsl.attention import attention
-
-            for n in (32, 64):
-                if width % n == 0:
-                    with self.subTest(tile=n):
-                        actual = attention(q, k, v, mask, combined, n=n)
-                        self.assertTrue(
-                            torch.equal(actual, attention(q, k, v, mask, gate.contiguous(), n=n))
-                        )
-                        torch.testing.assert_close(actual, ref, atol=tol, rtol=tol)
-                        self.assertEqual(actual[0].count_nonzero(), 0)
+        for width in (64, 192, 193, 224):
+            q, k = self.rand(2, 3, width, 12, 64)
+            combined = self.rand(3, width, 4 * 768)
+            v = combined[..., 1536:2304].view_as(q)
+            mask = self.rand(3, width) > 0
+            mask[0] = False
+            mask[1, :128] = False
+            ref = F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                attn_mask=mask[:, None, None, :],
+            )
+            ref = ref.transpose(1, 2).flatten(2) * combined[..., -768:].sigmoid()
+            tol = 0.012 if self.dtype == torch.bfloat16 else 0.002
+            for keys in (mask, pack_key_mask(mask)):
+                with self.subTest(width=width, dtype=keys.dtype):
+                    y = encoder_attention(q, k, v, keys, combined)
+                    torch.testing.assert_close(y, ref, atol=tol, rtol=tol)
+                    self.assertEqual(y[0].count_nonzero(), 0)
 
     @torch.inference_mode()
     def test_qkvg_projection_replay(self):
@@ -665,15 +622,17 @@ class KernelTests(unittest.TestCase):
 
         x = self.rand(3, 43, 1280)
         weight = self.rand(5120, 1280) * 0.02
-        start = torch.tensor([0, 113, 402], device="cuda")
+        positions = torch.tensor([0, 113, 402], device="cuda")[:, None] + torch.arange(
+            43, device="cuda"
+        )
         attn = SimpleNamespace(
             heads=20,
             head_dim=64,
             q_norm=SimpleNamespace(weight=self.rand(20, 64), eps=1e-6),
             k_norm=SimpleNamespace(weight=self.rand(20, 64), eps=1e-6),
         )
-        kv = tuple(self.rand(3, 96, 20, 64) for _ in range(2))
-        context = [v[:, 43:].clone() for v in kv]
+        kv = tuple(self.rand(3 * 96, 1, 20, 64) for _ in range(2))
+        context = [v[3 * 43 :].clone() for v in kv]
         stream = torch.cuda.Stream()
         opts = f16._qkvg_options(x.device, self.dtype == torch.float16)
         # Each CuTe warp grid or Triton head width changes the cache indexing.
@@ -689,27 +648,27 @@ class KernelTests(unittest.TestCase):
                 self.assertIn(choice, options)
                 return run(choice)
 
-            def apply(x, start):
-                return f16.qkvg(x, weight, attn, start, kv, fp16_accum=True)
+            def apply(x, positions):
+                return f16.qkvg(x, weight, attn, positions, kv, fp16_accum=True)
 
             with self.subTest(choice=choice), patch.object(f16, "dispatch", select):
-                graph, (q, k, gate) = capture(apply, (x, start), stream)
+                graph, (q, k, gate) = capture(apply, (x, positions), stream)
             x.neg_()
-            start.add_(91)
+            positions.add_(91)
             graph.replay()
             combined = f16.half_linear(x, weight, deterministic=True)
             expected = tuple(torch.empty_like(v) for v in kv)
-            q0, k0 = f16.qk(combined, attn, start, expected)
+            q0, k0 = f16.qk(combined, attn, positions, expected)
             self.assertEqual(gate.shape, x.shape)
             for actual, ref in (
                 (q, q0),
-                (k[:, :43], k0[:, :43]),
-                (kv[1][:, :43], expected[1][:, :43]),
+                (k[: 3 * 43], k0[: 3 * 43]),
+                (kv[1][: 3 * 43], expected[1][: 3 * 43]),
                 (gate, combined[..., 3840:]),
             ):
                 self.assertLess((actual.float() - ref.float()).norm() / ref.float().norm(), 0.006)
             for dst, prior in zip(kv, context, strict=True):
-                self.assertTrue(torch.equal(dst[:, 43:], prior))
+                self.assertTrue(torch.equal(dst[3 * 43 :], prior))
 
     def test_qk_rotates_only_the_first_ten_heads(self):
         from irodori_tts.kernels.triton.norm import qk
@@ -722,19 +681,20 @@ class KernelTests(unittest.TestCase):
             q_norm=SimpleNamespace(weight=self.rand(20, 64), eps=1e-5),
             k_norm=SimpleNamespace(weight=self.rand(20, 64), eps=1e-5),
         )
-        plain = qk(x, attn, starts)
-        kv = tuple(self.rand(2, 55, 20, 64) for _ in range(2))
-        context = [t[:, 37:].clone() for t in kv]
-        q, k = qk(x, attn, starts, kv)
+        positions = starts[:, None] + torch.arange(37, device="cuda")
+        plain = qk(x, attn, positions)
+        kv = tuple(self.rand(2 * 55, 1, 20, 64) for _ in range(2))
+        context = [t[2 * 37 :].clone() for t in kv]
+        q, k = qk(x, attn, positions, kv)
         self.assertTrue(torch.equal(plain[0], q))
-        self.assertTrue(torch.equal(plain[1], k[:, :37]))
-        self.assertTrue(torch.equal(kv[1][:, :37], x[..., 2560:3840].view_as(q)))
+        self.assertTrue(torch.equal(plain[1], k[:74].view_as(q)))
+        self.assertTrue(torch.equal(kv[1][:74].view_as(q), x[..., 2560:3840].view_as(q)))
         for t, preserved in zip(kv, context, strict=True):
-            self.assertTrue(torch.equal(t[:, 37:], preserved))
+            self.assertTrue(torch.equal(t[2 * 37 :], preserved))
         for i, y in enumerate(plain):
             w = (attn.q_norm, attn.k_norm)[i].weight
             ref = F.rms_norm(x.chunk(4, -1)[i].reshape_as(y).float(), (64,), eps=1e-5) * w
-            target = half_rotary(ref, starts[:, None] + torch.arange(37, device="cuda"))
+            target = half_rotary(ref, positions)
             tol = max(0.002, torch.finfo(self.dtype).eps)
             torch.testing.assert_close(y, target.to(self.dtype), atol=0.002, rtol=tol)
 

@@ -7,12 +7,12 @@ import torch
 from .. import f16_dispatcher as f16
 from ..flash import prefer_flash_attention
 from ..triton.attention import pack_key_mask
-from ..workspace import ContextLayout
 from . import autotune
 
 # The sampler pads a 25 Hz target to 32 tokens. Several CFG branches can
 # produce the same projection shape, even when their attention layouts differ.
-_FRAME_BUCKETS = (128, 256, 384, 768, 1504)
+_FRAMES = (125, 250, 375, 750, 1500)
+_FRAME_BUCKETS = tuple((t + 31) // 32 * 32 for t in _FRAMES)
 # For short utterances, sample both sides of the split-K cutoff at 512.
 _QUICK_FUSED = (128, 192, 256, 384, 512, 576, 768, 1152, 1504, 3008)
 
@@ -49,22 +49,35 @@ class Sweep:
             for branches in (1, 2, 3, 4) if self.full else (1, 3):
                 yield batch, batch * branches
 
-    def fused_layouts(self):
+    def fused_rows(self):
         sizes = set(_QUICK_FUSED)
         if self.full:
             sizes.update((32, 64, 96, 640, 704, 896, 1472, 1600))
-        # The dispatcher keys projections by total rows. Prefer a real CFG
-        # layout at that size so rotary positions restart for each sequence.
-        layouts = {m: (1, m) for m in sizes}
-        for branches in range(1, 5):
-            for t in _FRAME_BUCKETS:
-                if self.full or branches * t in sizes:
-                    layouts[branches * t] = (branches, t)
-        return {
-            batch * m: (batch * branches, t)
-            for batch in self.batches
-            for m, (branches, t) in layouts.items()
-        }
+        return set(self.scaled_rows(sizes)).union(tokens for *_, tokens in self.paged_layouts())
+
+    def paged_layouts(self):
+        seen = set()
+        for frames, t in zip(_FRAMES, _FRAME_BUCKETS, strict=True):
+            if not self.full and t not in (128, 256, 768):
+                continue
+            for batch, b in self.guidance_rows():
+                # Graphs round the total *live* frames once, not each row.
+                # Also cover a full bucket when its packed capacity differs.
+                for live in (frames, t):
+                    tokens = t if b == 1 else (b * live + 63) // 64 * 64
+                    key = b, t, tokens
+                    if key not in seen:
+                        seen.add(key)
+                        yield batch, b, t, live, tokens
+
+    def packed_rows(self):
+        sizes = set(self.scaled_rows(projection_rows(self.full)))
+        if self.full:
+            # Sample uneven lengths without sweeping every multiple of 64
+            # up to the largest requested batch.
+            sizes.update(self.scaled_rows(range(64, 4 * _FRAME_BUCKETS[-1] + 1, 64)))
+        sizes.update(tokens for _, _, _, _, tokens in self.paged_layouts())
+        return sorted(sizes)
 
     def tensor(self, *shape):
         return torch.empty(shape, dtype=self.dtype, device=self.device).normal_(std=0.02)
@@ -72,58 +85,62 @@ class Sweep:
     def mask(self, b, t):
         return torch.ones(b, t, device=self.device, dtype=torch.bool)
 
-    def projections(self, half):
-        attn = SimpleNamespace(
+    def _attention_weights(self):
+        return SimpleNamespace(
             heads=20,
             head_dim=64,
             q_norm=SimpleNamespace(weight=self.tensor(20, 64), eps=1e-6),
             k_norm=SimpleNamespace(weight=self.tensor(20, 64)),
         )
+
+    def projections(self, half):
+        attn = self._attention_weights()
         qkvg, up = self.tensor(5120, 1280), self.tensor(7360, 1280)
         out, down = self.tensor(1280, 1280), self.tensor(1280, 3680)
         # Fused kernels use a smaller grid of samples around the transitions
         # between small-M tiles and the main CFG workloads.
-        fused = self.fused_layouts()
-        rows = self.scaled_rows(projection_rows(self.full))
+        fused = self.fused_rows()
+        rows = self.packed_rows()
         for i, m in enumerate(rows, 1):
             if i % 20 == 0 or i == len(rows):
                 print(f"  Projection shapes {i}/{len(rows)} (M={m})", flush=True)
-            b, t = fused.get(m, (1, m))
-            x = self.tensor(b, t, 1280)
+            x = self.tensor(1, m, 1280)
             f16.half_linear(x, out, fp16_accum=half)
-            f16.half_linear(self.tensor(b, t, 3680), down, fp16_accum=half)
+            f16.half_linear(self.tensor(1, m, 3680), down, fp16_accum=half)
             # Time the separate projections even if the fused winners were cached.
             f16.half_linear(x, up, fp16_accum=half)
             if m not in fused:
                 f16.half_linear(x, qkvg, fp16_accum=half)
                 continue
             combined = f16.half_linear(x, qkvg, fp16_accum=half)
-            start = torch.zeros(b, device=self.device, dtype=torch.long)
-            kv = self.tensor(2, b, t, 20, 64).unbind()
-            f16.qk(combined, attn, start, kv)
+            positions = torch.arange(m, device=self.device) % _FRAME_BUCKETS[-1]
+            kv = self.tensor(2, m, 1, 20, 64).unbind()
+            f16.qk(combined, attn, positions, kv)
             del combined
-            f16.qkvg(x, qkvg, attn, start, kv, fp16_accum=half)
+            f16.qkvg(x, qkvg, attn, positions, kv, fp16_accum=half)
             del kv
             f16.swiglu(x, up, fp16_accum=half)
 
-    def attention(self, half):
-        for t in _FRAME_BUCKETS if self.full else (128, 256, 768):
-            for batch, b in self.guidance_rows():
-                # Each candidate shares its context across mask-only CFG branches.
-                for width in (64, 96):
-                    length = t + width
-                    valid = self.mask(b, length)
-                    valid[:, -8:] = False
-                    kv = self.tensor(2, b * t + batch * width, 20, 64)
-                    f16.attention(
-                        self.tensor(b, t, 20, 64),
-                        *kv.unbind(),
-                        valid,
-                        self.tensor(b, t, 5120),
-                        packed_mask=f16.prepare_key_mask(valid, self.dtype),
-                        context=ContextLayout(length, b * t, batch, b),
-                        fp16_accum=half,
-                    )
+    def paged_attention(self, half):
+        from ...velocity_graphs import _PackedFrames
+
+        weight = self.tensor(5120, 1280)
+        attn = self._attention_weights()
+        for batch, b, t, live, tokens in self.paged_layouts():
+            mask = self.mask(b, t)
+            mask[:, live:] = False
+            x = self.tensor(1, tokens, 1280)
+            for width in (64, 96, 128) if self.full else (64, 96):
+                valid = torch.cat((mask, self.mask(b, width)), 1)
+                valid[:, -8:] = False
+                layout = _PackedFrames(mask, valid, tokens, batch, paged_layers=12)
+                layout.prepare_pages(*self.tensor(2, batch, width, 12, 20, 64), fused=True)
+                # Use the winning projection's actual Q and gate strides.
+                positions = layout.take % t
+                q, _, combined = f16.qkvg(
+                    x, weight, attn, positions, (layout.keys, layout.values), fp16_accum=half
+                )
+                f16.warp_paged_attention(q[0], layout, 0, combined, half)
 
     def encoder(self, batch):
         for t in (32, 128, 384, 768, 1504) if self.full else (128,):
@@ -132,14 +149,13 @@ class Sweep:
             v = joined[..., 2 * 768 : 3 * 768].view(batch, t, 12, 64)
             mask = self.mask(batch, t)
             if t >= 96:
-                mask = pack_key_mask(mask, prefix=False)
-            f16.attention(
+                mask = pack_key_mask(mask)
+            f16.encoder_attention(
                 self.tensor(batch, t, 12, 64),
                 self.tensor(batch, t, 12, 64),
                 v,
                 mask,
                 joined,
-                encoder=True,
             )
 
     def duration(self, batch):
@@ -227,7 +243,7 @@ def run(device, full, batches=(1,)):
                         flush=True,
                     )
                     sweep.projections(half)
-                    sweep.attention(half)
+                    sweep.paged_attention(half)
                 print(f"Measuring {dtype} conditioning", flush=True)
                 for batch in batches:
                     sweep.encoder(batch)

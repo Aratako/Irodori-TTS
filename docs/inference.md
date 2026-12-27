@@ -605,14 +605,15 @@ can slow down the first request for a new shape.
 
 | Mode | How the runtime selects a kernel |
 | --- | --- |
-| `auto` (default) | Try local and bundled GPU profiles, then cached measurements. Time the candidates if neither has a match. |
+| `auto` (default) | Try the selected GPU profile, then cached measurements. Time the candidates if neither has a match. |
 | `off` | Use a matching profile or the first eligible candidate. Skip the timing cache and benchmarks. |
 | `on` | Skip profile choices for tunable kernels. Reuse cached measurements and benchmark missing shapes. |
 
 Measurements persist in `~/.cache/irodori/tuning.sqlite3`. Point
 `IRODORI_TUNING_CACHE` at a new file to repeat measurements with `on`.
-Set `IRODORI_TUNING_DIR` to a directory of local JSON profiles to try them
-before bundled ones. For a new GPU, the [quick and full sweeps](tuning.md#adding-a-gpu-profile)
+Set `IRODORI_TUNING_DIR` to use a directory of JSON profiles in place of
+the bundled directory. The loader warns and skips [outdated profiles](tuning.md#using-a-profile).
+For a new GPU, the [quick and full sweeps](tuning.md#adding-a-gpu-profile)
 generate rules for neighboring lengths without loading weights. Add
 `--batch-size 1 4 8` to either sweep to pre-tune for those candidate counts
 in one profile. Use `auto` or `off` when running with an exported profile.

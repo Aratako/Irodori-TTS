@@ -34,7 +34,7 @@ class FusedLatentEncoder(LatentEncoder):
         factors = phase(torch.arange(latent.size(1), device=latent.device), dtype=latent.dtype)
         x = self.in_proj(latent.masked_fill(~mask[..., None], 0)) / 6.0
         # Amortize mask packing over the encoder blocks on longer inputs.
-        key_mask = pack_key_mask(mask, prefix=False) if mask.size(1) >= 96 else mask
+        key_mask = pack_key_mask(mask) if mask.size(1) >= 96 else mask
         residual = None
         for block, (qkv, up) in zip(self.blocks, self.projections, strict=True):
             a, mlp = block.attention, block.mlp

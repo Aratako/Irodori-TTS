@@ -12,6 +12,7 @@ from .conditions import CONDITION_NAMES, Conditions
 from .duration_units import DurationTokenLayout, build_duration_token_layout
 from .kernels import fa2, fa3, fa4
 from .kernels.flash import is_blackwell
+from .kernels.workspace import empty_workspace
 from .layers import half_rotary, masked_mean
 from .lfm_decoder import DECODER_BLOCK, LFMDecoder
 from .model import TextToLatentRFDiT
@@ -167,17 +168,19 @@ class _PackedFrames:
         self.cu_k[-1].fill_(keys)
         self.max_k = max(valid.shape[1], 64 + rows * context)
 
-    def prepare_pages(self, keys, values):
+    def prepare_pages(self, keys, values, *, fused=False):
         heads, dim = keys.shape[-2:]
         n = self.take.numel()
         shape = (n + keys.numel() // (heads * dim), 1, heads, dim)
-        self.keys = keys.new_empty(shape)
-        self.values = values.new_empty(shape)
+        self.keys, self.values = empty_workspace(
+            keys, (2, *shape), max_elements=(512 << 20) // keys.element_size()
+        ).unbind()
         self.keys[n:].copy_(keys.view(-1, 1, heads, dim))
         self.values[n:].copy_(values.view(-1, 1, heads, dim))
-        self.backend = fa4 if is_blackwell(keys.device) else fa3
-        if self.backend is fa3:
-            self.metadata = fa3.scheduler(self, heads, dim)
+        if not fused:
+            self.backend = fa4 if is_blackwell(keys.device) else fa3
+            if self.backend is fa3:
+                self.metadata = fa3.scheduler(self, heads, dim)
 
     def paged_attention(self, q, layer):
         return self.backend.paged(q[0], self, layer)
@@ -243,18 +246,6 @@ class _Velocity:
                 rows = torch.arange(len(self.mask), device=self.mask.device)
                 c = c.index(torch.cat((rows[:context_rows], rows[-tag_rows:])))
             keys, values = project_context(c, context_rows + tag_rows)
-            if fused:
-                return FusedOps(
-                    self.conditions.target_start,
-                    self.mask,
-                    valid,
-                    keys,
-                    values,
-                    context_rows,
-                    tag_rows,
-                    fp16_accum=model_fp16_accum,
-                    deterministic=model_deterministic,
-                )
             head_dim = model.cfg.model_dim // model.cfg.num_heads
             pos = self.conditions.target_start[:, None] + torch.arange(
                 self.mask.shape[1], device=self.mask.device
@@ -273,13 +264,15 @@ class _Velocity:
                 layout = self.x.new_zeros(valid.shape).masked_fill_(~valid, -torch.inf)[
                     :, None, None, :
                 ]
+            if paged:
+                layout.prepare_pages(keys, values, fused=fused)
+                if fused:
+                    return FusedOps(
+                        layout, pos, fp16_accum=model_fp16_accum, deterministic=model_deterministic
+                    )
             inv = 10000.0 ** (-torch.arange(0, head_dim, 2, device=pos.device).float() / head_dim)
             angle = pos.float()[:, :, None] * inv
-            if paged:
-                layout.prepare_pages(keys, values)
-                pairs = None
-            else:
-                pairs = list(zip(keys.unbind(2), values.unbind(2), strict=True))
+            pairs = None if paged else list(zip(keys.unbind(2), values.unbind(2), strict=True))
             return TorchOps(
                 pairs, layout, angle.cos(), angle.sin(), packed=bool(tokens), paged=paged
             )
@@ -322,11 +315,14 @@ class VelocityGraphs:
         self.model_fp16_accum = model_fp16_accum and model.dtype == torch.float16
         self.model_deterministic = model_deterministic
         flash = not self.fused and model.dtype in (torch.bfloat16, torch.float16)
-        self.paged = flash and (
-            fa3.usable(model.device, model.dtype)
-            or (
-                model.cfg.model_dim // model.cfg.num_heads == 64
-                and fa4.usable(model.device, model.dtype)
+        self.paged = self.fused or (
+            flash
+            and (
+                fa3.usable(model.device, model.dtype)
+                or (
+                    model.cfg.model_dim // model.cfg.num_heads == 64
+                    and fa4.usable(model.device, model.dtype)
+                )
             )
         )
         self.packed = self.paged or (
@@ -612,7 +608,7 @@ class VelocityGraphs:
             def run():
                 cfg = self.model.pretrained_text_backbone.backbone.config
                 if (
-                    (self.packed or self.fused)
+                    self.packed
                     and cfg.model_type == "modernbert"
                     and cfg.hidden_size // cfg.num_attention_heads == 64
                 ):
@@ -707,8 +703,8 @@ class VelocityGraphs:
         if self.packed and mask.shape[0] == 1:
             tokens = _width(mask.shape[1])
         elif self.packed:
-            tokens = (int(mask.sum()) + 63) // 64 * 64
-        shared = (tokens or self.fused) and shared_rows
+            tokens = max(64, (int(mask.sum()) + 63) // 64 * 64)
+        shared = self.packed and shared_rows
         context_rows = shared_rows if shared else mask.shape[0]
         if not shared:
             tag_rows = 0

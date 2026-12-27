@@ -1,6 +1,7 @@
 """Versioned GPU profiles shared by online tuning and offline distribution."""
 
 import json
+import logging
 import os
 from dataclasses import asdict, dataclass
 from functools import cache
@@ -9,13 +10,16 @@ from pathlib import Path
 import torch
 
 SCHEMA = 1
+# Raise this floor only when a kernel revision invalidates exported rules.
+MIN_PROFILE_REVISION = 19
 FIELDS = {
     "gemm": "dtype m n k fp16_accum",
     "swiglu": "dtype m fp16_accum",
     "qkvg": "dtype m fp16_accum",
     "duration_readout": "dtype rows d",
     "duration_modulation": "dtype n",
-    "attention": "dtype batch time length heads encoder fp16_accum",
+    "attention": "dtype batch time length heads",
+    "paged_attention": "dtype batch time length tokens gated fp16_accum",
     "upsample": "dtype batch time c stride wide",
     "conv": "dtype batch time c dilation pointwise wide",
     "decoder_residual": "dtype batch time c dilation wide",
@@ -37,7 +41,8 @@ PARAM_COUNTS = {
     "qkvg": {"gemm": 0, "triton": 6, "triton_tma": 6, "cutedsl": 6},
     "duration_readout": {"triton": 1},
     "duration_modulation": {"triton": 1, "torch": 0},
-    "attention": {"triton": 3, "cutedsl": 1},
+    "attention": {"triton": 3},
+    "paged_attention": {"triton": 3, "cutedsl": 1},
     "upsample": {"triton": 2, "cudnn": 0},
     "conv": {"triton": 3, "cudnn": 0},
     "decoder_residual": {"conv": 0, "cutedsl": 0},
@@ -113,7 +118,7 @@ def _validate(op, rule):
         if key == "dtype":
             if test not in ("fp16", "bf16"):
                 raise ValueError("Expected fp16 or bf16")
-        elif key in ("fp16_accum", "encoder", "wide", "pointwise", "biased"):
+        elif key in ("fp16_accum", "gated", "wide", "pointwise", "biased"):
             if type(test) is not bool:
                 raise ValueError(f"Expected a boolean for {key}")
         elif isinstance(test, list):
@@ -141,11 +146,34 @@ def _validate(op, rule):
         raise ValueError("Split-K requires at least two partitions")
 
 
+def _stale_export(path, doc):
+    environment = doc.get("environment", {})
+    if not isinstance(environment, dict):
+        raise ValueError("Invalid environment")
+    if "revision" not in environment:
+        return False
+    revision = environment["revision"]
+    if type(revision) is not int or revision < 0:
+        raise ValueError("Invalid profile revision")
+    if revision >= MIN_PROFILE_REVISION:
+        return False
+    logging.getLogger(__name__).warning(
+        "Skipping %s (revision %d, minimum %d). Regenerate this profile with "
+        "python -m irodori_tts.kernels.tuning --tune quick --export NEW_FILE.json",
+        path,
+        revision,
+        MIN_PROFILE_REVISION,
+    )
+    return True
+
+
 def read_profile(path):
     try:
         doc = json.loads(path.read_text(encoding="utf8"))
         if doc["schema"] != SCHEMA:
             raise ValueError("Unknown schema version")
+        if _stale_export(path, doc):
+            return None
         gpu = doc["device"]
         device = Device(gpu["name"], tuple(gpu["sm"]), gpu["multiprocessors"])
         if (
@@ -176,7 +204,10 @@ def registry(directory):
         raise ValueError(f"Missing tuning profile directory {directory}")
     result = {}
     for path in sorted(directory.glob("*.json")):
-        device, rules = read_profile(path)
+        entry = read_profile(path)
+        if entry is None:
+            continue
+        device, rules = entry
         if device in result:
             raise ValueError(f"Duplicate profile for {device} in {directory}")
         result[device] = rules
@@ -185,10 +216,8 @@ def registry(directory):
 
 @cache
 def _profiles():
-    bundled = registry(Path(__file__).with_name("profiles"))
     directory = os.getenv("IRODORI_TUNING_DIR")
-    custom = registry(Path(directory)) if directory else {}
-    return custom, bundled
+    return registry(Path(directory) if directory else Path(__file__).with_name("profiles"))
 
 
 @cache
@@ -196,24 +225,23 @@ def lookup(device, signature, options=None):
     gpu = identify(device)
     values = dimensions(signature)
     op = signature[0]
-    for profiles in _profiles():
-        for rule in profiles.get(gpu, {}).get(op, ()):
-            if all(_matches(values[k], v) for k, v in rule["when"].items()):
-                choice = (rule["backend"], tuple(rule["param"]))
-                if options is None or choice in options:
-                    return choice
-                # Keep the profiled tile when an open-ended rule crosses the
-                # cache boundary or leaves the traversal order unspecified.
-                backend, tile = choice
-                if backend in _ORDERED.get(op, ()):
-                    base, _ = split_order(op, choice)
-                    for candidate in options:
-                        if candidate[0] == backend and split_order(op, candidate)[0] == base:
-                            return candidate
-                elif op == "swiglu" and backend in ("triton", "triton_tma") and tile[-1] == 0:
-                    column_first = (backend, (*tile[:-1], 1))
-                    if column_first in options:
-                        return column_first
+    for rule in _profiles().get(gpu, {}).get(op, ()):
+        if all(_matches(values[k], v) for k, v in rule["when"].items()):
+            choice = (rule["backend"], tuple(rule["param"]))
+            if options is None or choice in options:
+                return choice
+            # Keep the profiled tile when an open-ended rule crosses the
+            # cache boundary or leaves the traversal order unspecified.
+            backend, tile = choice
+            if backend in _ORDERED.get(op, ()):
+                base, _ = split_order(op, choice)
+                for candidate in options:
+                    if candidate[0] == backend and split_order(op, candidate)[0] == base:
+                        return candidate
+            elif op == "swiglu" and backend in ("triton", "triton_tma") and tile[-1] == 0:
+                column_first = (backend, (*tile[:-1], 1))
+                if column_first in options:
+                    return column_first
     return None
 
 

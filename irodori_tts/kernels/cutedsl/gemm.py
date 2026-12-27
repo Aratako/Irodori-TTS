@@ -261,8 +261,6 @@ def compile_gemm(device, dtype, fp16_accum, n, k, tile, group=1, *, shared_store
         output = (
             *[vector(dt) for _ in range(6)],
             vector(c.Int64),
-            c.Int32(1),
-            c.Int32(1),
             c.Float32(1.0e-6),
         )
 

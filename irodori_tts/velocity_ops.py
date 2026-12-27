@@ -1,15 +1,16 @@
-"""Diffusion forward for CUDA graph capture. Each backend owns its activation layout."""
+"""Diffusion forward for CUDA graph capture. Packed backends share the frame and K/V layout."""
 
 import torch
 import torch.nn.functional as F
 
 from .kernels.flash import prefer_flash_attention
-from .kernels.workspace import ContextLayout, empty_workspace
 
 
 def velocity(model, x, mask, modulation, projections, ops):
     """Apply one RF or MeanFlow evaluation with a shared per-step modulation table."""
-    residual = model.in_proj(ops.inputs(x))
+    if ops.packed:
+        x = x.flatten(0, 1)[ops.layout.take][None]
+    residual = model.in_proj(x)
     update = gate = None
     for i, block in enumerate(model.blocks):
         attn_mod, mlp_mod = modulation[i].chunk(2)
@@ -21,7 +22,9 @@ def velocity(model, x, mask, modulation, projections, ops):
         update = ops.mlp(block.mlp, h, up)
         gate = mlp_mod[2]
     out = model.out_proj(ops.final_norm(model.out_norm, residual, update, gate))
-    return ops.outputs(out) * mask[:, :, None]
+    if ops.packed:
+        out = out[0][ops.layout.restore]
+    return out * mask[:, :, None]
 
 
 class TorchOps:
@@ -34,12 +37,6 @@ class TorchOps:
         self.sin = sin
         self.packed = packed
         self.paged = paged
-
-    def inputs(self, x):
-        return x.flatten(0, 1)[self.layout.take][None] if self.packed else x
-
-    def outputs(self, out):
-        return out[0][self.layout.restore] if self.packed else out
 
     @staticmethod
     def normalize(residual, modulation, eps, update, gate):
@@ -99,42 +96,15 @@ def supports_fused_f16(model):
 
 
 class FusedOps:
-    """Share context across mask-only CFG branches and target storage across layers."""
+    """v5 Small projections and gated attention with per-token rotary positions."""
 
-    def __init__(self, start, mask, valid, keys, values, rows, tags, *, fp16_accum, deterministic):
-        from .kernels.f16_dispatcher import prepare_key_mask
+    packed = True
 
-        b, t = mask.shape
+    def __init__(self, layout, positions, *, fp16_accum, deterministic):
+        self.layout = layout
+        self.positions = positions
         self.fp16_accum = fp16_accum
         self.deterministic = deterministic
-        self.start = start
-        self.valid = F.pad(valid, (0, -valid.size(1) % 32))
-        self.packed_mask = prepare_key_mask(self.valid, keys.dtype)
-        length = self.valid.size(1)
-        unique, width, layers, heads, dim = keys.shape
-        assert unique == rows + tags and (b - tags) % rows == 0
-        # Each K/V array starts with one layer's target rows. The remaining
-        # tokens hold the projected context for every layer in layer-major order.
-        layer_stride = unique * (length - t)
-        shape = (2, b * t + layers * layer_stride, heads, dim)
-        kv = empty_workspace(keys, shape, max_elements=(512 << 20) // keys.element_size())
-        self.kv = kv.unbind()
-        self.target = kv[:, : b * t].view(2, b, t, heads, dim).unbind()
-        context = kv[:, b * t :].view(2, layers, unique, length - t, heads, dim)
-        for dst, src in zip(context, (keys, values), strict=True):
-            dst[:, :, :width].copy_(src.movedim(2, 0))
-        context[:, :, :, width:].zero_()
-        self.layouts = [
-            ContextLayout(length, b * t + i * layer_stride, rows, b - tags) for i in range(layers)
-        ]
-
-    @staticmethod
-    def inputs(x):
-        return x
-
-    @staticmethod
-    def outputs(out):
-        return out
 
     @staticmethod
     def normalize(residual, modulation, eps, update, gate):
@@ -157,20 +127,12 @@ class FusedOps:
             h,
             qkvg,
             attn,
-            self.start,
-            self.target,
+            self.positions,
+            (self.layout.keys, self.layout.values),
             fp16_accum=self.fp16_accum,
             deterministic=self.deterministic,
         )
-        y = f16.attention(
-            q,
-            *self.kv,
-            self.valid,
-            combined,
-            packed_mask=self.packed_mask,
-            context=self.layouts[i],
-            fp16_accum=self.fp16_accum,
-        )
+        y = f16.warp_paged_attention(q[0], self.layout, i, combined, self.fp16_accum)
         return f16.half_linear(
             y, attn.wo.weight, fp16_accum=self.fp16_accum, deterministic=self.deterministic
         )

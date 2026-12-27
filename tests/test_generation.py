@@ -87,11 +87,11 @@ class GuidanceTests(unittest.TestCase):
     @requires_graphs
     @patch.dict("os.environ", IRODORI_ATTENTION_BACKEND="")
     @torch.inference_mode()
-    def test_small_sampling_shares_context_on_datacenter_gpus(self):
+    def test_small_sampling_shares_paged_context(self):
         model = tiny_model(model_dim=1280, num_heads=20, num_layers=1).cuda().eval()
         for dtype in (torch.float16, torch.bfloat16):
             model.to(dtype)
-            for sm in ((9, 0), (10, 0), (10, 3), (12, 0)):
+            for sm in ((8, 0), (9, 0), (10, 0), (10, 3), (12, 0)):
                 with (
                     self.subTest(sm=sm, dtype=dtype),
                     patch.object(torch.cuda, "get_device_capability", return_value=sm),
@@ -101,8 +101,9 @@ class GuidanceTests(unittest.TestCase):
                     patch.object(fa4, "load", return_value=object()),
                 ):
                     graphs = VelocityGraphs(model)
-                    self.assertEqual(graphs.paged, sm[0] in (9, 10))
-                    self.assertEqual(graphs.fused, sm[0] == 12)
+                    self.assertTrue(graphs.paged)
+                    self.assertTrue(graphs.packed)
+                    self.assertEqual(graphs.fused, sm[0] in (8, 12))
 
     @requires_graphs
     @torch.inference_mode()

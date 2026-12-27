@@ -6,30 +6,23 @@ import triton.language as tl
 
 
 @triton.jit
-def _pack_key_mask(Mask, Packed, length, words, PREFIX: tl.constexpr, BLOCK: tl.constexpr):
+def _pack_key_mask(Mask, Packed, length, words, BLOCK: tl.constexpr):
     row = tl.program_id(0)
-    dst = Packed + row * (words + PREFIX)
-    first = words
-    for start in range(0, words, BLOCK):
-        word = start + tl.arange(0, BLOCK)
-        bit = tl.arange(0, 32)
-        col = word[:, None] * 32 + bit[None, :]
-        valid = tl.load(Mask + row * length + col, col < length, 0)
-        bits = tl.sum(valid.to(tl.int32) << bit[None, :], axis=1)
-        tl.store(dst + word, bits, word < words)
-        if PREFIX:
-            first = tl.minimum(first, tl.min(tl.where(bits == -1, words, word), axis=0))
-    if PREFIX:
-        tl.store(dst + words, first)
+    word = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    bit = tl.arange(0, 32)
+    col = word[:, None] * 32 + bit[None, :]
+    valid = tl.load(Mask + row * length + col, col < length, 0)
+    bits = tl.sum(valid.to(tl.int32) << bit[None, :], axis=1)
+    tl.store(Packed + row * words + word, bits, word < words)
 
 
-def pack_key_mask(mask, *, prefix):
-    """Pack keys low bit first, optionally appending the number of leading full words."""
+def pack_key_mask(mask):
+    """Pack encoder keys low bit first."""
     b, length = mask.shape
     assert mask.is_contiguous() and mask.dtype == torch.bool and length > 0
     words = triton.cdiv(length, 32)
-    packed = mask.new_empty((b, words + int(prefix)), dtype=torch.int32)
-    _pack_key_mask[(b,)](mask, packed, length, words, int(prefix), 64)
+    packed = mask.new_empty((b, words), dtype=torch.int32)
+    _pack_key_mask[(b, triton.cdiv(words, 64))](mask, packed, length, words, 64)
     return packed
 
 
@@ -84,16 +77,15 @@ def _attention(
     Y,
     T,
     L,
-    Context,
-    Rows,
-    TagStart,
+    Pages,
+    Cu,
+    Counts,
     M: tl.constexpr,
     N: tl.constexpr,
     ALIGNED: tl.constexpr,
     HEADS: tl.constexpr,
     ENCODER: tl.constexpr,
     FP16_ACCUM: tl.constexpr,
-    PREFIX: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
 ):
     D: tl.constexpr = HEADS * 64
@@ -101,21 +93,28 @@ def _attention(
     batch = pid // HEADS
     d = pid % HEADS * 64 + tl.arange(0, 64)
     m = tl.program_id(0) * M + tl.arange(0, M)
-    qoff = (batch * T + m[:, None]) * D + d[None, :]
+    if Pages is not None:
+        first = tl.load(Cu + batch)
+        T = tl.load(Cu + batch + 1) - first
+        if tl.program_id(0) * M >= T:
+            return
+        Pages += batch * L
+        L = tl.load(Counts + batch)
+    else:
+        first = batch * T
+    qoff = (first + m[:, None]) * D + d[None, :]
     q = tl.load(Q + qoff, m[:, None] < T, 0.0)
-    if Context is not None:
-        # The trailing tag-drop rows have their own projected text states.
-        row = tl.where(batch < TagStart, batch % Rows, Rows + batch - TagStart)
-        context_base = Context + row * (L - T) - T
     top = tl.full((M,), -1.0e30, tl.float32)
     denom = tl.zeros((M,), tl.float32)
     acc = tl.zeros((M, 64), tl.float32)
     for start in range(0, L, N):
         n = start + tl.arange(0, N)
-        if Context is not None:
-            base = tl.where(n < T, batch * T, context_base)
-            # Shared K/V spans every layer, so element offsets can exceed int32.
-            rows = ((base + n).to(tl.int64) * D)[:, None]
+        if Pages is not None:
+            if start + N <= T:
+                slots = first + n
+            else:
+                slots = tl.load(Pages + n, n < L, 0)
+            rows = (slots.to(tl.int64) * D)[:, None]
         else:
             rows = (batch * L + n[:, None]) * D
         off = rows + d[None, :]
@@ -130,8 +129,10 @@ def _attention(
             score = tl.dot(q, tl.trans(k))
         else:
             score = tl.dot(q, tl.trans(k), out_dtype=tl.float16).to(tl.float32)
-        if Mask.dtype.element_ty == tl.int32:
-            bits = tl.load(Mask + batch * (tl.cdiv(L, N) + PREFIX) + start // N)
+        if Pages is not None:
+            keep = n < L
+        elif Mask.dtype.element_ty == tl.int32:
+            bits = tl.load(Mask + batch * tl.cdiv(L, N) + start // N)
             keep = ((bits >> tl.arange(0, N)) & 1) != 0
         elif ALIGNED:
             keep = tl.load(Mask + batch * L + n)
@@ -150,27 +151,44 @@ def _attention(
                 tl.float32
             )
         top = mx
-    gate = tl.load(Gate + (batch * T + m[:, None]) * GATE_STRIDE + d[None, :], m[:, None] < T, 0.0)
+    gate = tl.load(Gate + (first + m[:, None]) * GATE_STRIDE + d[None, :], m[:, None] < T, 0.0)
     y = (acc / tl.maximum(denom, 1.0)[:, None]).to(gate.dtype)
     y *= tl.sigmoid(gate.to(tl.float32)).to(gate.dtype)
     tl.store(Y + qoff, y, m[:, None] < T)
 
 
-def gated_attention(q, k, v, mask, gate, y, config, *, encoder, fp16_accum, context=None):
-    b, t, heads, size = q.shape
-    d = heads * size
-    assert size == 64 and q.is_contiguous() and k.is_contiguous() and mask.is_contiguous()
-    assert v.stride(-3) == 4 * d if encoder else v.is_contiguous()
-    assert gate.stride(-2) in (d, 4 * d) and gate.stride(-1) == 1
-
-    length, base, rows, tag_start = (
-        context if context is not None else (k.size(1), None, None, None)
+def paged(q, layout, layer, gate, y, config, half):
+    m, warps, stages = config
+    _attention[(triton.cdiv(layout.max_q, m), len(layout.counts) * 20)](
+        q,
+        layout.keys,
+        layout.values,
+        None,
+        gate,
+        y,
+        layout.max_q,
+        layout.pages.size(-1),
+        layout.pages[layer],
+        layout.cu_q,
+        layout.counts,
+        m,
+        32,
+        True,
+        20,
+        False,
+        half,
+        gate.stride(-2),
+        num_warps=warps,
+        num_stages=stages,
     )
-    prefix = 0
-    if mask.dtype == torch.int32:
-        prefix = mask.size(1) - triton.cdiv(length, 32)
-        assert mask.size(0) == b and prefix in (0, 1)
+    return y
 
+
+def gated_attention(q, k, v, mask, gate, y, config):
+    b, t, heads, size = q.shape
+    assert size == 64 and q.is_contiguous() and k.is_contiguous() and mask.is_contiguous()
+    assert v.stride(-3) == 4 * heads * size
+    length = k.size(1)
     m, warps, stages = config
     _attention[(triton.cdiv(t, m), b * heads)](
         q,
@@ -181,16 +199,15 @@ def gated_attention(q, k, v, mask, gate, y, config, *, encoder, fp16_accum, cont
         y,
         t,
         length,
-        base,
-        rows,
-        tag_start,
+        None,
+        None,
+        None,
         m,
         32,
         length % 32 == 0,
         heads,
-        encoder,
-        fp16_accum,
-        prefix,
+        True,
+        False,
         gate.stride(-2),
         num_warps=warps,
         num_stages=stages,
