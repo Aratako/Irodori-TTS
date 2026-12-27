@@ -46,10 +46,11 @@ class BlasLoaderTests(unittest.TestCase):
                 load.assert_called_once_with("libcublas.so.12")
 
 
-def _triton_decoder(x, signature, options, run):
+def _separate_decoder(x, signature, options, run):
     # Exercise both accumulation modes even if a profile chooses cuDNN for both.
-    backend = "conv" if signature[0] == "decoder_residual" else "triton"
-    return run(next(choice for choice in options if choice[0] == backend))
+    if signature[0] == "decoder_residual":
+        return run(("conv", ()))
+    return run(next(choice for choice in options if choice[0] != "cudnn"))
 
 
 def capture(fn, args, stream):
@@ -175,6 +176,31 @@ class KernelTests(unittest.TestCase):
         target = F.rms_norm(expected.float(), (1280,), eps=1e-5) * m[1] + m[0]
         torch.testing.assert_close(y, target.to(self.dtype), atol=0.002, rtol=0.002)
 
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0),
+        "requires Hopper",
+    )
+    def test_modulated_rms_trials_apply_only_one_live_update(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        x = self.rand(1, 129, 1280)
+        shift, scale, gate = self.rand(3, 1280)
+        update = self.rand(*x.shape)
+        expected = x + gate * update
+
+        def select(tensor, signature, options, run, *, trial):
+            for option in options:
+                trial(option)
+                trial(option)
+            return run(options[-1])
+
+        with patch.object(f16, "dispatch", select):
+            y = f16.modulated_rms(x, shift, scale, 1e-6, update, gate)
+        torch.testing.assert_close(x, expected, rtol=0, atol=0)
+        norm = F.rms_norm(expected.float(), (1280,), eps=1e-6)
+        ref = (norm * (1 + scale) + shift).to(self.dtype)
+        torch.testing.assert_close(y, ref, atol=0.002, rtol=0.002)
+
     def test_gates_and_projection(self):
         from irodori_tts.kernels.f16_dispatcher import half_linear
         from irodori_tts.kernels.triton.norm import gated_product
@@ -243,6 +269,46 @@ class KernelTests(unittest.TestCase):
                     error = (actual.float() - expected.float()).norm() / expected.float().norm()
                     self.assertLess(error, 1e-4)
                     del graph, actual
+
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and importlib.util.find_spec("cutlass")
+        and importlib.util.find_spec("tvm_ffi"),
+        "requires Hopper and CuTe DSL",
+    )
+    @torch.inference_mode()
+    def test_hopper_swiglu_tails_and_adapter_replay(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+        from irodori_tts.kernels.cutedsl.sm90.projection import project
+
+        stream = torch.cuda.Stream()
+        weight = self.rand(7360, 1280) * 0.02
+        for rows in (125, 191, 251, 375, 511, 639, 767, 1151):
+            x = self.rand(1, rows, 1280)
+            pair = F.linear(x.float(), weight.float()).to(self.dtype)
+            for tile in f16._hopper_glu_tiles(x.device, rows, fused=False):
+                raw = project(x, weight, tile, fused=False)
+                error = (raw.float() - pair.float()).norm() / pair.float().norm()
+                self.assertLess(error, 0.001)
+            for tile in f16._hopper_glu_tiles(x.device, rows):
+                with self.subTest(rows=rows, tile=tile):
+                    graph, y = capture(project, (x, weight, tile), stream)
+                    # The final partial tile straddles the end of each weight half.
+                    weight[3680:].neg_()
+                    x.neg_()
+                    graph.replay()
+                    pair = F.linear(x.float(), weight.float()).to(self.dtype)
+                    left, right = pair.chunk(2, -1)
+                    ref = F.silu(left) * right
+                    error = (y.float() - ref.float()).norm() / ref.float().norm()
+                    self.assertLess(error, 0.001)
+                    del graph, y
+        # A contiguous view with an unaligned base cannot be a TMA operand.
+        unaligned = self.rand(1281)[1:].view(1, 1, 1280)
+        pair = F.linear(unaligned, weight)
+        expected = f16.gated_product(*pair.chunk(2, -1), silu=True)
+        torch.testing.assert_close(f16.packed_swiglu(unaligned, weight), expected)
 
     def test_swiglu_fallback(self):
         from irodori_tts.kernels import f16_dispatcher as f16
@@ -723,7 +789,7 @@ class KernelTests(unittest.TestCase):
             torch.testing.assert_close(y, target.to(self.dtype), atol=0.002, rtol=tol)
 
     def test_decoder_storage_buckets_preserve_exact_lengths(self):
-        from irodori_tts.kernels.triton.codec import empty_activation
+        from irodori_tts.kernels.workspace import empty_activation
 
         x = torch.empty(0, dtype=self.dtype, device="meta")
         capacities = set()
@@ -750,27 +816,56 @@ class KernelTests(unittest.TestCase):
         self.assertTrue(torch.equal(snake(x, a, bias), snake(shifted, a)))
         self.assertTrue(torch.equal(snake(x, None, bias, skip), shifted + skip))
 
+    def test_snake_small_alpha_and_large_phase(self):
+        from irodori_tts.kernels.triton.codec import snake
+
+        alpha = torch.tensor(
+            [0, 1e-6, -1e-4, 0.125, -0.5, 1, 16, 1024], device="cuda", dtype=self.dtype
+        )[None, :, None]
+        x = torch.linspace(-32, 32, 4097, device="cuda").to(self.dtype)
+        x = x.expand(1, alpha.numel(), -1)
+        a = alpha.float()
+        ref = x.float() + torch.sin(a * x.float()).square() / (a + 1e-9)
+        actual = snake(x, alpha)
+        rounded = ref.to(self.dtype)
+        # The approximation may cross a rounding boundary by one output ULP.
+        self.assertTrue((torch.nextafter(rounded, actual) == actual).all())
+        if importlib.util.find_spec("cutlass") and importlib.util.find_spec("tvm_ffi"):
+            from irodori_tts.kernels.cutedsl.fusions import snake as cute_snake
+
+            h = x.transpose(1, 2).contiguous()
+            actual = cute_snake(h, alpha, threads=128).transpose(1, 2)
+            self.assertTrue((torch.nextafter(rounded, actual) == actual).all())
+
     @unittest.skipUnless(torch.backends.cudnn.is_available(), "requires cuDNN")
     @torch.inference_mode()
     def test_cudnn_decoder_replay(self):
+        # Hopper excludes the slow 192-channel dilation-9 direct plan.
+        for channels, stride, dilation in ((192, 8, 3), (384, 10, 9)):
+            with self.subTest(channels=channels, dilation=dilation):
+                self._check_cudnn_replay(channels, stride, dilation)
+
+    def _check_cudnn_replay(self, c, stride, dilation):
         from irodori_tts.kernels import f16_dispatcher as f16
 
         def select(x, signature, options, run):
+            if signature[0] == "snake":
+                return run(options[0])
             self.assertIn(("cudnn", ()), options)
             return run(("cudnn", ()))
 
         # Use two clips and a partial time tile. Bias is applied once before
         # Snake, and the pointwise convolution adds a separate residual.
-        x = self.rand(2, 37, 384).transpose(1, 2)
-        up = self.rand(384, 1, 16, 192).permute(0, 3, 1, 2) * 0.02
-        w = self.rand(192, 1, 7, 192).permute(0, 3, 1, 2) * 0.02
-        proj = self.rand(192, 192, 1, 1) * 0.03
-        b0, b1, b2 = (self.rand(192) * 0.1 for _ in range(3))
-        alpha = self.rand(192).abs() + 0.1
+        x = self.rand(2, 37, 2 * c).transpose(1, 2)
+        up = self.rand(2 * c, 1, 2 * stride, c).permute(0, 3, 1, 2) * 0.02
+        w = self.rand(c, 1, 7, c).permute(0, 3, 1, 2) * 0.02
+        proj = self.rand(c, c, 1, 1) * 0.03
+        b0, b1, b2 = (self.rand(c) * 0.1 for _ in range(3))
+        alpha = self.rand(c).abs() + 0.1
 
         def apply(x):
             y = f16.upsample(x, up, b0, True)
-            h = f16.decoder_conv(y, w, b1, alpha=alpha, dilation=9)
+            h = f16.decoder_conv(y, w, b1, alpha=alpha, dilation=dilation)
             return y, h, f16.decoder_conv(h, proj, b2, skip=y)
 
         with patch.object(f16, "dispatch", select):
@@ -778,8 +873,8 @@ class KernelTests(unittest.TestCase):
         x.neg_()
         x[1].zero_()
         graph.replay()
-        y = F.conv_transpose2d(x.unsqueeze(2), up, b0, stride=(1, 8), padding=(0, 4))
-        h = F.conv2d(y, w, padding=(0, 27), dilation=(1, 9)).squeeze(2)
+        y = F.conv_transpose2d(x.unsqueeze(2), up, b0, stride=(1, stride), padding=(0, stride // 2))
+        h = F.conv2d(y, w, padding=(0, 3 * dilation), dilation=(1, dilation)).squeeze(2)
         h = f16.snake(h, alpha, bias=b1)
         z = F.conv2d(h.unsqueeze(2), proj).squeeze(2) + b2[:, None] + y.squeeze(2)
         for result, ref in zip(outputs, (y.squeeze(2), h, z), strict=True):
@@ -787,6 +882,26 @@ class KernelTests(unittest.TestCase):
             torch.testing.assert_close(result, ref)
 
     @torch.inference_mode()
+    def test_mono_output_filter_clip_boundaries(self):
+        from irodori_tts.dacvae_f16 import ChannelsLastConv
+
+        layer = torch.nn.Conv1d(96, 1, 7, padding=3, device="cuda", dtype=self.dtype)
+        layer.weight.copy_(self.rand(1, 96, 7) * 0.02)
+        layer.bias.fill_(0.125)
+        conv = ChannelsLastConv(layer, in_decoder=True)
+        for length in (1, 65, 257):
+            x = self.rand(3, length, 96).transpose(1, 2)
+            x[1].zero_()
+            ref = F.conv1d(x.float(), layer.weight.float(), padding=3).to(self.dtype)
+            actual = conv(x)
+            self.assertTrue(torch.equal(actual[1], layer.bias.expand_as(actual[1])))
+            torch.testing.assert_close(
+                actual, ref + layer.bias, atol=2 * torch.finfo(self.dtype).eps, rtol=0.002
+            )
+            torch.testing.assert_close(conv(x, bias=False), ref, atol=0.01, rtol=0.002)
+
+    @torch.inference_mode()
+    @patch("irodori_tts.kernels.f16_dispatcher.dispatch", new=_separate_decoder)
     def test_decoder_upsampling_clip_edges_and_bias(self):
         from irodori_tts.dacvae_f16 import ChannelsLastConv
 
@@ -856,13 +971,16 @@ class KernelTests(unittest.TestCase):
                         x, w, bias, alpha, d, proj, proj_bias, skip, wide=wide
                     )
 
-                with patch.object(f16, "dispatch", select):
+                with (
+                    patch.object(f16, "dispatch", select),
+                    patch.object(f16, "_hopper_codec", return_value=False),
+                ):
                     graph, actual = capture(apply, (x, skip), stream)
                 x.neg_()
                 skip.neg_()
                 graph.replay()
                 # Match the fused kernel's accumulation mode for the reference.
-                with patch.object(f16, "dispatch", _triton_decoder):
+                with patch.object(f16, "dispatch", _separate_decoder):
                     h = f16.decoder_conv(x, w, bias, alpha=alpha, dilation=d, wide=wide)
                     expected = f16.decoder_conv(h, proj, proj_bias, skip=skip)
                 torch.testing.assert_close(
@@ -871,7 +989,7 @@ class KernelTests(unittest.TestCase):
                 del graph, actual
 
     @torch.inference_mode()
-    @patch("irodori_tts.kernels.f16_dispatcher.dispatch", new=_triton_decoder)
+    @patch("irodori_tts.kernels.f16_dispatcher.dispatch", new=_separate_decoder)
     def test_decoder_residual_padding_and_partial_tiles(self):
 
         from irodori_tts.dacvae_f16 import ChannelsLastConv, Snake, SnakeResidual
@@ -888,14 +1006,17 @@ class KernelTests(unittest.TestCase):
             layer.bias.uniform_(-scale, scale, generator=self.rng)
             return ChannelsLastConv(layer)
 
-        for c, dilation in [(96, 9), (192, 3), (384, 1)]:
+        cases = [(96, 9), (192, 3), (384, 1)]
+        if torch.cuda.get_device_capability() == (9, 0):
+            cases.append((768, 9))
+        for c, dilation in cases:
             with self.subTest(channels=c, dilation=dilation):
                 layers = torch.nn.Sequential(
                     activation(c), conv(c, 7, dilation), activation(c), conv(c, 1, 1)
                 )
                 reference = SnakeResidual(layers)
                 fused = SnakeResidual(layers, in_decoder=True, decoder_fp16_accum=True)
-                self.assertFalse(fused.wide)
+                self.assertEqual(fused.wide, c == 768)
                 self.assertFalse(reference.fused_decoder)
                 self.assertTrue(fused.fused_decoder)
                 x = self.rand(2, 259, c).transpose(1, 2)

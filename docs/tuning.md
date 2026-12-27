@@ -97,7 +97,8 @@ then export once.
 
 Omit `--generalize` to export only the shapes you measured. The quick and
 full sweeps already extend measurements to nearby lengths where supported.
-Check coverage with the [requests you plan to serve](#test-before-shipping).
+On Hopper, DiT attention rules match exact packed capacities. Check
+coverage with the [requests you plan to serve](#test-before-shipping).
 
 ## Improving on the full sweep
 
@@ -174,7 +175,7 @@ This example uses a fictional GPU and shows only the required environment field.
 {
   "schema": 1,
   "device": {"name": "Example GPU", "sm": [12, 0], "multiprocessors": 64},
-  "environment": {"revision": 20},
+  "environment": {"revision": 24},
   "rules": {
     "paged_attention": [
       {"when": {"dtype": "fp16", "time": [512, null]}, "backend": "cutedsl", "param": [64]},

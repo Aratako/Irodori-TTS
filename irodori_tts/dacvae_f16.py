@@ -5,7 +5,8 @@ import math
 import torch
 import torch.nn.functional as F
 
-from .kernels.f16_dispatcher import decoder_residual, snake, upsample
+from .kernels.f16_dispatcher import decoder_residual, hopper_cute, snake, upsample
+from .kernels.flash import is_hopper
 
 
 class ChannelsLastConv(torch.nn.Module):
@@ -45,6 +46,15 @@ class ChannelsLastConv(torch.nn.Module):
             and self.bias.is_contiguous()
         )
         self.wide_upsample = c == 96 or not decoder_fp16_accum
+        self.mono = (
+            in_decoder
+            and not self.transpose
+            and self.weight.shape == (1, 96, 1, 7)
+            and layer.stride == layer.dilation == (1,)
+            and layer.padding == (3,)
+            and layer.groups == 1
+            and self.bias is not None
+        )
 
     def forward(self, x, *, bias=True):
         if (
@@ -60,6 +70,21 @@ class ChannelsLastConv(torch.nn.Module):
             and x.size(0) <= 65535
         ):
             return upsample(x, self.weight, self.bias, self.wide_upsample)
+        if (
+            self.mono
+            and bias
+            and x.dtype == self.weight.dtype == self.bias.dtype in (torch.float16, torch.bfloat16)
+            and x.device == self.weight.device == self.bias.device
+            and x.size(1) == 96
+            and 0 < x.size(0) <= 65535
+            and 0 < x.size(2) < 2**31 // 96 - 64
+            and x.transpose(1, 2).is_contiguous()
+            and self.weight.is_contiguous(memory_format=torch.channels_last)
+            and hopper_cute(x.device)
+        ):
+            from .kernels.cutedsl.sm90.upsample import mono
+
+            return mono(x, self.weight, self.bias)
         fn = F.conv_transpose2d if self.transpose else F.conv2d
         return fn(x.unsqueeze(2), self.weight, self.bias if bias else None, **self.kwargs).squeeze(
             2
@@ -84,10 +109,10 @@ class SnakeResidual(torch.nn.Module):
         _, conv, second, out = block
         c = conv.weight.shape[0]
         self.dilation = conv.kwargs["dilation"][1]
-        self.wide = c == 96 and not decoder_fp16_accum
+        self.wide = c == 768 or (c == 96 and not decoder_fp16_accum)
         self.fused_decoder = (
             in_decoder
-            and c in (96, 192, 384)
+            and c in (96, 192, 384, 768)
             and self.dilation in (1, 3, 9)
             and not conv.transpose
             and not out.transpose
@@ -109,6 +134,7 @@ class SnakeResidual(torch.nn.Module):
             and x.is_cuda
             and x.dtype in (torch.float16, torch.bfloat16)
             and x.shape[1] == conv.weight.shape[0]
+            and (x.shape[1] != 768 or is_hopper(x.device))
             and x.transpose(1, 2).is_contiguous()
             and x.numel() > 0
             and x.size(0) <= 65535

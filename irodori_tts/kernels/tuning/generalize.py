@@ -11,6 +11,7 @@ _AXIS = {
     "swiglu": "m",
     "qkvg": "m",
     "qk": "rows",
+    "modulated_rms": "rows",
     "duration_readout": "rows",
     "attention": "time",
     "paged_attention": "time",
@@ -58,8 +59,8 @@ def _fallbacks(op, when):
         yield "triton", (64, 4, 3)
 
 
-def _generalize(op, rules):
-    if op not in _AXIS:
+def _generalize(op, rules, *, hopper=False):
+    if op not in _AXIS or (hopper and op == "paged_attention"):
         return rules
     axis = _AXIS[op]
     groups = defaultdict(lambda: defaultdict(Counter))
@@ -93,11 +94,14 @@ def _generalize(op, rules):
             if op == "gemm" and when["fp16_accum"] and rule["backend"] == "cublas":
                 continue
             output.append(rule)
-        if any(("cudnn", ()) in p for p in points.values()):
+        # The portable Triton launches aren't candidates for native Hopper tiles.
+        if not hopper and any(("cudnn", ()) in p for p in points.values()):
             tile = (64, 64) if op == "upsample" else (64, 32, 32)
             output.append(_rule(when, ("triton", tile)))
         if op == "paged_attention" and any(("cutedsl", (32,)) in p for p in points.values()):
             output.append(_rule(when, ("cutedsl", (32,))))
+        if hopper and op == "snake":
+            continue
         for choice in _fallbacks(op, when):
             fallback = _rule(when, choice)
             if fallback not in output:
@@ -127,10 +131,11 @@ def _gemms(rules):
 
 def generalize(profile):
     """Build ranges from an exact export without changing the measurements."""
+    hopper = tuple(profile["device"]["sm"]) == (9, 0)
     return {
         **profile,
         "rules": {
-            op: _gemms(rules) if op == "gemm" else _generalize(op, rules)
+            op: _gemms(rules) if op == "gemm" else _generalize(op, rules, hopper=hopper)
             for op, rules in profile["rules"].items()
         },
     }

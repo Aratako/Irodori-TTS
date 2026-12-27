@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "device": {"name": "GeForce RTX 5090", "sm": [12, 0], "multiprocessors": 170},
-  "environment": {"schema": 1, "revision": 19, "measured_revision": 16, "platform": "linux", "torch": "2.15.0+cu132", "cuda": "13.2", "triton": "3.9.0", "cutlass": "4.9.0"},
+  "environment": {"schema": 1, "revision": 24, "measured_revision": 16, "platform": "linux", "torch": "2.15.0+cu132", "cuda": "13.2", "triton": "3.9.0", "cutlass": "4.9.0"},
   "rules": {
     "gemm": [
       {"when": {"dtype": "fp16", "n": 1280, "k": 3680, "fp16_accum": true, "m": [null, 80]}, "backend": "triton_atomic", "param": [32, 64, 8]},

@@ -6,16 +6,20 @@ from importlib.util import find_spec
 import torch
 import torch.nn.functional as F
 
-from . import blas
+from . import blas, fa3, fa4
+from .flash import is_blackwell, is_hopper
 from .triton import attention as triton_attention
 from .triton import codec, duration, gemm
 from .triton.norm import gated_product
+from .triton.norm import modulated_rms as triton_modulated_rms
+from .triton.norm import norm_rope as triton_norm_rope
 from .triton.norm import qk as triton_qk
 from .triton.qkvg import project as triton_qkvg
 from .triton.swiglu import swiglu as triton_swiglu
 from .tuning import projection_orders
 from .tuning.autotune import ProjectionTrial, dispatch
 from .tuning.profile import projection_options, split_order
+from .workspace import empty_activation
 
 # Both vector kernels use the same CuTe thread counts.
 _VECTOR_OPTIONS = (("triton", ()), ("cutedsl", (64,)), ("cutedsl", (128,)))
@@ -254,6 +258,192 @@ def swiglu(x, weight, *, fp16_accum=True, deterministic=False):
     return dispatch(x, ("swiglu", x.numel() // 1280, fp16_accum), options, run)
 
 
+@cache
+def _hopper_orders(device, rows):
+    # Short grids are wave-limited, not cache-limited.
+    if rows <= 768:
+        return (0,)
+    # Both projections read the same 1280-wide FP16/BF16 activation layout.
+    # Prefer column reuse once X competes with weights and stores for L2,
+    # but only rule out row-first when X alone fills the cache.
+    x_bytes = rows * 1280 * 2
+    l2_bytes = torch.cuda.get_device_properties(device).L2_cache_size
+    if x_bytes >= l2_bytes:
+        return (1,)
+    return (1, 0) if 3 * x_bytes >= l2_bytes else (0, 1)
+
+
+@cache
+def _hopper_glu_tiles(device, rows, *, fused=True):
+    orders = _hopper_orders(device, rows)
+    shapes = _hopper_glu_shapes(rows, fused, orders[0])
+    return tuple((*tile, order) for order in orders for tile in shapes)
+
+
+def _hopper_glu_shapes(rows, fused, column_first):
+    # Match the short grids to 132 SMs. Each CTA in the paired schedules
+    # produces two adjacent tiles, alternating between consumer warpgroups.
+    if rows <= 128:
+        return ((64, 112, 8),)
+    if rows <= 192:
+        return ((64, 176, 7),)
+    if rows <= 256:
+        return ((128, 112, 7),)
+    if rows <= 384:
+        return ((128, 176, 5),)
+    if rows <= 512:
+        return ((128, 112, 5),)
+    if rows <= 640:
+        return ((128, 144, 5),)
+    # The unfused 42 KiB epilogue needs one of the five operand stages.
+    large = (192, 112, 5 if fused else 4)
+    if rows <= 768:
+        return (large,)
+    # For multiple waves compare two resident CTAs against wider tiles.
+    narrow = ((128, 112, 3), (128, 128, 3))
+    return (*(narrow[::-1] if column_first else narrow), (128, 224, 4), (128, 144, 5), large)
+
+
+def hopper_cute(device):
+    return is_hopper(device) and _cute() is not None
+
+
+def packed_swiglu(x, weight):
+    """Keep the FlashAttention graph's FP32 accumulation and joined weight layout."""
+
+    def separate(w):
+        return gated_product(*F.linear(x, w).chunk(2, -1), silu=True)
+
+    if not (
+        weight.shape == (7360, 1280)
+        and x.size(-1) == 1280
+        and x.numel()
+        and x.device == weight.device
+        and hopper_cute(x.device)
+        and _vectorizable(x, weight)
+    ):
+        return separate(weight)
+
+    from .cutedsl.sm90.projection import project
+
+    rows = x.numel() // 1280
+    tiles = _hopper_glu_tiles(x.device, rows)
+    options = tuple(("sm90_cute", tile) for tile in tiles) + (("gemm", ()),)
+
+    def run(choice, w=weight):
+        backend, tile = choice
+        return project(x, w, tile) if backend == "sm90_cute" else separate(w)
+
+    return dispatch(
+        x, ("swiglu", rows, False), options, run, trial=ProjectionTrial(run, weight, rows)
+    )
+
+
+def modulated_rms(x, shift, scale, eps, update=None, gate=None):
+    dim = x.size(-1)
+    if (
+        dim != 1280
+        or not 0 < x.numel() < 2**31
+        or not hopper_cute(x.device)
+        or not _vectorizable(x, scale, *(t for t in (shift, update, gate) if t is not None))
+    ):
+        return triton_modulated_rms(x, shift, scale, eps, update, gate)
+
+    from .cutedsl.sm90 import norm
+
+    def run(choice, residual=x):
+        return norm.modulated_rms(residual, shift, scale, eps, update, gate, num_warps=choice[1][0])
+
+    # A timing run can replay the update many times. Only the winning launch
+    # may write the live residual, and cache hits must not allocate scratch.
+    scratch = None
+
+    def trial(choice):
+        nonlocal scratch
+        if scratch is None:
+            scratch = x.clone()
+        return run(choice, scratch)
+
+    signature = ("modulated_rms", x.numel() // dim, dim, update is not None, gate is not None)
+    options = (("cutedsl", (5,)), ("cutedsl", (4,)), ("cutedsl", (2,)))
+    return dispatch(x, signature, options, run, trial=trial if update is not None else None)
+
+
+@cache
+def _hopper_qkvg_options(device, rows):
+    # 128 columns cover two full heads and divide each of the four projections.
+    orders = _hopper_orders(device, rows)
+    native = tuple(
+        ("sm90_cute", (128, 128, stages, order)) for order in orders for stages in (3, 6)
+    )
+    gemm = (("gemm", ()),)
+    return native + gemm if orders[0] else gemm + native
+
+
+def packed_qkvg(x, weight, attn, cos, sin, keys, values):
+    """Write only the frame prefix of the paged K/V buffers; return Q and the live gate."""
+    rows = x.size(1)
+    cute = (
+        (attn.heads, attn.head_dim) == (20, 64)
+        and x.shape == (1, rows, 1280)
+        and 0 < rows * 5120 < 2**31
+        and hopper_cute(x.device)
+        and _vectorizable(x, keys, values, attn.q_norm.weight, attn.k_norm.weight)
+        and all(
+            t.dtype == torch.float32 and t.is_contiguous() and not t.data_ptr() % 16
+            for t in (cos, sin)
+        )
+    )
+    if cute:
+        from .cutedsl.sm90.norm import norm_rope
+
+        keys, values = keys[:rows], values[:rows]
+    else:
+        norm_rope = triton_norm_rope
+
+    def run(choice, w=weight):
+        if choice[0] == "sm90_cute":
+            from .cutedsl.sm90.projection import qkvg
+
+            return qkvg(x, w, choice[1], attn, cos, sin, keys, values)
+        if w is None:
+            q, k, v, gate = attn.wq(x), attn.wk(x), attn.wv(x), attn.gate(x)
+        else:
+            q, k, v, gate = F.linear(x, w).chunk(4, dim=-1)
+        norm_rope(q, k, attn, cos, sin, v, keys, values)
+        return q, gate
+
+    if not cute or weight is None or weight.shape != (5120, 1280) or not _vectorizable(x, weight):
+        return run(("gemm", ()))
+    options = _hopper_qkvg_options(x.device, rows)
+    return dispatch(
+        x, ("qkvg", rows, False), options, run, trial=ProjectionTrial(run, weight, rows)
+    )
+
+
+_PAGED_OPTIONS = tuple(("cutedsl", (n,)) for n in (112, 96, 64, 80, 128))
+_LONG_PAGED_OPTIONS = tuple(("cutedsl", (n,)) for n in (64, 96, 112, 80, 128))
+
+
+def paged_attention(q, layout, layer, gate=None):
+    """Use the backend selected when the graph prepared the page tables."""
+    if not layout.native:
+        flash = fa4 if is_blackwell(q.device) else fa3
+        y = flash.paged(q, layout, layer)
+        if gate is None:
+            return y
+        return gated_product(gate, y.reshape_as(gate)).view_as(y)
+
+    from .cutedsl.sm90 import attention as sm90
+
+    def run(choice):
+        return sm90.paged(q, layout, layer, gate, n=choice[1][0])
+
+    signature = _paged_signature(q, layout, gated=gate is not None, fp16_accum=False)
+    options = _LONG_PAGED_OPTIONS if layout.max_q >= 768 else _PAGED_OPTIONS
+    return dispatch(q, signature, options, run)
+
+
 def qk(x, attn, positions, kv=None):
     assert positions.numel() == x.size(0) * x.size(1)
     # The fused candidate stages V into the preallocated graph cache.
@@ -412,9 +602,11 @@ def encoder_attention(q, k, v, mask, combined):
 
 def snake(x, alpha, bias=None, skip=None):
     h = x.transpose(1, 2)
+    c = h.size(-1)
+    hopper = is_hopper(x.device)
     if (
         skip is not None
-        or h.size(-1) != 768
+        or not (c == 768 or (hopper and c in (96, 192, 384, 1536)))
         or not _vectorizable(h, alpha)
         or (bias is not None and not _vectorizable(h, bias))
     ):
@@ -429,7 +621,8 @@ def snake(x, alpha, bias=None, skip=None):
             return cute.snake(h, alpha, bias, threads=param[0]).transpose(1, 2)
         return codec.snake(x, alpha, bias)
 
-    return dispatch(x, ("snake", h.numel() // 768, 768, bias is not None), _VECTOR_OPTIONS, run)
+    options = (("cutedsl", (128,)), ("cutedsl", (256,))) if hopper else _VECTOR_OPTIONS
+    return dispatch(x, ("snake", h.numel() // c, c, bias is not None), options, run)
 
 
 def _conv_options(options):
@@ -438,39 +631,83 @@ def _conv_options(options):
     return options
 
 
+def _hopper_codec(x):
+    # TMA uses signed 32-bit tile coordinates and a byte stride below 2**40.
+    return hopper_cute(x.device) and x.size(2) < 2**31 - 256 and x.size(1) * x.size(2) < 2**39
+
+
 def upsample(x, weight, bias, wide):
     b, _, t = x.shape
     wide = wide or x.dtype == torch.bfloat16
     c = weight.size(1)
     s = weight.size(-1) // 2
-    options = (("triton", (64, 64)), ("triton", (128, 64)))
-    if not wide and c == 192:
-        options += (("triton", (256, 64)),)
-    if not wide and c >= 384:
-        options += (("triton", (128, 128)),)
+    if (
+        _hopper_codec(x)
+        and t * x.size(1) < 2**31
+        and _vectorizable(x.transpose(1, 2), weight.permute(0, 2, 3, 1))
+    ):
+        # The short 768-channel stage needs more parallelism. In the middle
+        # stages 192 rows can remove a partial wave of CTAs on a 132-SM GPU.
+        if c == 96:
+            options = (("cutedsl", (128, 64)),)
+        elif c == 768:
+            options = (("cutedsl", (128, 128)), ("cutedsl", (64, 128)))
+        else:
+            options = (("cutedsl", (128, 128)), ("cutedsl", (192, 128)))
+    else:
+        options = (("triton", (64, 64)), ("triton", (128, 64)))
+        if not wide and c == 192:
+            options += (("triton", (256, 64)),)
+        if not wide and c >= 384:
+            options += (("triton", (128, 128)),)
 
     def run(choice):
         if choice[0] == "cudnn":
             return F.conv_transpose2d(
                 x.unsqueeze(2), weight, bias, stride=(1, s), padding=(0, s // 2)
             ).squeeze(2)
-        y = codec.empty_activation(x, b, t * s, c)
-        codec.upsample(x, weight, bias, y, wide, choice[1])
+        y = empty_activation(x, b, t * s, c)
+        if choice[0] == "cutedsl":
+            from .cutedsl.sm90.upsample import upsample as launch
+        else:
+            launch = codec.upsample
+        launch(x, weight, bias, y, wide, choice[1])
         return y.transpose(1, 2)
 
     return dispatch(x, ("upsample", b, t, c, s, wide), _conv_options(options), run)
 
 
+# Whole channel tiles avoid a masked WGMMA tail or padded intermediates.
+_HOPPER_CONV_OPTIONS = {
+    96: (("cutedsl", (128, 96, 32)),),
+    192: (("cutedsl", (128, 192, 64)), ("cutedsl", (128, 96, 64))),
+    384: (("cutedsl", (128, 128, 64)), ("cutedsl", (128, 192, 64))),
+    768: (("cutedsl", (128, 96, 64)), ("cutedsl", (128, 128, 64))),
+}
+
+
 def decoder_conv(x, weight, bias, *, alpha=None, dilation=1, skip=None, wide=False):
     wide = wide or x.dtype == torch.bfloat16
     b, c, t = x.shape
-    options = (
-        ("triton", (64, 32, 32)),
-        ("triton", (128, 32, 32)),
-        ("triton", (256, 32, 32) if c == 96 else (128, 64, 32)),
-    )
-    if c == 192 and skip is not None:
-        options += (("triton", (128, 32, 64)),)
+    if (
+        _hopper_codec(x)
+        and c in _HOPPER_CONV_OPTIONS
+        and _vectorizable(
+            x.transpose(1, 2),
+            weight.permute(0, 2, 3, 1),
+            bias,
+            alpha if skip is None else skip.transpose(1, 2),
+        )
+    ):
+        options = _HOPPER_CONV_OPTIONS[c]
+    else:
+        options = (
+            ("triton", (64, 32, 32)),
+            ("triton", (128, 32, 32)),
+            ("triton", (256, 32, 32) if c == 96 else (128, 64, 32)),
+        )
+        if c == 192 and skip is not None:
+            options += (("triton", (128, 32, 64)),)
 
     def run(choice):
         if choice[0] == "cudnn":
@@ -481,13 +718,22 @@ def decoder_conv(x, weight, bias, *, alpha=None, dilation=1, skip=None, wide=Fal
                 padding=(0, 0 if skip is not None else 3 * dilation),
                 dilation=(1, dilation),
             )
-            return codec.snake(h.squeeze(2), alpha, bias, skip)
-        y = codec.empty_activation(x, b, t, c).transpose(1, 2)
-        codec.decoder_conv(x, weight, bias, alpha, dilation, skip, y, wide, choice[1])
-        return y
+            return snake(h.squeeze(2), alpha, bias, skip)
+        y = empty_activation(x, b, t, c)
+        if choice[0] == "cutedsl":
+            from .cutedsl.sm90.codec import conv
+
+            conv(x, weight, bias, alpha, dilation, skip, y, wide, choice[1])
+        else:
+            codec.decoder_conv(x, weight, bias, alpha, dilation, skip, y, wide, choice[1])
+        return y.transpose(1, 2)
 
     signature = ("conv", b, t, c, dilation, skip is not None, wide)
-    return dispatch(x, signature, _conv_options(options), run)
+    # cuDNN's direct plan at these two dilated stages can cost hundreds of
+    # milliseconds per launch, even when it only runs during autotuning.
+    if not (dilation == 9 and c in (192, 768) and is_hopper(x.device)):
+        options = _conv_options(options)
+    return dispatch(x, signature, options, run)
 
 
 def decoder_residual(x, weight, bias, alpha, dilation, proj_weight, proj_bias, skip, *, wide):
@@ -499,8 +745,13 @@ def decoder_residual(x, weight, bias, alpha, dilation, proj_weight, proj_bias, s
         h = decoder_conv(x, weight, bias, alpha=alpha, dilation=dilation, wide=wide)
         return decoder_conv(h, proj_weight, proj_bias, skip=skip)
 
-    if c != 96 or b > 65535 or torch.cuda.get_device_capability(x.device)[0] < 9 or _cute() is None:
+    if c != 96 or b > 65535 or torch.cuda.get_device_capability(x.device)[0] < 9:
         return separate()
+    if _cute() is None:
+        return separate()
+    options = (("conv", ()), ("cutedsl", ()))
+    if _hopper_codec(x) and dilation in (1, 3, 9):
+        options = (("sm90_cute", (192,)), ("sm90_cute", (128,)), ("conv", ()))
     inputs = (
         x.transpose(1, 2),
         weight.permute(0, 2, 3, 1),
@@ -516,14 +767,31 @@ def decoder_residual(x, weight, bias, alpha, dilation, proj_weight, proj_bias, s
     def run(choice):
         if choice[0] == "conv":
             return separate()
-        from .cutedsl.residual import residual
+        y = empty_activation(x, b, t, c)
+        if choice[0] == "sm90_cute":
+            from .cutedsl.sm90 import codec as sm90_codec
 
-        y = codec.empty_activation(x, b, t, c)
-        residual(*inputs, y, dilation, wide)
+            sm90_codec.conv(
+                x,
+                weight,
+                bias,
+                alpha,
+                dilation,
+                skip,
+                y,
+                wide,
+                (choice[1][0], 96, 32),
+                proj_weight,
+                proj_bias,
+            )
+        else:
+            from .cutedsl.residual import residual
+
+            residual(*inputs, y, dilation, wide)
         return y.transpose(1, 2)
 
     signature = ("decoder_residual", b, t, c, dilation, wide)
-    return dispatch(x, signature, (("conv", ()), ("cutedsl", ())), run)
+    return dispatch(x, signature, options, run)
 
 
 def duration_modulations(speaker, voice, style, weights, bias):

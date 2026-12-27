@@ -20,13 +20,14 @@ import torch
 import triton
 from triton.runtime.errors import OutOfResources
 
+from ..flash import is_hopper
 from .profile import SCHEMA, document, identify, lookup
 
 _log = logging.getLogger(__name__)
 # Timing separate GEMM and SwiGLU launches can itself tune the GEMM.
 _lock = RLock()
 # Increment when the implementation changes without a change in shape or choices.
-KERNEL_REVISION = 20
+KERNEL_REVISION = 24
 _DTYPES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
 
 
@@ -164,9 +165,10 @@ def _time_launches(launch):
 
 
 @cache
-def _projection_resources(device):
+def _timing_resources(device):
     # Trials run serially under the tuning lock and complete before returning.
-    # Reuse a single graph pool for all projection scratch allocations.
+    # Separate pools would reserve a waveform-sized workspace per decoder
+    # candidate. The allocator cannot reclaim retired pools during capture.
     stream = torch.cuda.Stream(device=device)
     # The allocator retires a pool when its last captured graph is destroyed.
     with torch.cuda.stream(stream):
@@ -179,21 +181,24 @@ def _projection_resources(device):
     return stream, owner
 
 
-def _measure(run, option, *, rows=None):
-    if rows is None:
+def _measure(run, option, *, rows=None, repeats=None):
+    if isinstance(run, ProjectionTrial):
+        rows = run.rows
+    if rows is None and repeats is None:
         run(option)
         return _time_launches(lambda: run(option))
 
     # Small GEMMs can finish faster than a Python dispatch. Include
     # initialization and reduction kernels in every replay of a split plan.
-    stream, owner = _projection_resources(torch.cuda.current_device())
+    stream, owner = _timing_resources(torch.cuda.current_device())
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         run(option)
-        # A single large launch already amortizes graph replay overhead.
-        repeats = run.repeats if isinstance(run, ProjectionTrial) else 8
-        if rows >= 8192:
-            repeats = 1
+        if rows is not None:
+            # A single large projection already amortizes graph replay overhead.
+            repeats = run.repeats if isinstance(run, ProjectionTrial) else 8
+            if rows >= 8192:
+                repeats = 1
         graph = torch.cuda.CUDAGraph()
         graph.capture_begin(pool=owner.pool(), capture_error_mode="thread_local")
         try:
@@ -220,10 +225,19 @@ def _choose(device, signature, options, run):
     if selected is not None:
         return selected
     timings = {}
+    decoder = signature[0] in ("conv", "upsample", "decoder_residual", "snake") and any(
+        backend in ("cutedsl", "sm90_cute") for backend, _ in options
+    )
     for option in options:
         try:
             if signature[0] in ("gemm", "swiglu", "qkvg"):
                 timings[option] = _measure(run, option, rows=signature[2])
+            elif signature[0] == "modulated_rms" or (
+                signature[0] == "paged_attention" and is_hopper(device)
+            ):
+                timings[option] = _measure(run, option, repeats=8)
+            elif decoder:
+                timings[option] = _measure(run, option, repeats=3)
             else:
                 timings[option] = _measure(run, option)
         except OutOfResources:

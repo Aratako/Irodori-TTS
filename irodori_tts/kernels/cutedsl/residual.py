@@ -99,7 +99,7 @@ def _compile(device, dtype, wide):
                 else:
                     a = read(extra, j).to(c.Float32)
                     v = z.to(c.Float32)
-                    wave = cute.math.sin(a * v, fastmath=False)
+                    wave = cute.math.sin(a * v, fastmath=True)
                     h.store((v + wave * wave * reciprocal(a + 1.0e-9)).to(dt))
                     cute.autovec_copy(h, shared_vec)
 

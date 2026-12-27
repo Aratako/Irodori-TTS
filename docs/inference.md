@@ -545,7 +545,7 @@ replay for the rest of the runtime, even after switching back to the base model.
 
 ## Optimized inference kernels
 
-On supported RTX and RTX PRO GPUs, FP16 and BF16 sampling graphs prefer the
+On supported NVIDIA GPUs, FP16 and BF16 sampling graphs prefer the
 built-in fused kernels. They combine operations such as attention and its output
 gate, reducing the number of times intermediate tensors pass through GPU memory.
 Installing FlashAttention separately is optional. It can help other model
@@ -554,10 +554,10 @@ layouts and encoder paths that use standard attention.
 The fused kernels need compiling before use, which can add several seconds to
 the first request.
 
-On Hopper (SM90) and datacenter Blackwell (SM100 and SM103), FP16 and BF16
-sampling graphs prefer FlashAttention 3 and 4 respectively. If the external
-kernel is unavailable, the runtime uses PyTorch attention. The audio encoders
-also retain their standard attention path on these devices.
+Datacenter Blackwell (SM100 and SM103) doesn't have fused kernels yet, and
+prefers FlashAttention 4. If the external kernel is unavailable, the runtime
+uses PyTorch attention. The audio encoders retain their standard attention path
+on these devices.
 
 ### Triton
 
@@ -573,9 +573,11 @@ inference to run without graph replay.
 CuTe DSL adds candidates for gated attention, query and key normalization
 with rotary embeddings, fused SwiGLU and the codec's Snake activation.
 On SM90 and newer GPUs it can also fuse the two convolutions in each
-96-channel DACVAE residual block. With FP16 model accumulation enabled,
-these GPUs can use CuTe DSL for projection GEMMs, fused QKVG and
-TMA-fed SwiGLU. The runtime considers these kernels
+96-channel DACVAE residual block. Hopper also uses CuTe DSL for packed
+sampling, decoder upsampling, dilated and pointwise convolutions and
+the final mono output. On SM12x, FP16 model accumulation enables
+additional projection GEMMs, fused QKVG and TMA-fed SwiGLU.
+The runtime considers these kernels
 automatically when the packages and tensor layout allow it.
 To try them, run `uv pip install 'nvidia-cutlass-dsl[cu13]==4.9.0' apache-tvm-ffi`
 after syncing `cu132`.
@@ -586,8 +588,9 @@ after syncing `cu132`.
   sampling graphs can use it for variable-length inputs when fused and paged
   attention are unavailable.
 - **FlashAttention 3** is included in both CUDA extras on Linux x86-64.
-  On Ampere, Ada and Hopper, the runtime tests the installed kernel on the
-  device before using it for audio encoders or paged sampling. On Windows
+  On Ampere, Ada and Hopper, the runtime tests the installed kernel before
+  using it. On Hopper, supported audio and text encoders prefer PyTorch's
+  variable-length attention, with FlashAttention 3 as a fallback. On Windows
   x64, use PyTorch's built-in FlashAttention 2 with `cu132`.
 - **FlashAttention 4** enables paged sampling and variable-length attention
   for supported Blackwell layouts. On Linux or Windows x64, run

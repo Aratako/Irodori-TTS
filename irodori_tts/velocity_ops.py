@@ -40,7 +40,7 @@ class TorchOps:
 
     @staticmethod
     def normalize(residual, modulation, eps, update, gate):
-        from .kernels.triton.norm import modulated_rms
+        from .kernels.f16_dispatcher import modulated_rms
 
         return modulated_rms(residual, modulation[0], modulation[1], eps, update, gate)
 
@@ -52,36 +52,39 @@ class TorchOps:
         from .kernels.triton.norm import gated_product, norm_rope
 
         shape = (*h.shape[:2], attn.heads, attn.head_dim)
+        if self.paged:
+            from .kernels.f16_dispatcher import packed_qkvg, paged_attention
+
+            q, gating = packed_qkvg(
+                h, qkvg, attn, self.cos, self.sin, self.layout.keys, self.layout.values
+            )
+            y = paged_attention(q.view(shape)[0], self.layout, i, gating)
+            return attn.wo(y.reshape_as(h))
         if qkvg is not None:
             q, k, v, gating = F.linear(h, qkvg).chunk(4, dim=-1)
         else:
             q, k, v, gating = attn.wq(h), attn.wk(h), attn.wv(h), attn.gate(h)
-        if self.paged:
-            norm_rope(q, k, attn, self.cos, self.sin, v, self.layout.keys, self.layout.values)
-            y = self.layout.paged_attention(q.view(shape), i)
+        norm_rope(q, k, attn, self.cos, self.sin)
+        key, value = self.pairs[i]
+        q, k, v = q.view(shape), k.view(shape), v.view(shape)
+        if self.packed:
+            y = self.layout.attend(q, k, v, key, value)
         else:
-            norm_rope(q, k, attn, self.cos, self.sin)
-            key, value = self.pairs[i]
-            q, k, v = q.view(shape), k.view(shape), v.view(shape)
-            if self.packed:
-                y = self.layout.attend(q, k, v, key, value)
-            else:
-                y = F.scaled_dot_product_attention(
-                    q.transpose(1, 2),
-                    torch.cat((k, key), 1).transpose(1, 2),
-                    torch.cat((v, value), 1).transpose(1, 2),
-                    attn_mask=self.layout,
-                ).transpose(1, 2)
+            y = F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                torch.cat((k, key), 1).transpose(1, 2),
+                torch.cat((v, value), 1).transpose(1, 2),
+                attn_mask=self.layout,
+            ).transpose(1, 2)
         y = y.reshape_as(h)
         return attn.wo(gated_product(gating, y) if qkvg is not None else y * torch.sigmoid(gating))
 
     def mlp(self, mlp, h, up):
-        from .kernels.triton.norm import gated_product
-
         if up is None:
             return mlp(h)
-        left, right = F.linear(h, up).chunk(2, dim=-1)
-        return mlp.w2(gated_product(left, right, silu=True))
+        from .kernels.f16_dispatcher import packed_swiglu
+
+        return mlp.w2(packed_swiglu(h, up))
 
 
 def supports_fused_f16(model):

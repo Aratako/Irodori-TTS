@@ -2,7 +2,7 @@
 
 Boolean key-padding masks make ``F.scaled_dot_product_attention`` ineligible for
 the FlashAttention backend, so masked attention silently falls back to slower
-kernels. Use FA3 on Ampere through Hopper and optional FA4 on Blackwell.
+kernels. Hopper inference prefers PyTorch varlen over the FA3 fallback.
 BF16 diffusion graphs also use these checks before building page tables.
 
 All helpers take tensors in (B, S, H, D) layout.
@@ -24,7 +24,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .kernels import fa2, fa3, fa4
-from .kernels.flash import FLASH_DTYPES, disabled, is_blackwell
+from .kernels.flash import FLASH_DTYPES, disabled, is_blackwell, is_hopper
 
 # cuDNN handles bool-masked SDPA well on Ampere+; keep the standard fallbacks
 # behind it for shapes/dtypes it rejects.
@@ -93,12 +93,12 @@ def prefix_key_mask_attention(
         and q.shape[-1] == 64
         and q.dtype == k.dtype == v.dtype
         and q.dtype in FLASH_DTYPES
-        and is_blackwell(q.device)
+        and (is_blackwell(q.device) or is_hopper(q.device))
         and not disabled()
     ):
         lengths = key_mask.sum(dim=1, dtype=torch.int32)
         padding = ~key_mask[:, :, None, None]
-        if fa4.load() is not None:
+        if is_blackwell(q.device) and fa4.load() is not None:
             used = lengths.clamp_min(1)
             return fa4.varlen(q, k, v, seqused_q=used, seqused_k=used).masked_fill(padding, 0)
         if (
