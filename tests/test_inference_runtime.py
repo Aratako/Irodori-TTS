@@ -12,7 +12,7 @@ from weakref import WeakValueDictionary
 
 import torch
 
-from irodori_tts.audio_io import find_flattening_point
+from irodori_tts.audio_io import find_flattening_point, save_wav
 from irodori_tts.checkpoint import InferenceDefaults, LoadedCheckpoint, build_model
 from irodori_tts.codec import DACVAECodec
 from irodori_tts.devices import resolve_runtime_dtype
@@ -31,6 +31,33 @@ from irodori_tts.reference import ReferenceWavCache
 from irodori_tts.request import check_condition_inputs, resolve_schedule, resolve_token_limits
 from irodori_tts.watermark import IRODORI_WATERMARK_PAYLOAD, SilentCipherWatermarker
 from tests.support import tiny_model
+
+
+class WavOutputTests(unittest.TestCase):
+    def test_overshoot_gets_one_gain_across_channels_in_both_writers(self):
+        audio = torch.tensor([[0.25, -0.5, 0.0], [1.001, 0.75, -1.002]])
+        original = audio.clone()
+        expected = audio * (10 ** (-1 / 20) / 1.002)
+        with (
+            patch("irodori_tts.audio_io.torchaudio.save") as save,
+            patch("soundfile.write") as write,
+        ):
+            save_wav("test.wav", audio, 48000)
+            torch.testing.assert_close(save.call_args.args[1], expected)
+            write.assert_not_called()
+
+            save.side_effect = RuntimeError("backend unavailable")
+            save_wav("test.wav", audio, 48000)
+            torch.testing.assert_close(torch.from_numpy(write.call_args.args[1]), expected.T)
+        torch.testing.assert_close(audio, original)
+
+    def test_in_range_audio_is_not_normalized(self):
+        with patch("irodori_tts.audio_io.torchaudio.save") as save:
+            for samples in ([], [0.0], [0.25, -0.5], [-1.0, 1.0]):
+                with self.subTest(samples=samples):
+                    audio = torch.tensor([samples], dtype=torch.bfloat16)
+                    save_wav("test.wav", audio, 48000)
+                    torch.testing.assert_close(save.call_args.args[1], audio.float())
 
 
 class TailTrimmingTests(unittest.TestCase):
