@@ -556,7 +556,7 @@ class GradioAppTests(unittest.TestCase):
     def test_runtime_errors_become_page_errors(self):
         @gradio_app._readable_errors
         def load():
-            raise ValueError("split_rare_tokens is only available for checkpoints that use X")
+            raise ValueError("low_vram requires a CUDA model or codec device")
 
-        with self.assertRaisesRegex(gr.Error, "split_rare_tokens is only available"):
+        with self.assertRaisesRegex(gr.Error, "low_vram requires a CUDA model"):
             load()

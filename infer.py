@@ -166,10 +166,10 @@ def build_parser() -> argparse.ArgumentParser:
         runtime,
         "split_rare_tokens",
         help=(
-            "Encode the text without rare long tokens of the modernbert-ja-310m tokenizer, "
-            "which the model can misread; captions and annotation tags are unaffected. "
-            "The rule was tuned by listening tests on v4.1 Small and is not yet evaluated "
-            "on v5 (default: disabled; an error for checkpoints with another tokenizer)."
+            "Replace the listed words that v5 misreads as one token with tokens that it reads "
+            "correctly (shorter pieces or another letter case). Captions and annotation tags are "
+            "unaffected (default: disabled; no effect for checkpoints with another tokenizer than "
+            "modernbert-ja-310m)."
         ),
     )
 
