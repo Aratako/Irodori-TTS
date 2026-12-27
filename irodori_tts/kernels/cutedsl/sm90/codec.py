@@ -11,7 +11,7 @@ from cutlass.memory import SmemAllocator
 from cutlass.utils import hopper_helpers
 
 from .. import element_type
-from ..fusions import read, reciprocal, write
+from ..shared.fusions import read, reciprocal, write
 
 
 class _Conv:

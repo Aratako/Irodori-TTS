@@ -13,8 +13,9 @@ import cuda.bindings.driver as cuda
 import cutlass
 from cutlass import Int32, const_expr, cute
 from cutlass.cute.nvgpu import cpasync, warp, warpgroup
-from cutlass.utils import SmemAllocator
+from cutlass.memory import SmemAllocator
 
+from ... import require_sm12x
 from .gemm import shared_store
 
 
@@ -249,6 +250,7 @@ def _compile(device, n, k, tile, glu, n_first):
 
 
 def linear(x, w, tile, *, glu=False, n_first=False):
+    require_sm12x(x.device)
     n, k = w.shape
     m = x.numel() // k
     y = x.new_empty(*x.shape[:-1], n // 2 if glu else n)

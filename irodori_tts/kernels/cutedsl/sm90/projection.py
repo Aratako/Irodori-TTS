@@ -10,8 +10,8 @@ from cutlass.memory import SmemAllocator
 from cutlass.utils import hopper_helpers
 
 from .. import element_type
-from ..fusions import fake, read, write
-from .norm import _normalize, _rotate
+from ..shared.fusions import _rotate, fake, read, write
+from ..sm90_plus.norm import _normalize
 
 
 class _Projection:

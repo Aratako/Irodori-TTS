@@ -6,7 +6,9 @@ import cutlass as c
 import cutlass.cute as cute
 import torch
 
-from ..fusions import fake, read, reciprocal, write
+from ... import require_sm12x
+from ...mx_layout import mx_buffers
+from ..shared.fusions import fake, read, reciprocal, write
 
 
 @cute.jit
@@ -85,10 +87,9 @@ def compile_pack(device, threads, paired=False):
 
 
 def pack(x, smooth, threads, paired=False):
-    from ...triton.sm12x.mxfp8 import _mx_buffers
-
+    require_sm12x(x.device)
     assert x.shape[-1] == 7360 and smooth.shape == (3680,)
-    y, s = _mx_buffers(x, 3680)
+    y, s = mx_buffers(x, 3680)
     compile_pack(x.device, threads, paired)(x.view(-1), smooth, y.view(-1), s, x.numel() // 7360)
     return y, s.view(torch.float8_e8m0fnu)
 

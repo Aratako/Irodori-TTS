@@ -107,6 +107,19 @@ class GuidanceTests(unittest.TestCase):
 
     @requires_graphs
     @torch.inference_mode()
+    def test_sm10x_small_uses_native_pages_without_fa4(self):
+        from irodori_tts.kernels.f16_dispatcher import sm10x_cute
+
+        if not sm10x_cute(torch.device("cuda")):
+            self.skipTest("requires SM10x and CuTe DSL")
+        model = tiny_model(model_dim=1280, num_heads=20, num_layers=1).cuda().half().eval()
+        with patch.object(fa4, "load", side_effect=AssertionError("unexpected FA4 probe")):
+            self.assertTrue(VelocityGraphs(model).paged)
+            model.mx_attention_precision = "int8"
+            self.assertTrue(VelocityGraphs(model).mx_paged)
+
+    @requires_graphs
+    @torch.inference_mode()
     def test_reference_padding_does_not_change_noise_scale(self):
         model = tiny_model().cuda().eval()
         graphs = VelocityGraphs(model)
@@ -322,8 +335,14 @@ class GuidanceTests(unittest.TestCase):
         device = torch.device("cuda")
         if torch.cuda.get_device_capability()[0] not in (10, 11, 12):
             self.skipTest("requires Blackwell")
-        if fa4.usable(device, torch.bfloat16):
+        with patch.object(fa4, "load", return_value=None):
             self._check_modernbert(paged=True)
+        if fa4.usable(device, torch.bfloat16):
+            with (
+                patch("irodori_tts.kernels.f16_dispatcher._cute", return_value=None),
+                patch.object(torch.backends.cuda, "flash_sdp_enabled", return_value=False),
+            ):
+                self._check_modernbert(paged=True)
         q, k, v = torch.randn(3, 3, 64, 2, 64, device=device, dtype=torch.bfloat16)
         mask = torch.arange(64, device=device) < torch.tensor([64, 21, 0], device=device)[:, None]
         actual = attention.prefix_key_mask_attention(q, k, v, mask)
@@ -413,7 +432,7 @@ class GuidanceTests(unittest.TestCase):
     @requires_graphs
     @torch.inference_mode()
     def test_packed_gates_round_the_activation_before_multiplication(self):
-        from irodori_tts.kernels.triton.norm import gated_product
+        from irodori_tts.kernels.triton.shared.norm import gated_product
 
         left, right = torch.randn(1, 73, 7360, device="cuda", dtype=torch.bfloat16).chunk(2, -1)
         for silu, activation in ((False, torch.sigmoid), (True, torch.nn.functional.silu)):
@@ -424,7 +443,7 @@ class GuidanceTests(unittest.TestCase):
     @requires_graphs
     @torch.inference_mode()
     def test_bf16_graph_norms_with_partial_rotary_heads(self):
-        from irodori_tts.kernels.triton.norm import modulated_rms, norm_rope
+        from irodori_tts.kernels.triton.shared.norm import modulated_rms, norm_rope
 
         attn = JointAttention(tiny_config(model_dim=192, num_heads=3)).cuda().bfloat16()
         x = torch.randn(2, 11, 192, device="cuda", dtype=torch.bfloat16)

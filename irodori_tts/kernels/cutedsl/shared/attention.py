@@ -7,17 +7,38 @@ import cutlass.cute as cute
 import torch
 from cutlass.memory import SmemAllocator
 
-from . import element_type
+from .. import element_type
+from .fusions import write
+
+_SCALE = 0.18033688011112042  # log2(e) / sqrt(64)
 
 
-def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
+@cute.jit
+def _softmax_bias(scores, best):
+    # A rounded bias in fma(score, scale, bias) can make even the maximum
+    # overflow or underflow after exp2. Center first for high-gain heads.
+    bias = -best * _SCALE
+    if (bias >= 65536.0) | (bias <= -65536.0):
+        scores.store(scores.load() - best)
+        bias = c.Float32(0.0)
+    return bias
+
+
+@cute.jit
+def _zero_head(y, start, stop, head, tid, threads: c.Constexpr, heads: c.Constexpr):
+    zero = cute.make_rmem_tensor((8,), y.element_type)
+    zero.fill(0.0)
+    for row in c.range(start + tid // 8, stop, threads // 8):
+        write(y, (c.Int64(row) * heads + head) * 8 + tid % 8, zero.load())
+
+
+def build(warps, n, dtype, major, fp16_accum, kv_bits, sum128):
     kv_index = c.Int64 if kv_bits == 64 else c.Int32
-    gate_stride = gate_width // 8
     accumulator = dtype if fp16_accum and dtype == c.Float16 else c.Float32
 
-    # Both 32- and 64-key tiles fit in 16 KiB for K/V. The wider tile
-    # overlaps each copy with the product that consumes the other operand.
-    stagger = n == 64
+    # Wide tiles overlap each copy with the product consuming the other operand.
+    reverse = sum128 is not None
+    stagger = n >= 64
     stages = 1 if stagger else 2
 
     @cute.jit
@@ -70,7 +91,14 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
         warp = tid // 32
         pair = (lane % 4) * 2
         base = (bid * warps + warp) * 16
-        if bid * warps * 16 < t:
+        if length == 0:
+            start = target + bid * warps * 16
+            _zero_head(y, start, c.min(start + warps * 16, target + t), head, tid, warps * 32, 20)
+        elif bid * warps * 16 < t:
+            # Only complete frame prefixes can bypass the page table.
+            prefix = t
+            if length < t or target + t > k.shape[0] // 1280:
+                prefix = 0
             thr = mma.get_slice(lane)
             qa = thr.make_fragment_A(thr.partition_shape_A((16, 64)))
             kb = thr.make_fragment_B(thr.partition_shape_B((n, 64)))
@@ -81,7 +109,7 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
             acc = cute.make_rmem_tensor_like(pv, c.Float32)
             acc.fill(0.0)
             mx = cute.make_rmem_tensor((2,), c.Float32)
-            mx.fill(-1.0e30)
+            mx.fill(-c.Float32.inf)
             denom = cute.make_rmem_tensor((2,), c.Float32)
             denom.fill(0.0)
             shared = SmemAllocator()
@@ -112,18 +140,25 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
             vt = vcopy.get_slice(lane)
             kregs = kt.retile(kb)
             vregs = vt.retile(vb)
+            first = (length - 1) // n * n if c.const_expr(reverse) else 0
             if c.const_expr(stagger):
-                prefetch(k, sk, tid, target, head, t, pages, page_base, length, 0)
+                prefetch(k, sk, tid, target, head, prefix, pages, page_base, length, first)
             else:
-                prefetch(k, sk, tid, target, head, t, pages, page_base, length, 0, v, sv)
+                prefetch(k, sk, tid, target, head, prefix, pages, page_base, length, 0, v, sv)
+            gates = cute.make_rmem_tensor((8, 4), dtype)
+            col = head * 8 + lane % 8
             for j in c.range_constexpr(4):
                 r = j * 4 + lane // 8
                 row = base + r
                 frag = cute.make_rmem_tensor((8,), dtype)
                 frag.fill(0.0)
                 if row < t:
-                    i = (target + row) * 160 + head * 8 + lane % 8
-                    cute.autovec_copy(cute.local_tile(q, (8,), (i,)), frag)
+                    index = (target + row, col)
+                    cute.autovec_copy(cute.local_tile(q, (1, 8), index)[0, None], frag)
+                    if c.const_expr(reverse):
+                        cute.autovec_copy(
+                            cute.local_tile(gate, (1, 8), index)[0, None], gates[None, j]
+                        )
                 dst = warp * 128 + r * 8 + ((lane % 8) ^ (r % 8))
                 cute.autovec_copy(frag, cute.local_tile(scratch, (8,), (dst,)))
             cute.arch.sync_warp()
@@ -136,18 +171,22 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
                 cute.make_composed_layout(swizzle, 0, cute.make_layout((16, 64), stride=(64, 1))),
             )
             cute.copy(qcopy, qt.partition_S(qs), qt.retile(qa))
-            # Only the final partial tile needs a per-score mask.
+            # Peel off the tail so full tiles never predicate individual scores.
             for part in c.range_constexpr(2):
-                masked = part == 1
-                lo = length // n if c.const_expr(masked) else 0
-                hi = cute.ceil_div(length, n) if c.const_expr(masked) else length // n
+                masked = part == (0 if reverse else 1)
+                if c.const_expr(reverse):
+                    lo = part
+                    hi = 1 if c.const_expr(masked) else cute.ceil_div(length, n)
+                else:
+                    lo = length // n if c.const_expr(masked) else 0
+                    hi = cute.ceil_div(length, n) if c.const_expr(masked) else length // n
                 for block in range(lo, hi):
-                    start = block * n
+                    start = first - block * n if c.const_expr(reverse) else block * n
                     cute.arch.cp_async_wait_group(0)
                     cute.arch.sync_threads()
                     if c.const_expr(stagger):
                         dk, dv = ks, vs
-                        prefetch(v, sv, tid, target, head, t, pages, page_base, length, start)
+                        prefetch(v, sv, tid, target, head, prefix, pages, page_base, length, start)
                     else:
                         offset = (block % 2) * n * 64
                         dk = cute.make_tensor((sk.iterator + offset).align(128), ks.layout)
@@ -162,7 +201,7 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
                                 tid,
                                 target,
                                 head,
-                                t,
+                                prefix,
                                 pages,
                                 page_base,
                                 length,
@@ -176,9 +215,11 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
                     if c.const_expr(stagger):
                         cute.arch.cp_async_wait_group(0)
                         cute.arch.sync_threads()
-                        if start + n < length:
+                        more = start > 0 if c.const_expr(reverse) else start + n < length
+                        if more:
+                            nxt = start - n if c.const_expr(reverse) else start + n
                             prefetch(
-                                k, sk, tid, target, head, t, pages, page_base, length, start + n
+                                k, sk, tid, target, head, prefix, pages, page_base, length, nxt
                             )
                     for r in c.range_constexpr(2):
                         values = cute.make_rmem_tensor((n // 4,), c.Float32)
@@ -200,22 +241,31 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
                             else:
                                 best = cute.arch.fmax(best, cute.arch.fmax(a, b))
                         best = cute.arch.warp_reduction_max(best, threads_in_group=4)
-                        rescale = cute.math.exp2(
-                            (mx[r] - best) * 0.18033688011112042, fastmath=True
-                        )
+                        gap = (mx[r] - best) * _SCALE
+                        if c.const_expr(reverse and masked):
+                            rescale = c.Float32(0.0)
+                        elif c.const_expr(reverse):
+                            # As in FA4, keep the old scale until probabilities
+                            # would grow by more than 2**8 before conversion.
+                            best = best if gap < -8.0 else mx[r]
+                            rescale = (
+                                cute.math.exp2(gap, fastmath=True) if gap < -8.0 else c.Float32(1.0)
+                            )
+                        else:
+                            rescale = cute.math.exp2(gap, fastmath=True)
                         mx[r] = best
+                        bias = _softmax_bias(values, best)
                         sums = cute.make_rmem_tensor((n // 4,), c.Float32)
                         for j in c.range_constexpr(n // 8):
                             for i in c.range_constexpr(2):
-                                p = cute.math.exp2(
-                                    values[j * 2 + i] * 0.18033688011112042
-                                    - best * 0.18033688011112042,
-                                    fastmath=True,
-                                )
+                                p = cute.math.exp2(values[j * 2 + i] * _SCALE + bias, fastmath=True)
                                 probs[i + r * 2 + (j % 2) * 4, 0, j // 2] = dtype(p)
                                 sums[j * 2 + i] = p
-                        partial = sums.load().reduce(cute.ReductionOp.ADD, c.Float32(0.0), 0)
-                        denom[r] = denom[r] * rescale + partial
+                        if c.const_expr(reverse):
+                            denom[r] = sum128(sums, denom[r] * rescale, pair)
+                        else:
+                            partial = sums.load().reduce(cute.ReductionOp.ADD, c.Float32(0.0), 0)
+                            denom[r] = denom[r] * rescale + partial
                         for j in c.range_constexpr(8):
                             for i in c.range_constexpr(2):
                                 acc[i + 2 * r, 0, j] *= rescale
@@ -228,8 +278,12 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
                         acc.store(acc.load() + pv.load().to(c.Float32))
             out = cute.make_rmem_tensor_like(acc, dtype)
             for r in c.range_constexpr(2):
-                total = cute.arch.warp_reduction_sum(denom[r], threads_in_group=4)
-                inv = cute.arch.rcp_approx(cute.arch.fmax(total, 1.0))
+                total = denom[r]
+                if c.const_expr(not reverse):
+                    total = cute.arch.fmax(
+                        cute.arch.warp_reduction_sum(total, threads_in_group=4), 1.0
+                    )
+                inv = cute.arch.rcp_approx(total)
                 for j in c.range_constexpr(8):
                     for i in c.range_constexpr(2):
                         out[i + 2 * r, 0, j] = dtype(acc[i + 2 * r, 0, j] * inv)
@@ -247,13 +301,14 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
                 r = j * 4 + lane // 8
                 row = base + r
                 if row < t:
-                    dst = (target + row) * 160 + head * 8 + lane % 8
-                    src = (target + row) * gate_stride + (gate_stride - 160) + head * 8 + lane % 8
+                    dst = (target + row) * 160 + col
                     off = warp * 128 + r * 8 + ((lane % 8) ^ (r % 8))
                     vec_out = cute.make_rmem_tensor((8,), dtype)
-                    gate_vec = cute.make_rmem_tensor((8,), dtype)
+                    gate_vec = gates[None, j]
                     cute.autovec_copy(cute.local_tile(scratch, (8,), (off,)), vec_out)
-                    cute.autovec_copy(cute.local_tile(gate, (8,), (src,)), gate_vec)
+                    if c.const_expr(not reverse):
+                        src = cute.local_tile(gate, (1, 8), (target + row, col))
+                        cute.autovec_copy(src[0, None], gate_vec)
                     for i in c.range_constexpr(8):
                         g = c.Float32(gate_vec[i])
                         vec_out[i] = vec_out[i] * dtype(
@@ -286,8 +341,13 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
 
 
 @cache
-def compiled(device, torch_dtype, warps, n, fp16_accum, gate_width, kv_bits):
+def compiled(device, torch_dtype, warps, n, fp16_accum, q_stride, gate_stride, kv_bits, sum128):
     dtype = element_type(torch_dtype)
+
+    def rows(stride):
+        return cute.runtime.make_fake_tensor(
+            dtype, (cute.sym_int(), 1280), stride=(stride, 1), assumed_align=16
+        )
 
     def fake(dtype=dtype, *, bits=32, align=16):
         return cute.runtime.make_fake_compact_tensor(
@@ -303,36 +363,37 @@ def compiled(device, torch_dtype, warps, n, fp16_accum, gate_width, kv_bits):
                 dtype,
                 torch.cuda.get_device_capability(device)[0],
                 fp16_accum,
-                gate_width,
                 kv_bits,
+                sum128,
             ),
-            fake(),
+            rows(q_stride),
             fake(bits=kv_bits),
             fake(bits=kv_bits),
             fake(c.Int32, align=4),
             fake(c.Int32, align=4),
             fake(c.Int32, align=4),
-            fake(),
+            rows(gate_stride),
             fake(),
             c.Int32(0),
             c.Int32(0),
             c.Int32(0),
             stream,
-            options="--enable-tvm-ffi",
+            options="--enable-tvm-ffi --divmod-semantics=legacy",
         )
 
 
-def paged(q, layout, layer, x, y, *, n=32, fp16_accum=True):
+def paged(q, layout, layer, gate, y, *, n=32, fp16_accum=True, sum128=None):
     k, v = layout.keys, layout.values
     kv_bits = 64 if max(k.numel(), v.numel()) >= 2**31 else 32
-    compiled(x.device, x.dtype, 4, n, fp16_accum, x.size(-1), kv_bits)(
-        q.view(-1),
+    q, gate = q.view(-1, 1280), gate.view(-1, 1280)
+    compiled(q.device, q.dtype, 4, n, fp16_accum, q.stride(0), gate.stride(0), kv_bits, sum128)(
+        q,
         k.view(-1),
         v.view(-1),
         layout.pages[layer].view(-1),
         layout.counts,
         layout.cu_q,
-        x.view(-1),
+        gate,
         y.view(-1),
         len(layout.counts),
         layout.max_q,

@@ -6,8 +6,8 @@ import cutlass as c
 import cutlass.cute as cute
 import torch
 
-from ..workspace import empty_activation
-from . import element_type
+from ...workspace import empty_activation
+from .. import element_type
 
 
 @cute.jit
@@ -35,6 +35,16 @@ def reciprocal(v):
 
 def fake(dtype, align=16, *, bits=32):
     return cute.runtime.make_fake_compact_tensor(dtype, (cute.sym_int(bits),), assumed_align=align)
+
+
+@cute.jit
+def _rotate(a, cs, sn):
+    out = cute.make_rmem_tensor((8,), c.Float32)
+    for j in c.range_constexpr(4):
+        even, odd = a[2 * j], a[2 * j + 1]
+        out[2 * j] = cute.math.fma(even, cs[j], -odd * sn[j])
+        out[2 * j + 1] = cute.math.fma(odd, cs[j], even * sn[j])
+    return out.load()
 
 
 def build_qk(threads):

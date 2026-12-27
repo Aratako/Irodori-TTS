@@ -51,17 +51,14 @@ class TorchOps:
         return final_norm(norm, residual, update, gate)
 
     def attention(self, i, attn, h, qkvg):
-        from .kernels.triton.norm import gated_product, norm_rope
+        from .kernels.triton.shared.norm import gated_product, norm_rope
 
-        shape = (*h.shape[:2], attn.heads, attn.head_dim)
         if self.paged:
-            from .kernels.f16_dispatcher import packed_qkvg, paged_attention
+            from .kernels.f16_dispatcher import projected_attention
 
-            q, gating = packed_qkvg(
-                h, qkvg, attn, self.cos, self.sin, self.layout.keys, self.layout.values
-            )
-            y = paged_attention(q.view(shape)[0], self.layout, i, gating)
-            return attn.wo(y.reshape_as(h))
+            y = projected_attention(h, qkvg, attn, self.cos, self.sin, self.layout, i)
+            return attn.wo(y)
+        shape = (*h.shape[:2], attn.heads, attn.head_dim)
         if qkvg is not None:
             q, k, v, gating = F.linear(h, qkvg).chunk(4, dim=-1)
         else:
@@ -96,7 +93,8 @@ def supports_fused_f16(model):
         and model.cfg.model_dim == 1280
         and model.cfg.num_heads == 20
         and all(block.attention.head_dim == 64 for block in model.blocks)
-        and not prefer_flash_attention(model.device)
+        # Packed weights need MXOps even when dense layers use paged attention.
+        and (hasattr(model, "mx_attention_precision") or not prefer_flash_attention(model.device))
     )
 
 
@@ -113,7 +111,7 @@ class FusedOps:
 
     @staticmethod
     def normalize(residual, modulation, eps, update, gate, projection):
-        from .kernels.triton.norm import norm
+        from .kernels.triton.shared.norm import norm
 
         if update is None:
             return norm(residual, modulation, eps, mod=True)
@@ -121,7 +119,7 @@ class FusedOps:
 
     @staticmethod
     def final_norm(layer, residual, update, gate):
-        from .kernels.triton.norm import norm
+        from .kernels.triton.shared.norm import norm
 
         return norm(update, layer.weight, layer.eps, residual=residual, gate=gate)
 

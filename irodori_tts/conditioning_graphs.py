@@ -10,9 +10,9 @@ from .kernels.f16_dispatcher import (
     latent_attention,
     project,
 )
-from .kernels.triton import duration
-from .kernels.triton.attention import pack_key_mask, phase
-from .kernels.triton.norm import gated_product, norm
+from .kernels.triton.shared import duration
+from .kernels.triton.shared.attention import pack_key_mask, phase
+from .kernels.triton.shared.norm import gated_product, norm
 from .packed_weights import join_projections
 
 

@@ -2,7 +2,14 @@
 
 from collections import Counter, defaultdict
 
-from . import HOPPER_GLU_LIMITS, HOPPER_LONG_PAGED
+from . import (
+    HOPPER_GLU_LIMITS,
+    HOPPER_LONG_PAGED,
+    SM10X_CLUSTER_TILE,
+    SM10X_SINGLE_LIMITS,
+    SM10X_SINGLE_TILES,
+    SM10X_WIDE_MIN,
+)
 from .profile import _validate
 
 # Keep the weight geometry, arithmetic mode and layout in separate groups.
@@ -59,14 +66,8 @@ def _intervals(axis, when, points):
     return _ranges((axis,), when, winners)
 
 
-def _hopper_ranges(op, rules):
-    if op == "swiglu":
-        # An adjacent bracket's only tile may not even be a candidate here.
-        axes, limits = ("m",), HOPPER_GLU_LIMITS
-    else:
-        # Preserve batch and gate layout. Within each query bucket, pick the
-        # closest key capacity, then packed capacity, not a majority tile.
-        axes, limits = ("time", "length", "tokens"), (HOPPER_LONG_PAGED - 1,)
+def _bounded_ranges(rules, axes, limits):
+    # Never interpolate across a boundary where the eligible tiles change.
     cutoffs = (*limits, None)
     groups = defaultdict(dict)
     for rule in rules:
@@ -86,7 +87,7 @@ def _hopper_ranges(op, rules):
         yield from _ranges(axes, dict(key), points, low, upper)
 
 
-def _fallbacks(op, when):
+def _fallbacks(op, when, sm10x):
     # Determinism and optional packages can restrict the available backends.
     if op == "gemm":
         if when["fp16_accum"]:
@@ -100,19 +101,39 @@ def _fallbacks(op, when):
     elif op in ("qk", "snake"):
         yield "triton", ()
     elif op == "mxfp8":
-        yield "cutedsl", (64,)
+        yield "cutedsl", (3,) if sm10x else (64,)
     elif op == "mx_swiglu":
         yield "triton", ()
     elif op in _ATTENTION:
         yield "triton", (64, 4, 3)
 
 
-def _generalize(op, rules, *, hopper=False):
+def _generalize(op, rules, *, hopper=False, sm10x=False):
     if op not in _AXIS:
         return rules
-    if hopper and op in ("swiglu", "paged_attention"):
-        # Native launches don't compete with the portable kernel families.
-        return list(_hopper_ranges(op, rules))
+    if hopper and op == "swiglu":
+        return list(_bounded_ranges(rules, ("m",), HOPPER_GLU_LIMITS))
+    if hopper and op == "paged_attention":
+        # Preserve batch and gate layout. Within each query bucket, pick the
+        # closest key capacity, then packed capacity, not a majority tile.
+        axes = ("time", "length", "tokens")
+        return list(_bounded_ranges(rules, axes, (HOPPER_LONG_PAGED - 1,)))
+    if sm10x and op in SM10X_SINGLE_LIMITS:
+        limits = SM10X_SINGLE_LIMITS[op]
+        output = list(_bounded_ranges(rules, ("m",), (*limits, SM10X_WIDE_MIN - 1)))
+        # Single-candidate launches bypass timing. Cover them and any brackets
+        # omitted by a partial sweep without offering a non-native GEMM.
+        modes = dict.fromkeys((r["when"]["dtype"], r["when"]["fp16_accum"]) for r in rules)
+        for dtype, half in modes:
+            when = {"dtype": dtype, "fp16_accum": half}
+            for bounds, tile in (
+                ([None, limits[0]], SM10X_SINGLE_TILES[0]),
+                ([limits[0] + 1, None], SM10X_CLUSTER_TILE),
+            ):
+                fallback = _rule({**when, "m": bounds}, ("sm10x_cute", tile))
+                if fallback not in output:
+                    output.append(fallback)
+        return output
     axis = _AXIS[op]
     groups = defaultdict(lambda: defaultdict(Counter))
     batches = defaultdict(lambda: defaultdict(Counter))
@@ -160,7 +181,7 @@ def _generalize(op, rules, *, hopper=False):
             output.append(_rule(when, ("cutedsl", (32,))))
         if hopper and op == "snake":
             continue
-        for choice in _fallbacks(op, when):
+        for choice in _fallbacks(op, when, sm10x):
             fallback = _rule(when, choice)
             if fallback not in output:
                 output.append(fallback)
@@ -189,11 +210,13 @@ def _gemms(rules):
 
 def generalize(profile):
     """Build ranges from an exact export without changing the measurements."""
-    hopper = tuple(profile["device"]["sm"]) == (9, 0)
+    sm = tuple(profile["device"]["sm"])
     return {
         **profile,
         "rules": {
-            op: _gemms(rules) if op == "gemm" else _generalize(op, rules, hopper=hopper)
+            op: _gemms(rules)
+            if op == "gemm"
+            else _generalize(op, rules, hopper=sm == (9, 0), sm10x=sm[0] == 10)
             for op, rules in profile["rules"].items()
         },
     }

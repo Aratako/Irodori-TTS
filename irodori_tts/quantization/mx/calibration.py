@@ -126,7 +126,7 @@ def prepare_decoder(decoder, checkpoint, path=None):
 
 def pack_conv(layer):
     """Pack one residual convolution and retain its FP16 window mean projection."""
-    from irodori_tts.kernels.triton.sm12x.mx_decoder import WINDOW
+    from irodori_tts.kernels.mx_layout import WINDOW
 
     c, _, _, taps = layer.weight.shape
     if c not in WINDOW or taps not in (1, 7) or layer.weight.shape[1:3] != (c, 1):
@@ -152,7 +152,7 @@ def pack_conv(layer):
 @torch.no_grad()
 def pack_projections(model, checkpoint, path=None):
     result = []
-    from irodori_tts.kernels.triton.sm12x.mxfp8 import pack
+    from irodori_tts.kernels.triton.blackwell.mxfp8 import pack
 
     scales = load_scales(path or artifact("model", "mxfp8"), checkpoint)
     for i, block in enumerate(model.blocks):

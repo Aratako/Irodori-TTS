@@ -38,8 +38,8 @@ import cutlass as c
 from cutlass import cute
 from cutlass.cute.nvgpu import cpasync, warp
 
-from . import element_type
-from .fusions import read, reciprocal, write
+from .. import element_type
+from ..shared.fusions import read, reciprocal, write
 
 
 @cache

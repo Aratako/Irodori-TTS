@@ -27,7 +27,7 @@ _log = logging.getLogger(__name__)
 # Timing separate GEMM and SwiGLU launches can itself tune the GEMM.
 _lock = RLock()
 # Increment when the implementation changes without a change in shape or choices.
-KERNEL_REVISION = 27
+KERNEL_REVISION = 31
 _DTYPES = {torch.float16: "fp16", torch.bfloat16: "bf16", torch.float8_e4m3fn: "mxfp8"}
 
 
@@ -235,7 +235,7 @@ def _choose(device, signature, options, run):
         return selected
     timings = {}
     decoder = signature[0] in ("conv", "upsample", "decoder_residual", "snake") and any(
-        backend in ("cutedsl", "sm90_cute") for backend, _ in options
+        backend in ("cutedsl", "sm90_cute", "sm10x_cute") for backend, _ in options
     )
     for option in options:
         try:

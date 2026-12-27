@@ -35,7 +35,7 @@ import cutlass as c
 from cutlass import cute
 from cutlass.cute.nvgpu import cpasync, warp
 
-from . import element_type
+from .. import element_type
 
 
 @cache

@@ -14,8 +14,8 @@ from irodori_tts.checkpoint import build_model, load_checkpoint, load_tokenizer
 from irodori_tts.codec import DACVAECodec
 from irodori_tts.devices import move_module
 from irodori_tts.kernels.f16_dispatcher import latent_attention, project
-from irodori_tts.kernels.triton.attention import phase
-from irodori_tts.kernels.triton.norm import norm
+from irodori_tts.kernels.triton.shared.attention import phase
+from irodori_tts.kernels.triton.shared.norm import norm
 from irodori_tts.layers import patch_sequence_with_mask
 from irodori_tts.packed_weights import check_header, join_projections, projection_views
 from irodori_tts.tokenizer import encode_strict

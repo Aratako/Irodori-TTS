@@ -529,14 +529,15 @@ checkboxes. The flags only apply when using FP16.
 
 ## MXFP8 inference
 
-Blackwell RTX and RTX PRO GPUs support optimized MXFP8 inference, using the
-weights from [Aratako/Irodori-TTS-v5-Small-MXFP8](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MXFP8)
-for the model, the full codec or both. A few precision-sensitive operations
-will use higher precision to compute. You can also [create these weights yourself](packed_weights.md#mxfp8).
+You can use MXFP8 for the model, the full codec or both. Check the
+[hardware and software requirements](packed_weights.md#mxfp8), then
+[download the v5 Small MXFP8 weights](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MXFP8)
+or [create your own](../irodori_tts/quantization/mx/README.md). Match each precision flag to
+its file. For example, to use the MXFP8 model with an FP16 codec, pass
+`--model-precision mxfp8 --codec-precision fp16`.
 
-Under this mode, `--attention-precision` controls the precision used for attention computation.
-The default value gives a good balance of speed and accuracy on the device.
-
+The default `--attention-precision auto` chooses a precision that balances
+accuracy and performance for your GPU when computing attention.
 
 ## CUDA graphs
 
@@ -545,7 +546,8 @@ with Triton. Low-VRAM mode and TorchAO quantization disable replay.
 Recording a graph adds time to the first request for each input shape.
 Keep the runtime alive to reuse graphs across requests.
 
-Padding can change the predicted duration or voice even with the same seed. To disable
+When comparing seeded results, keep the same batch size, request order and
+clip lengths. Changing the batch or padding can affect the output. To disable
 replay, pass `--no-rf-cuda-graph` for RF or `--no-mf-cuda-graph` for MeanFlow, or
 uncheck **CUDA Graph replay** in Gradio.
 
@@ -557,23 +559,13 @@ replay for the rest of the runtime, even after switching back to the base model.
 
 ## Optimized inference kernels
 
-On supported NVIDIA GPUs, FP16 and BF16 sampling graphs prefer the
-built-in fused kernels. They combine operations such as attention and its output
-gate, reducing the number of times intermediate tensors pass through GPU memory.
-Installing FlashAttention separately is optional. It can help other model
-layouts and encoder paths that use standard attention.
-
-The fused kernels need compiling before use, which can add several seconds to
-the first request.
-
-Datacenter Blackwell (SM100 and SM103) doesn't have fused kernels yet, and
-prefers FlashAttention 4. If the external kernel is unavailable, the runtime
-uses PyTorch attention. The audio encoders retain their standard attention path
-on these devices.
+On supported NVIDIA GPUs, FP16 and BF16 inference uses the available
+optimizations automatically. The first request can take several extra
+seconds. You do not need to install FlashAttention separately.
 
 ### Triton
 
-Triton provides the core CUDA graph kernels, including normalization, rotary
+Triton provides the basic optimized CUDA kernels, including normalization, rotary
 embeddings, gated attention and duration prediction. The full DACVAE codec
 also uses Triton for upsampling and convolutions. On Linux, install the
 `cu128` or `cu132` extra. On Windows x64, use `uv sync --extra cu132` to
@@ -582,36 +574,24 @@ inference to run without graph replay.
 
 ### CuTe DSL
 
-CuTe DSL adds candidates for gated attention, query and key normalization
-with rotary embeddings, fused SwiGLU and the codec's Snake activation.
-On SM90 and newer GPUs it can also fuse the two convolutions in each
-96-channel DACVAE residual block. Hopper also uses CuTe DSL for packed
-sampling, decoder upsampling, dilated and pointwise convolutions and
-the final mono output. On SM12x, FP16 model accumulation enables
-additional projection GEMMs, fused QKVG and TMA-fed SwiGLU.
-The runtime considers these kernels
-automatically when the packages and tensor layout allow it.
+CuTe DSL adds more CUDA kernels, especially those optimized for specific architecture.
+It's strongly recommended to install it for faster generation.
+The runtime considers these kernels automatically when the packages and tensor
+layout allow it.
 To try them, run `uv pip install 'nvidia-cutlass-dsl[cu13]==4.9.0' apache-tvm-ffi`
 after syncing `cu132`.
 
 ### FlashAttention
 
-- **FlashAttention 2** comes with supported PyTorch CUDA builds. Half-precision
-  sampling graphs can use it for variable-length inputs when fused and paged
-  attention are unavailable.
+- **FlashAttention 2** comes with supported PyTorch CUDA builds. On Windows
+  x64, use `cu132`.
 - **FlashAttention 3** is included in both CUDA extras on Linux x86-64.
-  On Ampere, Ada and Hopper, the runtime tests the installed kernel before
-  using it. On Hopper, supported audio and text encoders prefer PyTorch's
-  variable-length attention, with FlashAttention 3 as a fallback. On Windows
-  x64, use PyTorch's built-in FlashAttention 2 with `cu132`.
-- **FlashAttention 4** enables paged sampling and variable-length attention
-  for supported Blackwell layouts. On Linux or Windows x64, run
+- **FlashAttention 4** is optional on Blackwell. On Linux or Windows x64, run
   `uv pip install flash-attn-4==4.0.0b44` after syncing `cu128`, or
   `uv pip install 'flash-attn-4[cu13]==4.0.0b44'` for `cu132`.
 
 Set `IRODORI_ATTENTION_BACKEND=sdpa` before starting the runtime to disable
-external FlashAttention 3 and 4 kernels. The fused DiT kernels and PyTorch's
-built-in attention remain available.
+external FlashAttention 3 and 4 without uninstalling them.
 
 ### Tuning
 
@@ -633,9 +613,8 @@ generate rules for neighboring lengths without loading weights. Add
 `--batch-size 1 4 8` to either sweep to pre-tune for those candidate counts
 in one profile. Use `auto` or `off` when running with an exported profile.
 
-**Deterministic model inference** is enabled by default. It excludes
-atomic split-K reductions from fused DiT projections. To allow these
-potentially faster kernels, clear the checkbox in Gradio or pass
+**Deterministic model inference** is enabled by default. If speed matters
+more than repeatability, clear the checkbox in Gradio or pass
 `--no-model-deterministic`. Repeated runs with the same seed can then
 produce different waveforms.
 

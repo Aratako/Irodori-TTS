@@ -1,6 +1,7 @@
 """CuTe FlashAttention-4 variable-length and paged entry points."""
 
 import sys
+import warnings
 from functools import cache
 
 import torch
@@ -11,6 +12,17 @@ from ..flash import FLASH_DTYPES, disabled, is_blackwell
 @cache
 def load():
     try:
+        import cutlass
+
+        # CuTe enables these by default at import. FA4 and QuACK use retired
+        # names both on import and during lazy JIT. Leave our kernels and
+        # explicit -W / PYTHONWARNINGS policies alone.
+        if not sys.warnoptions and hasattr(cutlass, "DSLDeprecationWarning"):
+            warnings.filterwarnings(
+                "ignore",
+                category=cutlass.DSLDeprecationWarning,
+                module=r"^(?:flash_attn\.cute|quack)(?:\.|$)",
+            )
         if sys.platform == "win32":
             from ._windows import load_varlen
 

@@ -12,6 +12,14 @@ from irodori_tts.duration_predictor import DurationPredictor
 from irodori_tts.duration_units import build_duration_token_layout
 from irodori_tts.layers import half_rotary, masked_mean
 
+requires_sm10x_cute = unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability()[0] == 10
+    and importlib.util.find_spec("cutlass")
+    and importlib.util.find_spec("tvm_ffi"),
+    "requires SM10x and CuTe DSL",
+)
+
 
 class BlasLoaderTests(unittest.TestCase):
     def test_cuda_library_names(self):
@@ -131,7 +139,7 @@ class KernelTests(unittest.TestCase):
 
     @torch.inference_mode()
     def test_guided_step_matches_independent_branches(self):
-        from irodori_tts.kernels.triton.guidance import guided_step
+        from irodori_tts.kernels.triton.shared.guidance import guided_step
 
         # Exercise a non-current input device when a second GPU is available.
         current = (torch.cuda.current_device() + 1) % torch.cuda.device_count()
@@ -151,7 +159,7 @@ class KernelTests(unittest.TestCase):
                 self.assertTrue(torch.equal(actual, expected))
 
     def test_pack_kv_replay_switches_between_strided_sources(self):
-        from irodori_tts.kernels.triton.norm import pack_kv
+        from irodori_tts.kernels.triton.shared.norm import pack_kv
 
         # Frame rows come from joined QKVG. Context rows interleave layers.
         _, k, v, _ = self.rand(1, 7, 4, 20, 64).unbind(2)
@@ -165,7 +173,7 @@ class KernelTests(unittest.TestCase):
             self.assertTrue(torch.equal(actual, expected))
 
     def test_modulation_residual_and_rms(self):
-        from irodori_tts.kernels.triton.norm import norm
+        from irodori_tts.kernels.triton.shared.norm import norm
 
         x = self.rand(2, 35, 1280)
         residual = self.rand(*x.shape)
@@ -210,12 +218,13 @@ class KernelTests(unittest.TestCase):
     )
     def test_hopper_norm_input_contracts(self):
         from irodori_tts.kernels.cutedsl.sm90 import norm
+        from irodori_tts.kernels.cutedsl.sm90_plus.norm import modulated_rms
 
         q = self.rand(2, 1280)
         weight = self.rand(20, 64)
         for warps in (1, 3, 6):
             with self.assertRaisesRegex(ValueError, "num_warps"):
-                norm.modulated_rms(q, None, weight, 1e-6, num_warps=warps)
+                modulated_rms(q, None, weight, 1e-6, num_warps=warps)
 
         layer = SimpleNamespace(weight=weight, eps=1e-6)
         attn = SimpleNamespace(q_norm=layer, k_norm=layer)
@@ -250,9 +259,244 @@ class KernelTests(unittest.TestCase):
         self.assertTrue(torch.equal(values[:2].view_as(v), v))
         self.assertTrue(torch.equal(values[-1], tail))
 
+    @requires_sm10x_cute
+    @torch.inference_mode()
+    def test_sm10x_rms_commits_one_update_and_replays_exactly(self):
+        from irodori_tts.kernels.f16_dispatcher import modulated_rms
+
+        initial = self.rand(1, 129, 1280)
+        shift, scale, gate = self.rand(3, 1280)
+        x = initial.clone()
+        update = self.rand(*x.shape)
+        args = (x, shift, scale, 1e-6, update, gate)
+        graph, y = capture(modulated_rms, args, torch.cuda.Stream())
+        x.copy_(initial)
+        graph.replay()
+        expected = initial + gate * update
+        self.assertTrue(torch.equal(x, expected))
+        ref = F.rms_norm(expected.float(), (1280,), eps=1e-6) * (1 + scale) + shift
+        torch.testing.assert_close(y, ref.to(self.dtype), atol=0.002, rtol=0.002)
+        first = y.clone()
+        x.copy_(initial)
+        graph.replay()
+        self.assertTrue(torch.equal(y, first))
+
+    @requires_sm10x_cute
+    @torch.inference_mode()
+    def test_sm10x_final_norm_rounds_before_cancellation(self):
+        from irodori_tts.kernels.f16_dispatcher import final_norm
+        from irodori_tts.layers import RMSNorm
+
+        residual, update = self.rand(2, 1, 129, 1280)
+        gate = self.rand(1280)
+        layer = RMSNorm(1280).to(residual)
+        layer.weight.copy_(self.rand(1280))
+        args = (layer, residual, update, gate)
+        graph, y = capture(final_norm, args, torch.cuda.Stream())
+        # A contracted multiply-add would leave a nonzero residual here.
+        gate.neg_()
+        residual[:, :1].copy_(-gate * update[:, :1])
+        graph.replay()
+        torch.testing.assert_close(y, layer(residual + gate * update))
+        self.assertEqual(y[:, :1].count_nonzero().item(), 0)
+        first = y.clone()
+        graph.replay()
+        self.assertTrue(torch.equal(first, y))
+
+    @requires_sm10x_cute
+    @torch.inference_mode()
+    def test_sm10x_gated_attention_replays_across_key_tiles(self):
+        self._check_paged_replay((128, 95), 129, ((128, 129), (257, 95), (129, 224)))
+
+    @requires_sm10x_cute
+    @torch.inference_mode()
+    def test_sm10x_empty_keys_and_large_equal_scores(self):
+        from irodori_tts.kernels.cutedsl.sm10x.attention import paged
+
+        # Exercise the warp kernel and both one- and two-group TMEM kernels.
+        magnitude = 7100 if self.dtype == torch.float16 else 50000
+        for width in (128, 384, 1280):
+            q = torch.full((2 * width + 1, 20, 64), magnitude, dtype=self.dtype, device="cuda")
+            k = q[:width].clone()
+            q[:, 1::2].neg_()
+            gate = torch.zeros_like(q)
+            pages = torch.arange(width, device="cuda", dtype=torch.int32).repeat(1, 3, 1)
+            pages[0, 0].fill_(-1)
+            layout = SimpleNamespace(
+                keys=k,
+                values=torch.full_like(k, 2),
+                pages=pages,
+                counts=torch.tensor([0, width, 1], device="cuda", dtype=torch.int32),
+                cu_q=torch.tensor(
+                    [0, width, 2 * width, 2 * width + 1], device="cuda", dtype=torch.int32
+                ),
+                max_q=width,
+            )
+            graph, out = capture(paged, (q, layout, 0, gate), torch.cuda.Stream())
+            graph.replay()
+            self.assertEqual(out[:width].count_nonzero().item(), 0)
+            # Equal scores of either sign give mean(V) * sigmoid(0), even
+            # for a one-key padding sequence sharing page zero.
+            torch.testing.assert_close(out[width:], torch.ones_like(out[width:]))
+            layout.counts[1] = 0
+            graph.replay()
+            self.assertEqual(out[: 2 * width].count_nonzero().item(), 0)
+            torch.testing.assert_close(out[-1], torch.ones_like(out[-1]))
+
+    @requires_sm10x_cute
+    @torch.inference_mode()
+    def test_sm10x_projected_attention_replay(self):
+        from irodori_tts.kernels.f16_dispatcher import projected_attention
+        from irodori_tts.kernels.triton.shared.norm import norm_rope
+        from irodori_tts.velocity_graphs import _PackedFrames
+
+        weight = self.rand(5120, 1280) * 0.02
+        attn = SimpleNamespace(
+            heads=20,
+            head_dim=64,
+            q_norm=SimpleNamespace(weight=self.rand(20, 64), eps=1e-6),
+            k_norm=SimpleNamespace(weight=self.rand(20, 64)),
+        )
+        pos = torch.arange(128, device="cuda")
+        stream = torch.cuda.Stream()
+        # Cover split and colocated projection panels, both with and without
+        # remote K/V exchange between adjacent 128-query tiles.
+        for width, batch in ((128, 1), (128, 2), (128, 7), (256, 1), (256, 3)):
+            tokens = width * batch
+            x = self.rand(1, tokens, 1280)
+            angle = self.rand(1, tokens, 32).float()
+            cos, sin = angle.cos(), angle.sin()
+            frames = torch.arange(width, device="cuda")
+            mask = torch.ones(batch, width, device="cuda", dtype=torch.bool)
+            layout = _PackedFrames(
+                mask, F.pad(mask, (0, 128), value=True), tokens, 1, paged_layers=2
+            )
+            layout.prepare_pages(*self.rand(2, 1, 128, 2, 20, 64))
+            # The joint kernel must never read or materialize frame K/V in the cache.
+            for buf in (layout.keys, layout.values):
+                buf[:tokens].fill_(float("nan"))
+            rk, rv = layout.keys.clone(), layout.values.clone()
+            args = (x, weight, attn, cos, sin, layout, 1)
+            graph, out = capture(projected_attention, args, stream)
+            for lengths, context in (
+                ((width,) * 7, (128, 0, 1, 55, 3, 127, 0)),
+                ((width - 3, 31, 1, 56, 127, 7, 2), (4, 97, 0, 77, 1, 6, 128)),
+                ((7, 0, width - 7, 9, 2, 128, 0), (0, 0, 128, 50, 2, 128, 0)),
+            ):
+                # Change offsets, rotate which condition pages are live, and
+                # cross the 128-key boundary without recapturing the graph.
+                mask = frames < torch.tensor(lengths[:batch], device="cuda")[:, None]
+                selected = (pos * 37 % 128) < torch.tensor(context[:batch], device="cuda")[:, None]
+                fresh = _PackedFrames(
+                    mask, torch.cat((mask, selected), 1), tokens, 1, paged_layers=2
+                )
+                layout.cu_q.copy_(fresh.cu_q)
+                layout.pages.copy_(fresh.pages)
+                layout.counts.copy_(fresh.counts)
+                x.neg_()
+                sin.neg_()
+                graph.replay()
+                first = out.clone()
+                graph.replay()
+                self.assertTrue(torch.equal(first, out))
+                q, k, v, gate = F.linear(x.float(), weight.float()).to(self.dtype).chunk(4, -1)
+                norm_rope(q, k, attn, cos, sin, v, rk, rv)
+                start = 0
+                for i, length in enumerate(lengths[:batch]):
+                    if not length:
+                        continue
+                    stop = start + length
+                    pages = fresh.pages[1, i, : length + context[i]]
+                    query = q[0, start:stop].view(-1, 20, 64).transpose(0, 1).float()
+                    key = rk[pages, 0].transpose(0, 1).float()
+                    value = rv[pages, 0].transpose(0, 1).float()
+                    prob = ((query @ key.transpose(1, 2)) / 8).softmax(-1)
+                    ref = (prob @ value).transpose(0, 1).reshape(length, 1280)
+                    ref *= gate[0, start:stop].float().sigmoid()
+                    err = (out[0, start:stop].float() - ref).norm() / ref.norm()
+                    self.assertLess(err, 0.002 if self.dtype == torch.float16 else 0.015)
+                    start = stop
+                self.assertEqual(out[0, start:].count_nonzero().item(), 0)
+                for buf, ref in ((layout.keys, rk), (layout.values, rv)):
+                    self.assertTrue(buf[:tokens].isnan().all())
+                    self.assertTrue(torch.equal(buf[tokens:], ref[tokens:]))
+            layout.counts[0] = 0
+            graph.replay()
+            self.assertEqual(out[0, :7].count_nonzero().item(), 0)
+            self.assertEqual(out[0, start:].count_nonzero().item(), 0)
+
+    @requires_sm10x_cute
+    @torch.inference_mode()
+    def test_sm10x_paged_attention_wraps_kv_ring(self):
+        # Cross both 2- and 4-stage rings with gathered context pages before
+        # switching to mixed and then contiguous frame tiles. Include MX's
+        # ungated output and a partial last query group.
+        for length in (641, 1281):
+            self._check_paged_replay(
+                (length, 127),
+                777,
+                ((length + 777, 128), (length, 127), (length + 127, 513)),
+                ungated=True,
+            )
+
+    def _check_paged_replay(self, lengths, context, cases, *, ungated=False):
+        from irodori_tts.kernels import fa4
+        from irodori_tts.kernels.f16_dispatcher import paged_attention
+        from irodori_tts.velocity_graphs import _PackedFrames
+
+        # Two unequal rows share context pages, but not their masks. The padded
+        # suffix belongs to a third sequence and must not contribute to either.
+        width = (max(lengths) + 31) // 32 * 32
+        tokens = (sum(lengths) + 63) // 64 * 64
+        mask = torch.arange(width, device="cuda") < torch.tensor(lengths, device="cuda")[:, None]
+        layout = _PackedFrames(
+            mask, F.pad(mask, (0, context), value=True), tokens, 1, paged_layers=2
+        )
+        layout.prepare_pages(*self.rand(2, 1, context, 2, 20, 64))
+        for buf in (layout.keys, layout.values):
+            buf[:tokens, 0].copy_(self.rand(tokens, 20, 64))
+        combined = self.rand(tokens, 5120)
+        # Force a large upwards jump in the running maximum on the final tile.
+        combined[:, :64].fill_(1)
+        layout.keys[:tokens, 0, 0].fill_(2)
+        layout.keys[tokens:, 0, 0].fill_(-2)
+        for joined, gated in ((True, True), (False, True), (False, False)):
+            if not gated and not ungated:
+                continue
+            q, _, _, gate = combined.chunk(4, dim=-1)
+            if not joined:
+                q, gate = q.contiguous(), gate.contiguous()
+            q = q.view(-1, 20, 64)
+            if not gated:
+                gate = None
+            with patch.object(fa4, "load", side_effect=AssertionError("unexpected FA4 probe")):
+                graph, out = capture(paged_attention, (q, layout, 1, gate), torch.cuda.Stream())
+            for counts in cases:
+                layout.counts[:2].copy_(torch.tensor(counts, device="cuda", dtype=torch.int32))
+                if gated:
+                    gate.neg_()
+                graph.replay()
+                first = out.clone()
+                graph.replay()
+                self.assertTrue(torch.equal(first, out))
+                start = 0
+                for i, (length, count) in enumerate(zip(lengths, counts, strict=True)):
+                    rows = slice(start, start + length)
+                    idx = layout.pages[1, i, :count]
+                    ref = F.scaled_dot_product_attention(
+                        q[rows].transpose(0, 1).float(),
+                        layout.keys[idx, 0].transpose(0, 1).float(),
+                        layout.values[idx, 0].transpose(0, 1).float(),
+                    ).transpose(0, 1)
+                    if gated:
+                        ref *= gate[rows].view_as(ref).float().sigmoid()
+                    tol = 0.01 if self.dtype == torch.bfloat16 else 0.002
+                    torch.testing.assert_close(out[rows].float(), ref, atol=tol, rtol=tol)
+                    start += length
+
     def test_gates_and_projection(self):
         from irodori_tts.kernels.f16_dispatcher import half_linear
-        from irodori_tts.kernels.triton.norm import gated_product
+        from irodori_tts.kernels.triton.shared.norm import gated_product
 
         x = self.rand(2, 47, 7360)
         a, b = x.chunk(2, -1)
@@ -271,7 +515,7 @@ class KernelTests(unittest.TestCase):
             self.assertLess((actual - target).norm() / target.norm(), 0.005)
 
     def test_column_first_projection_tails(self):
-        from irodori_tts.kernels.triton.gemm import linear
+        from irodori_tts.kernels.triton.shared.gemm import linear
 
         # Use an asymmetric grid with a partial tile on each axis.
         x = self.rand(3, 67, 128)
@@ -284,8 +528,8 @@ class KernelTests(unittest.TestCase):
     @torch.inference_mode()
     def test_swiglu_joined_weights_and_replay(self):
         from irodori_tts.kernels import f16_dispatcher as f16
-        from irodori_tts.kernels.triton.gemm import linear
-        from irodori_tts.kernels.triton.norm import gated_product
+        from irodori_tts.kernels.triton.shared.gemm import linear
+        from irodori_tts.kernels.triton.shared.norm import gated_product
 
         x = self.rand(3, 47, 1280)
         weight = self.rand(7360, 1280) * 0.02
@@ -401,6 +645,67 @@ class KernelTests(unittest.TestCase):
             torch.testing.assert_close(actual[rows - tail : rows], ref, rtol=0, atol=0)
             self.assertTrue(torch.equal(actual[rows:], prior))
 
+    @requires_sm10x_cute
+    @torch.inference_mode()
+    def test_sm10x_packed_projection_replay(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+        from irodori_tts.kernels.cutedsl.sm10x import projection
+        from irodori_tts.kernels.triton.shared.norm import norm_rope
+
+        stream = torch.cuda.Stream()
+        up = self.rand(7360, 1280) * 0.02
+        weight = self.rand(5120, 1280) * 0.02
+        attn = SimpleNamespace(
+            heads=20,
+            head_dim=64,
+            q_norm=SimpleNamespace(weight=self.rand(20, 64), eps=1e-6),
+            k_norm=SimpleNamespace(weight=self.rand(20, 64)),
+        )
+        # Include partial heads in 192-column Q/K panels, the unaligned
+        # gate/up boundary and persistent clusters with repeated TMEM reuse.
+        for rows in (97, 128, 193, 257, 385, 513, 769, 2305):
+            x = self.rand(1, rows, 1280)
+            angle = self.rand(1, rows, 32).float()
+            keys, values = self.rand(2, rows + 19, 1, 20, 64)
+            rk, rv = keys.clone(), values.clone()
+            glu = f16._sm10x_options(rows, True)
+            qkv = f16._sm10x_options(rows, False)
+            glu_tiles = [tile for backend, tile in glu if backend != "gemm"]
+            qkv_tiles = [tile for backend, tile in qkv if backend != "gemm"]
+            for index in range(max(len(glu_tiles), len(qkv_tiles))):
+                up_tile = glu_tiles[index % len(glu_tiles)]
+                qkv_tile = qkv_tiles[index % len(qkv_tiles)]
+
+                def apply(x, up, weight, up_tile, qkv_tile, angle, attn, keys, values):
+                    y = projection.project(x, up, up_tile)
+                    q, gate = projection.qkvg(
+                        x, weight, qkv_tile, attn, angle.cos(), angle.sin(), keys, values
+                    )
+                    return y, q, gate
+
+                args = (x, up, weight, up_tile, qkv_tile, angle, attn, keys, values)
+                graph, (y, q, gate) = capture(apply, args, stream)
+                x.neg_()
+                up[3680:].neg_()
+                weight[1280:2560].neg_()
+                angle.mul_(2)
+                graph.replay()
+                left, right = F.linear(x.float(), up.float()).to(self.dtype).chunk(2, -1)
+                ref = f16.gated_product(left, right, silu=True)
+                rq, k, v, rg = F.linear(x.float(), weight.float()).to(self.dtype).chunk(4, -1)
+                norm_rope(rq, k, attn, angle.cos(), angle.sin(), v, rk, rv)
+                for got, expected in ((y, ref), (q, rq), (gate, rg), (keys, rk), (values, rv)):
+                    error = (got.float() - expected.float()).norm() / expected.float().norm()
+                    self.assertLess(error, 0.001 if self.dtype == torch.float16 else 0.01)
+                self.assertTrue(torch.equal(keys[rows:], rk[rows:]))
+                self.assertTrue(torch.equal(values[rows:], rv[rows:]))
+                results = (y, q, gate, keys, values)
+                first = [t.clone() for t in results]
+                graph.replay()
+                for actual, previous in zip(results, first, strict=True):
+                    self.assertTrue(torch.equal(actual, previous))
+                del graph, y, q, gate, results, first
+
     def test_swiglu_fallback(self):
         from irodori_tts.kernels import f16_dispatcher as f16
 
@@ -461,6 +766,7 @@ class KernelTests(unittest.TestCase):
             patch.object(autotune, "_choices", {}),
             patch.object(autotune, "_mode", return_value="off"),
             patch.object(autotune, "lookup", return_value=None),
+            patch.object(f16, "sm10x_cute", return_value=False),
             patch.object(f16.blas, "available", return_value=True),
             patch.object(f16.blas, "hgemm") as hgemm,
         ):
@@ -592,7 +898,7 @@ class KernelTests(unittest.TestCase):
             self.assertEqual(y.count_nonzero(), 0)
 
     def test_pack_key_mask_across_blocks(self):
-        from irodori_tts.kernels.triton.attention import pack_key_mask
+        from irodori_tts.kernels.triton.shared.attention import pack_key_mask
 
         mask = torch.ones(4, 67 * 32, dtype=torch.bool, device="cuda")
         mask[1, 31] = False
@@ -605,7 +911,7 @@ class KernelTests(unittest.TestCase):
         self.assertTrue(torch.equal(actual.bool().flatten(1), mask))
 
     def test_chunked_projection_promotes_partial_sums_and_replays(self):
-        from irodori_tts.kernels.triton.gemm import linear
+        from irodori_tts.kernels.triton.shared.gemm import linear
 
         if self.dtype == torch.bfloat16:
             self.skipTest("Partial FP16 sums require FP16 inputs")
@@ -774,7 +1080,7 @@ class KernelTests(unittest.TestCase):
 
     def test_encoder_attention_partial_tiles_and_empty_mask(self):
         from irodori_tts.kernels.f16_dispatcher import encoder_attention
-        from irodori_tts.kernels.triton.attention import pack_key_mask
+        from irodori_tts.kernels.triton.shared.attention import pack_key_mask
 
         for width in (64, 192, 193, 224):
             q, k = self.rand(2, 3, width, 12, 64)
@@ -852,7 +1158,7 @@ class KernelTests(unittest.TestCase):
                 self.assertTrue(torch.equal(dst[3 * 43 :], prior))
 
     def test_qk_rotates_only_the_first_ten_heads(self):
-        from irodori_tts.kernels.triton.norm import qk
+        from irodori_tts.kernels.triton.shared.norm import qk
 
         x = self.rand(2, 37, 5120)
         starts = torch.tensor([0, 533], device="cuda")
@@ -896,7 +1202,7 @@ class KernelTests(unittest.TestCase):
         self.assertEqual(len(capacities), 5)
 
     def test_snake_channels_last(self):
-        from irodori_tts.kernels.triton.codec import snake
+        from irodori_tts.kernels.triton.shared.codec import snake
 
         x = self.rand(2, 96, 351)
         a = self.rand(1, 96, 1)
@@ -908,7 +1214,7 @@ class KernelTests(unittest.TestCase):
         self.assertTrue(torch.equal(snake(x, None, bias, skip), shifted + skip))
 
     def test_snake_small_alpha_and_large_phase(self):
-        from irodori_tts.kernels.triton.codec import snake
+        from irodori_tts.kernels.triton.shared.codec import snake
 
         alpha = torch.tensor(
             [0, 1e-6, -1e-4, 0.125, -0.5, 1, 16, 1024], device="cuda", dtype=self.dtype
@@ -922,7 +1228,7 @@ class KernelTests(unittest.TestCase):
         # The approximation may cross a rounding boundary by one output ULP.
         self.assertTrue((torch.nextafter(rounded, actual) == actual).all())
         if importlib.util.find_spec("cutlass") and importlib.util.find_spec("tvm_ffi"):
-            from irodori_tts.kernels.cutedsl.fusions import snake as cute_snake
+            from irodori_tts.kernels.cutedsl.shared.fusions import snake as cute_snake
 
             h = x.transpose(1, 2).contiguous()
             actual = cute_snake(h, alpha, threads=128).transpose(1, 2)
@@ -959,9 +1265,10 @@ class KernelTests(unittest.TestCase):
             h = f16.decoder_conv(y, w, b1, alpha=alpha, dilation=dilation)
             return y, h, f16.decoder_conv(h, proj, b2, skip=y)
 
-        # Exercise the fallback even on a machine with native SM90 kernels.
+        # Exercise the fallback even when a native decoder is available.
         with (
             patch.object(f16, "_hopper_codec", return_value=False),
+            patch.object(f16, "sm10x_cute", return_value=False),
             patch.object(f16, "dispatch", select),
         ):
             graph, outputs = capture(apply, (x,), torch.cuda.Stream())
@@ -1163,7 +1470,7 @@ class BF16KernelTests(KernelTests):
 )
 class DurationKernelTests(unittest.TestCase):
     def test_frame_totals_near_auto_split_threshold(self):
-        from irodori_tts.kernels.triton.duration import sum_duration
+        from irodori_tts.kernels.triton.shared.duration import sum_duration
 
         expected = torch.tensor([1499, 1500, 1501, 1520], device="cuda")
         mask = torch.ones(4, 100, device="cuda", dtype=torch.bool)
@@ -1185,7 +1492,7 @@ class DurationKernelTests(unittest.TestCase):
         )
 
     def test_packed_layout_matches_flat_tokens(self):
-        from irodori_tts.kernels.triton.duration import layout
+        from irodori_tts.kernels.triton.shared.duration import layout
 
         tables = SimpleNamespace(
             bracket_codes=self.codes,

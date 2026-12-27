@@ -5,8 +5,9 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from ...mx_layout import mx_buffers, smoothing
 from ...tuning.autotune import dispatch
-from .mxfp8 import _mx_buffers, _smoothing, _store_mx
+from .mxfp8 import _store_mx
 
 
 @triton.jit
@@ -456,8 +457,8 @@ def attention(
     if mx_weight is None:
         y, scales, smooth = x.new_empty(shape), None, None
     else:
-        y, scales = _mx_buffers(x, 1280)
-        smooth = _smoothing(mx_weight, 1280)
+        y, scales = mx_buffers(x, 1280)
+        smooth = smoothing(mx_weight, 1280)
 
     def run(config):
         m, warps, stages = config[:3]
@@ -493,12 +494,17 @@ def attention(
             maxnreg=config[3] if len(config) == 4 else None,
         )
 
-    tiles = [(64, 4, 2), (64, 4, 3), (128, 4, 2)]
-    # Long sequences can benefit from an extra resident CTA per SM.
-    if t >= 320:
-        tiles.append((64, 4, 2, 128 if int8 else 160))
-        if not int8:
-            tiles.append((64, 2, 2))
+    # On SM10x a 64-row dot_scaled lowers to a converted dense product.
+    # A full 128 rows allows native tcgen05 block scales for both Q/K and P/V.
+    if torch.cuda.get_device_capability(x.device)[0] == 10:
+        tiles = [(128, 4, 2), (128, 4, 3)]
+    else:
+        tiles = [(64, 4, 2), (64, 4, 3), (128, 4, 2)]
+        # Long sequences can benefit from an extra resident CTA per SM.
+        if t >= 320:
+            tiles.append((64, 4, 2, 128 if int8 else 160))
+            if not int8:
+                tiles.append((64, 2, 2))
     dispatch(
         x,
         ("int8_attention" if int8 else "mx_attention", b, t, length, scales is not None),

@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from . import row_index
+from .. import row_index
 
 
 @triton.jit

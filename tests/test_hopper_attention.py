@@ -163,7 +163,7 @@ class HopperPagedAttentionTests(unittest.TestCase):
     @torch.inference_mode()
     def test_packed_qkvg_replay_updates_only_frame_pages(self):
         from irodori_tts.kernels.cutedsl.sm90 import norm, projection
-        from irodori_tts.kernels.triton.norm import norm_rope
+        from irodori_tts.kernels.triton.shared.norm import norm_rope
         from tests.test_kernels import capture
 
         rng = torch.Generator(device="cuda").manual_seed(71)

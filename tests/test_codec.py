@@ -1,5 +1,6 @@
 """The codec: DACVAE weights and fast-decoder weights load as the same kind of object."""
 
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -98,6 +99,155 @@ class LFMDecoderTests(unittest.TestCase):
         audio = decoder(torch.randn(1, 8, 6, dtype=torch.bfloat16))
         self.assertEqual((audio.dtype, audio.shape), (torch.float32, (1, 1, 24)))
         self.assertTrue(torch.isfinite(audio).all())
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.version.cuda
+    and torch.cuda.get_device_capability()[0] == 10
+    and importlib.util.find_spec("cutlass")
+    and importlib.util.find_spec("tvm_ffi"),
+    "requires SM10x and CuTe DSL",
+)
+class BlackwellCodecTests(unittest.TestCase):
+    @unittest.skipIf(DACVAE is None, "dacvae is not installed")
+    @torch.inference_mode()
+    def test_decoder_stage_replay_with_dense_and_mx_residuals(self):
+        from dacvae.model.dacvae import DecoderBlock
+
+        from irodori_tts.dacvae_f16 import Snake, prepare_codec
+        from irodori_tts.devices import has_mx_cute
+        from tests.test_kernels import capture
+
+        cases = [(torch.float16, False), (torch.bfloat16, False)]
+        if has_mx_cute():
+            cases.append((torch.float16, True))
+        for dtype, mx in cases:
+            with self.subTest(dtype=dtype, mx=mx), torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(31)
+                model = torch.nn.Module()
+                model.decoder = torch.nn.Sequential(
+                    DecoderBlock(384, 192, 8), DecoderBlock(192, 96, 2)
+                )
+                prepare_codec(model)
+                for layer in model.modules():
+                    if isinstance(layer, Snake):
+                        layer.alpha.uniform_(0.1, 2.0)
+                model.to(dtype=dtype)
+                if mx:
+                    # Packed residuals retain dense upsamplers in both stages.
+                    from irodori_tts.kernels.tuning.mx_sweep import MXSweep
+                    from irodori_tts.mx_weights import decoder_layers, load_decoder
+                    from irodori_tts.packed_weights import PREFIX
+
+                    sweep = MXSweep("cpu", dtype, False)
+                    state = {}
+                    for name, layer in decoder_layers(model.decoder):
+                        p = sweep.layer(layer.channels, layer.taps, layer.kwargs["dilation"][1])
+                        key = PREFIX + name + "."
+                        state[key + "smooth"] = p.smooth
+                        state[key + "codes"] = p.mx_data.view(torch.uint8)
+                        state[key + "scales"] = p.mx_scale
+                        state[key + "mean"] = p.mean_weight
+                    load_decoder(model, state)
+                stages = model.decoder.cuda()
+                # Shorter than Hopper's 192-channel cutoff; partial final tiles
+                # in both stages and a silent neighbor after capture.
+                x = torch.randn(2, 257, 384, dtype=dtype).cuda().transpose(1, 2)
+                graph, actual = capture(stages, (x,), torch.cuda.Stream())
+                x[0].neg_()
+                x[1].zero_()
+                original = x.clone()
+                graph.replay()
+                first = actual.clone()
+                graph.replay()
+                self.assertTrue(torch.equal(first, actual))
+                self.assertTrue(torch.equal(x, original))
+
+                expected = original
+                for stage in stages:
+                    for index in (0, 1, 4, 5, 8):
+                        expected = stage.block[index](expected)
+                tol = 2 * torch.finfo(dtype).eps
+                torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
+                del graph, actual
+
+    @torch.inference_mode()
+    def test_decoder_halo_and_residual_graph_replay(self):
+        from irodori_tts.kernels.cutedsl.sm10x.codec import conv
+
+        rng = torch.Generator(device="cuda").manual_seed(91)
+        cases = (
+            (384, 3, torch.float16),
+            (192, 9, torch.float16),
+            (192, 3, torch.bfloat16),
+            (96, 1, torch.bfloat16),
+        )
+        for c, d, dtype in cases:
+            with self.subTest(channels=c, dilation=d, dtype=dtype):
+                opts = {"device": "cuda", "dtype": dtype, "generator": rng}
+                x = torch.randn(2, 257, c, **opts).transpose(1, 2)
+                w = torch.randn(c, 1, 7, c, **opts).permute(0, 3, 1, 2) * 0.01
+                bias = torch.randn(c, **opts) * 0.1
+                alpha = torch.rand(c, **opts) + 0.5
+                tile = (256, 96, 96) if c == 96 else (256, 192, 64)
+                y = torch.empty_like(x.transpose(1, 2))
+                args = (x, w, bias, alpha, d, y, tile)
+                if c != 384:
+                    proj = torch.randn(c, c, 1, 1, **opts) * 0.03
+                    pbias = torch.randn(c, **opts) * 0.1
+                    shortcut = torch.randn(2, 257, c, **opts).transpose(1, 2)
+                    skip = shortcut.clone()
+                    post = torch.rand(c, **opts) + 0.5 if d != 9 else None
+                    args += (proj, pbias, skip, post)
+
+                graph = torch.cuda.CUDAGraph()
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    conv(*args)
+                    with torch.cuda.graph(graph, stream=stream):
+                        conv(*args)
+                torch.cuda.current_stream().wait_stream(stream)
+
+                # A single valid sample in the final cluster and a silent
+                # neighbouring clip expose leaks through either halo edge.
+                x[1].zero_()
+                for iteration in range(2):
+                    if c != 384:
+                        skip.copy_(shortcut)
+                    y.fill_(torch.nan)
+                    graph.replay()
+                    if iteration == 0:
+                        first = y.clone()
+                    else:
+                        self.assertTrue(torch.equal(first, y))
+
+                h = torch.nn.functional.conv2d(
+                    x.unsqueeze(2), w, padding=(0, 3 * d), dilation=(1, d)
+                ).squeeze(2)
+                v = (h + bias[:, None]).float()
+                a = alpha[:, None].float()
+                ref = (v + (a * v).sin().square() / a).to(dtype)
+                tol = 2 * torch.finfo(dtype).eps
+                if c == 384:
+                    torch.testing.assert_close(y.transpose(1, 2), ref, rtol=tol, atol=tol)
+                    # Two output panels read different halves of the shortcut.
+                    proj = torch.randn(c, c, 1, 1, **opts) * 0.03
+                    skip = torch.randn(2, 257, c, **opts).transpose(1, 2)
+                    conv(x, proj, bias, None, 1, y, tile, skip=skip)
+                    h = torch.nn.functional.conv2d(x.unsqueeze(2), proj).squeeze(2)
+                    ref = h + bias[:, None] + skip
+                else:
+                    h = torch.nn.functional.conv2d(ref.unsqueeze(2), proj).squeeze(2)
+                    ref = h + pbias[:, None] + shortcut
+                    if post is not None:
+                        torch.testing.assert_close(skip, ref, rtol=tol, atol=tol)
+                        v, a = ref.float(), post[:, None].float()
+                        ref = (v + (a * v).sin().square() / a).to(dtype)
+                    else:
+                        self.assertTrue(torch.equal(shortcut, skip))
+                torch.testing.assert_close(y.transpose(1, 2), ref, rtol=tol, atol=tol)
 
 
 @unittest.skipIf(DACVAE is None, "dacvae is not installed")

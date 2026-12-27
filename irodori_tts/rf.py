@@ -16,7 +16,7 @@ import torch
 
 from .conditions import CONDITION_NAMES, Conditions
 from .guidance import CfgGuidance
-from .kernels.flash import is_hopper
+from .kernels.flash import prefer_flash_attention
 from .model import ContextKV, TextToLatentRFDiT
 from .speaker_inversion import SPEAKER_INVERSION_UNCOND_MODES
 from .velocity_graphs import VelocityGraphs
@@ -433,12 +433,12 @@ def sample_euler_rf_cfg(
     fuse_step = (
         reuse
         and independent
-        and (velocity_graphs.fused or (velocity_graphs.paged and is_hopper(device)))
+        and (velocity_graphs.fused or (velocity_graphs.paged and prefer_flash_attention(device)))
         and tag_rows is None
         and (rescale_k is None or rescale_sigma is None)
     )
     if fuse_step:
-        from .kernels.triton.guidance import guided_step
+        from .kernels.triton.shared.guidance import guided_step
 
         # TorchOps multiplies by a zero-dimensional time tensor, rounding the
         # step to the activation dtype. FusedOps uses the full FP32 scalar.

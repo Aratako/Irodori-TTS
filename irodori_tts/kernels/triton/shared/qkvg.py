@@ -5,26 +5,7 @@ import triton.language as tl
 
 
 @triton.jit
-def _project(
-    X,
-    W,
-    Q,
-    Keys,
-    Values,
-    Gate,
-    WQ,
-    WK,
-    Positions,
-    M,
-    EPS: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    HALF: tl.constexpr,
-    TMA: tl.constexpr,
-    GROUP: tl.constexpr,
-    ORDER: tl.constexpr,
-):
+def _tile(M, BM: tl.constexpr, BN: tl.constexpr, GROUP: tl.constexpr, ORDER: tl.constexpr):
     pid = tl.program_id(0)
     NT: tl.constexpr = 5120 // BN
     rows = tl.cdiv(M, BM)
@@ -35,19 +16,27 @@ def _project(
     if ORDER == 1:
         tile = tile % 4 * (1280 // BN) + tile // 4
     j = tile * BN
-    r = i + tl.arange(0, BM)
-    col = j + tl.arange(0, BN)
-    DT: tl.constexpr = tl.float16 if HALF else tl.float32
-    acc = tl.full((BM, BN), 0, DT)
-    for p in range(0, 1280, BK):
-        if TMA:
-            a = X.load([i, p])
-            w = W.load([j, p])
-        else:
-            k = p + tl.arange(0, BK)
-            a = tl.load(X + r[:, None] * 1280 + k[None, :], r[:, None] < M, 0.0)
-            w = tl.load(W + col[:, None] * 1280 + k[None, :])
-        acc = tl.dot(a, tl.trans(w), acc, out_dtype=DT)
+    return i, j
+
+
+@triton.jit
+def _store(
+    acc,
+    Q,
+    Keys,
+    Values,
+    Gate,
+    WQ,
+    WK,
+    Positions,
+    r,
+    j,
+    col,
+    M,
+    EPS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
     raw = acc.to(Q.dtype.element_ty)
     dest = r * 1280
     if j < 2560:
@@ -76,19 +65,46 @@ def _project(
             tl.store(Gate + r[:, None] * 1280 + (col[None, :] - 3840), raw, r[:, None] < M)
 
 
-def project(x, w, attn, positions, kv, tile, *, fp16_accum, tma):
+@triton.jit
+def _project(
+    X,
+    W,
+    Q,
+    Keys,
+    Values,
+    Gate,
+    WQ,
+    WK,
+    Positions,
+    M,
+    EPS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    HALF: tl.constexpr,
+    GROUP: tl.constexpr,
+    ORDER: tl.constexpr,
+):
+    i, j = _tile(M, BM, BN, GROUP, ORDER)
+    r = i + tl.arange(0, BM)
+    col = j + tl.arange(0, BN)
+    DT: tl.constexpr = tl.float16 if HALF else tl.float32
+    acc = tl.full((BM, BN), 0, DT)
+    for p in range(0, 1280, BK):
+        k = p + tl.arange(0, BK)
+        a = tl.load(X + r[:, None] * 1280 + k[None, :], r[:, None] < M, 0.0)
+        w = tl.load(W + col[:, None] * 1280 + k[None, :])
+        acc = tl.dot(a, tl.trans(w), acc, out_dtype=DT)
+    _store(acc, Q, Keys, Values, Gate, WQ, WK, Positions, r, j, col, M, EPS, BM, BN)
+
+
+def _launch(kernel, x, operands, attn, positions, kv, tile, fp16_accum):
     b, t, _ = x.shape
     bm, bn, bk, stages, group, order = tile
-    a, weight = x, w
-    if tma:
-        from .sm12x import descriptors
-
-        a, weight = descriptors.qkvg(x, w, bm, bn, bk)
     q = x.new_empty(b, t, 20, 64)
     gate = x.new_empty(b, t, 1280)
-    _project[(triton.cdiv(b * t, bm) * (5120 // bn),)](
-        a,
-        weight,
+    kernel[(triton.cdiv(b * t, bm) * (5120 // bn),)](
+        *operands,
         q,
         *kv,
         gate,
@@ -101,10 +117,13 @@ def project(x, w, attn, positions, kv, tile, *, fp16_accum, tma):
         bn,
         bk,
         fp16_accum,
-        tma,
         group,
         order,
         num_warps=4,
         num_stages=stages,
     )
     return q, gate
+
+
+def project(x, w, attn, positions, kv, tile, *, fp16_accum):
+    return _launch(_project, x, (x, w), attn, positions, kv, tile, fp16_accum)

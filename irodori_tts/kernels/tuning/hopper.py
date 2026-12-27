@@ -19,8 +19,8 @@ from ..cutedsl.sm90 import codec as sm90_codec
 from ..cutedsl.sm90.projection import project
 from ..f16_dispatcher import _PAGED_OPTIONS, _hopper_glu_tiles
 from ..flash import is_hopper
-from ..triton import codec
-from ..triton.norm import gated_product
+from ..triton.shared import codec
+from ..triton.shared.norm import gated_product
 from .autotune import ProjectionTrial, _measure
 
 

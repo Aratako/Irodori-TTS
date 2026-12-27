@@ -746,12 +746,15 @@ class RuntimeTests(unittest.TestCase):
             torch.testing.assert_close(result.audio, expected.audio, atol=1e-5, rtol=1e-5)
 
     @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0),
-        "requires Hopper",
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (9, 10),
+        "requires Hopper or datacenter Blackwell",
     )
     @torch.inference_mode()
     def test_dacvae_replay_isolates_padded_rows_and_refreshes_inputs(self):
-        for precision, dtype in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
+        precisions = [("fp16", torch.float16), ("bf16", torch.bfloat16)]
+        if torch.cuda.get_device_capability()[0] == 10:
+            precisions.append(("mxfp8", torch.float16))
+        for precision, dtype in precisions:
             with self.subTest(precision=precision):
                 self._check_dacvae_replay(precision, dtype)
 
@@ -767,7 +770,8 @@ class RuntimeTests(unittest.TestCase):
         ).to("cuda", dtype)
         runtime.codec.model.decoder = decoder
         runtime.codec.decode_latent = lambda z: decoder(z.transpose(1, 2))
-        lengths = [60, 27, 60, 27, 60]
+        # Blackwell groups consecutive equal-length clips; Hopper replays single rows.
+        lengths = [60, 60, 27, 60, 60, 27, 60, 60]
         clips = torch.randn(len(lengths), max(lengths), 4, device="cuda", dtype=dtype)
 
         def decode(x, enabled):
