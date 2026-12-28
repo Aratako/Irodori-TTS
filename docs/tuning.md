@@ -59,8 +59,10 @@ Use `../tuning/quick` or `../tuning/batched` for the other examples. The runtime
 reads only this directory. Keep one profile per GPU name, compute capability
 and multiprocessor count. Unset `IRODORI_TUNING_DIR` to use the bundled profiles.
 
-If the loader warns that a profile is outdated, it skips that file.
-[Run a new sweep](#adding-a-gpu-profile), replace the file and restart inference.
+The loader warns and skips profiles with a missing or outdated
+`environment.revision`. If you used an older example without an `environment`
+block, [run a new sweep](#adding-a-gpu-profile) and reapply any custom rules
+to the export.
 
 | `IRODORI_AUTOTUNE` | What happens when a request arrives |
 | --- | --- |
@@ -165,13 +167,14 @@ results vary between runs.
 
 ### Rule format
 
-Keep the device and environment from your export. This example uses a
-fictional GPU.
+Keep the `device` and `environment` blocks from your export. Both are required.
+This example uses a fictional GPU and shows only the required environment field.
 
 ```json
 {
   "schema": 1,
   "device": {"name": "Example GPU", "sm": [12, 0], "multiprocessors": 64},
+  "environment": {"revision": 20},
   "rules": {
     "paged_attention": [
       {"when": {"dtype": "fp16", "time": [512, null]}, "backend": "cutedsl", "param": [64]},

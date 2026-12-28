@@ -5,6 +5,7 @@ import json
 import os
 import unittest
 from contextlib import contextmanager, nullcontext
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ TRITON = ("triton", (64, 4, 3))
 CUTE32 = ("cutedsl", (32,))
 CUTE64 = ("cutedsl", (64,))
 DESKTOP = profile.Device("GeForce RTX 5080", (12, 0), 84)
+ENVIRONMENT = {"revision": profile.MIN_PROFILE_REVISION}
 
 
 class ProfileTests(unittest.TestCase):
@@ -44,7 +46,7 @@ class ProfileTests(unittest.TestCase):
     def generated_profile(self, entries):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "example.json"
-            doc = generalize(profile.document(DESKTOP, {}, entries))
+            doc = generalize(profile.document(DESKTOP, ENVIRONMENT, entries))
             path.write_text(json.dumps(doc))
             profiles = profile.registry(path.parent)
         with (
@@ -221,6 +223,22 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile.lookup(0, sig, (TRITON, CUTE32)), CUTE32)
             self.assertEqual(profile.lookup(0, sig, (TRITON,)), TRITON)
 
+    def test_unversioned_profile_is_skipped_before_checking_obsolete_rules(self):
+        rule = {"when": {"encoder": False}, "backend": "cutedsl", "param": [64]}
+        doc = {
+            "schema": profile.SCHEMA,
+            "device": asdict(DESKTOP),
+            "rules": {"attention": [rule]},
+        }
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "manual.json"
+            for extra in ({}, {"environment": {}}):
+                path.write_text(json.dumps(doc | extra))
+                with self.subTest(extra=extra), self.assertLogs(profile.__name__) as log:
+                    self.assertEqual(profile.registry(path.parent), {})
+                self.assertIn("missing environment.revision", log.output[0])
+                self.assertIn("--tune quick", log.output[0])
+
     def test_bundled_projection_fallbacks(self):
         for gpu, rules in profile._profiles().items():
             with patch.object(profile, "identify", return_value=gpu):
@@ -263,7 +281,7 @@ class ProfileTests(unittest.TestCase):
                 {"param": None},
                 {"when": {"fp16_accum": 1}},
             ):
-                doc = profile.document(DESKTOP, {}, [(sig, TORCH)])
+                doc = profile.document(DESKTOP, ENVIRONMENT, [(sig, TORCH)])
                 doc["rules"]["gemm"][0].update(change)
                 path.write_text(json.dumps(doc))
                 with (
@@ -275,7 +293,9 @@ class ProfileTests(unittest.TestCase):
     def test_invalid_and_duplicate_profiles(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "a.json"
-            doc = profile.document(DESKTOP, {}, [(("gemm", "fp16", 1, 2, 3, True), CUBLAS)])
+            doc = profile.document(
+                DESKTOP, ENVIRONMENT, [(("gemm", "fp16", 1, 2, 3, True), CUBLAS)]
+            )
             path.write_text(json.dumps(doc))
             (path.parent / "b.json").write_text(json.dumps(doc))
             with self.assertRaisesRegex(ValueError, "Duplicate"):

@@ -61,9 +61,7 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
         mma: cute.TiledMma,
     ):
         tid, _, _ = cute.arch.thread_idx()
-        bid, pid, _ = cute.arch.block_idx()
-        batch = pid // 20
-        head = pid % 20
+        bid, head, batch = cute.arch.block_idx()
         target = cu[batch]
         t = cu[batch + 1] - target
         length = counts[batch]
@@ -281,7 +279,7 @@ def build(warps, n, dtype, major, fp16_accum, gate_width, kv_bits):
         op = cute.nvgpu.warp.MmaF16BF16Op(dtype, accumulator, (16, 8, 16))
         mma = cute.make_tiled_mma(op)
         kernel(q, k, v, pages, counts, cu, gate, y, width, mma).launch(
-            grid=[cute.ceil_div(t, 16 * warps), b * 20, 1], block=[warps * 32, 1, 1], stream=stream
+            grid=[cute.ceil_div(t, 16 * warps), 20, b], block=[warps * 32, 1, 1], stream=stream
         )
 
     return launch

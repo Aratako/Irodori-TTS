@@ -151,18 +151,19 @@ def _stale_export(path, doc):
     if not isinstance(environment, dict):
         raise ValueError("Invalid environment")
     if "revision" not in environment:
-        return False
-    revision = environment["revision"]
-    if type(revision) is not int or revision < 0:
-        raise ValueError("Invalid profile revision")
-    if revision >= MIN_PROFILE_REVISION:
-        return False
+        reason = "missing environment.revision"
+    else:
+        revision = environment["revision"]
+        if type(revision) is not int or revision < 0:
+            raise ValueError("Invalid profile revision")
+        if revision >= MIN_PROFILE_REVISION:
+            return False
+        reason = f"revision {revision}, minimum {MIN_PROFILE_REVISION}"
     logging.getLogger(__name__).warning(
-        "Skipping %s (revision %d, minimum %d). Regenerate this profile with "
+        "Skipping %s (%s). Regenerate this profile with "
         "python -m irodori_tts.kernels.tuning --tune quick --export NEW_FILE.json",
         path,
-        revision,
-        MIN_PROFILE_REVISION,
+        reason,
     )
     return True
 

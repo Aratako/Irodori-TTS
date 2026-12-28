@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from . import row_index
+
 
 @triton.jit
 def _dot32(X, W, rows, cols, start, M, N: tl.constexpr, K: tl.constexpr, acc, ACC: tl.constexpr):
@@ -27,6 +29,7 @@ def _linear(
     CHUNK: tl.constexpr,
     UNROLL: tl.constexpr,
     N_FIRST: tl.constexpr,
+    INDEX: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if N_FIRST:
@@ -35,7 +38,7 @@ def _linear(
         row_tile, col_tile = pid // nt, pid % nt
     else:
         row_tile, col_tile = pid, tl.program_id(1)
-    rows = row_tile * BM + tl.arange(0, BM)
+    rows = row_tile.to(INDEX) * BM + tl.arange(0, BM)
     cols = col_tile * BN + tl.arange(0, BN)
     ACC: tl.constexpr = tl.float16 if FP16_ACCUM else tl.float32
     acc = tl.zeros((BM, BN), ACC)
@@ -82,6 +85,7 @@ def linear(x, weight, tile, *, fp16_accum, n_first=False, chunk_size=0, stages=3
         chunk_size,
         unroll,
         n_first,
+        row_index(mt * bm, max(n, k)),
         num_warps=4,
         num_stages=stages,
     )

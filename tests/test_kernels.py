@@ -494,7 +494,7 @@ class KernelTests(unittest.TestCase):
         v = torch.ones_like(k)
         mask = torch.ones(1, 64, device="cuda", dtype=torch.bool)
         layout = _PackedFrames(mask[:, :32], mask, 32, 1, paged_layers=1)
-        layout.prepare_pages(k[:, 32:, None], v[:, 32:, None])
+        layout.prepare_pages(k[:, 32:, None], v[:, 32:, None], fused=True)
         layout.keys[:32].copy_(k[0, :32, None])
         layout.values[:32].copy_(v[0, :32, None])
         combined = x.new_zeros(1, 32, 5120)
@@ -511,6 +511,30 @@ class KernelTests(unittest.TestCase):
         with patch.object(f16, "dispatch", check_options):
             f16.half_linear(x, w, fp16_accum=False)
             f16.warp_paged_attention(q[0], layout, 0, combined, fp16_accum=False)
+
+    @torch.inference_mode()
+    def test_paged_attention_tail_isolates_nonfinite_values_between_requests(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+        from irodori_tts.velocity_graphs import _PackedFrames
+
+        # One context key leaves a partial tile. Even a zero weight times infinity is NaN.
+        valid = torch.ones(2, 33, device="cuda", dtype=torch.bool)
+        layout = _PackedFrames(valid[:, :32], valid, 64, 2, paged_layers=1)
+        context = torch.ones(2, 1, 1, 20, 64, device="cuda", dtype=self.dtype)
+        layout.prepare_pages(context, context, fused=True)
+        layout.keys.zero_()
+        layout.values.fill_(1)
+        layout.values[0, 0, 0, 0] = float("inf")
+        q = context.new_zeros(64, 20, 64)
+
+        def check_all(x, signature, options, run):
+            for choice in options:
+                with self.subTest(choice=choice):
+                    y = run(choice)
+                    self.assertTrue((y[0, 32:] == 0.5).all().item())
+
+        with patch.object(f16, "dispatch", check_all):
+            f16.warp_paged_attention(q, layout, 0, q.view(1, 64, 1280), fp16_accum=True)
 
     @torch.inference_mode()
     def test_shared_context_matches_expanded_cfg_rows(self):
@@ -530,7 +554,7 @@ class KernelTests(unittest.TestCase):
         valid[2, t:] = False
         tokens = 384
         layout = _PackedFrames(mask, valid, tokens, 2, paged_layers=2, tag_rows=1)
-        layout.prepare_pages(*sources)
+        layout.prepare_pages(*sources, fused=True)
         self.assertEqual(len(layout.keys), tokens + 2 * 3 * width)
         for dst, src in ((layout.keys, k), (layout.values, v)):
             dst[:tokens, 0].copy_(src.flatten(0, 1)[layout.take])

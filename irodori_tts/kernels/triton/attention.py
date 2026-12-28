@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from . import row_index
+
 
 @triton.jit
 def _pack_key_mask(Mask, Packed, length, words, BLOCK: tl.constexpr):
@@ -87,11 +89,11 @@ def _attention(
     ENCODER: tl.constexpr,
     FP16_ACCUM: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
+    INDEX: tl.constexpr,
 ):
     D: tl.constexpr = HEADS * 64
-    pid = tl.program_id(1)
-    batch = pid // HEADS
-    d = pid % HEADS * 64 + tl.arange(0, 64)
+    batch = tl.program_id(2)
+    d = tl.program_id(1) * 64 + tl.arange(0, 64)
     m = tl.program_id(0) * M + tl.arange(0, M)
     if Pages is not None:
         first = tl.load(Cu + batch)
@@ -102,7 +104,8 @@ def _attention(
         L = tl.load(Counts + batch)
     else:
         first = batch * T
-    qoff = (first + m[:, None]) * D + d[None, :]
+    query_rows = first.to(INDEX) + m[:, None]
+    qoff = query_rows * D + d[None, :]
     q = tl.load(Q + qoff, m[:, None] < T, 0.0)
     top = tl.full((M,), -1.0e30, tl.float32)
     denom = tl.zeros((M,), tl.float32)
@@ -113,10 +116,11 @@ def _attention(
             if start + N <= T:
                 slots = first + n
             else:
-                slots = tl.load(Pages + n, n < L, 0)
+                # Masked lanes still multiply V by zero. Keep nonfinite values local.
+                slots = tl.load(Pages + tl.minimum(n, L - 1))
             rows = (slots.to(tl.int64) * D)[:, None]
         else:
-            rows = (batch * L + n[:, None]) * D
+            rows = (batch.to(INDEX) * L + n[:, None]) * D
         off = rows + d[None, :]
         voff = rows * 4 + d[None, :] if ENCODER else off
         if ALIGNED:
@@ -151,7 +155,7 @@ def _attention(
                 tl.float32
             )
         top = mx
-    gate = tl.load(Gate + (first + m[:, None]) * GATE_STRIDE + d[None, :], m[:, None] < T, 0.0)
+    gate = tl.load(Gate + query_rows * GATE_STRIDE + d[None, :], m[:, None] < T, 0.0)
     y = (acc / tl.maximum(denom, 1.0)[:, None]).to(gate.dtype)
     y *= tl.sigmoid(gate.to(tl.float32)).to(gate.dtype)
     tl.store(Y + qoff, y, m[:, None] < T)
@@ -159,7 +163,7 @@ def _attention(
 
 def paged(q, layout, layer, gate, y, config, half):
     m, warps, stages = config
-    _attention[(triton.cdiv(layout.max_q, m), len(layout.counts) * 20)](
+    _attention[(triton.cdiv(layout.max_q, m), 20, len(layout.counts))](
         q,
         layout.keys,
         layout.values,
@@ -178,6 +182,7 @@ def paged(q, layout, layer, gate, y, config, half):
         False,
         half,
         gate.stride(-2),
+        row_index(len(q) + m, gate.stride(-2)),
         num_warps=warps,
         num_stages=stages,
     )
@@ -190,7 +195,7 @@ def gated_attention(q, k, v, mask, gate, y, config):
     assert v.stride(-3) == 4 * heads * size
     length = k.size(1)
     m, warps, stages = config
-    _attention[(triton.cdiv(t, m), b * heads)](
+    _attention[(triton.cdiv(t, m), heads, b)](
         q,
         k,
         v,
@@ -209,6 +214,7 @@ def gated_attention(q, k, v, mask, gate, y, config):
         True,
         False,
         gate.stride(-2),
+        row_index(b * max(t, length) + m, gate.stride(-2)),
         num_warps=warps,
         num_stages=stages,
     )

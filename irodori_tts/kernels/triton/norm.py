@@ -4,10 +4,14 @@ import torch
 import triton
 import triton.language as tl
 
+from . import row_index
+
 
 @triton.jit
-def _gated_product(X, Y, Out, SX, SY, D: tl.constexpr, SILU: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
+def _gated_product(
+    X, Y, Out, SX, SY, D: tl.constexpr, SILU: tl.constexpr, BLOCK: tl.constexpr, INDEX: tl.constexpr
+):
+    row = tl.program_id(0).to(INDEX)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(X + row * SX + col, col < D, 0.0).to(tl.float32)
     y = tl.load(Y + row * SY + col, col < D, 0.0)
@@ -21,8 +25,10 @@ def gated_product(x, y, *, silu=False):
     """Round the activation to the projection dtype before the gate product."""
     width = x.shape[-1]
     out = x.new_empty(x.shape)
-    _gated_product[(x.numel() // width, triton.cdiv(width, 1024))](
-        x, y, out, x.stride(-2), y.stride(-2), width, silu, 1024
+    rows = x.numel() // width
+    sx, sy = x.stride(-2), y.stride(-2)
+    _gated_product[(rows, triton.cdiv(width, 1024))](
+        x, y, out, sx, sy, width, silu, 1024, row_index(rows, max(sx, sy, width))
     )
     return out
 
@@ -115,9 +121,10 @@ def _modulated_rms(
     EPS: tl.constexpr,
     DIM: tl.constexpr,
     BLOCK: tl.constexpr,
+    INDEX: tl.constexpr,
 ):
     col = tl.arange(0, BLOCK)
-    offset = tl.program_id(0) * DIM + col
+    offset = tl.program_id(0).to(INDEX) * DIM + col
     x = tl.load(X + offset, col < DIM, 0.0).to(tl.float32)
     if Update is not None:
         update = tl.load(Update + offset, col < DIM, 0.0).to(tl.float32)
@@ -156,6 +163,7 @@ def norm(x, w, eps, *, mod=False, residual=None, gate=None):
         eps,
         dim,
         triton.next_power_of_2(dim),
+        row_index(x.numel() // dim, dim),
         num_warps=1 if dim <= 128 else 4,
     )
     return out
@@ -176,6 +184,7 @@ def modulated_rms(x, shift, scale, eps, update=None, gate=None):
         eps,
         dim,
         triton.next_power_of_2(dim),
+        row_index(x.numel() // dim, dim),
         enable_fp_fusion=False,
     )
     return out
@@ -199,9 +208,10 @@ def _norm_rope(
     HEADS: tl.constexpr,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
+    INDEX: tl.constexpr,
 ):
     # One row may contain the entire QKVG projection.
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(INDEX)
     if tl.program_id(1) == 0:
         X, W = Q, Wq
     else:
@@ -261,6 +271,7 @@ def norm_rope(
         heads,
         d,
         triton.next_power_of_2(heads * d),
+        row_index(q.shape[0] * q.shape[1], q.stride(1)),
     )
 
 

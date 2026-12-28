@@ -229,6 +229,7 @@ def swiglu(x, weight, *, fp16_accum=True, deterministic=False):
         or not torch.version.cuda
         or x.size(-1) != 1280
         or weight.shape != (7360, 1280)
+        or (x.numel() // 1280 + 192) * 3680 >= 2**31
         or not _vectorizable(x, weight)
     ):
         return separate()
@@ -258,6 +259,7 @@ def qk(x, attn, positions, kv=None):
     # The fused candidate stages V into the preallocated graph cache.
     if (
         kv is None
+        or x.numel() >= 2**31
         or positions.dtype != torch.long
         or not _vectorizable(x, *kv, attn.q_norm.weight, attn.k_norm.weight)
     ):
@@ -336,6 +338,7 @@ def qkvg(x, weight, attn, positions, kv, *, fp16_accum, deterministic=False):
         kv is None
         or x.size(-1) != 1280
         or weight.shape != (5120, 1280)
+        or (m + 192) * 1280 >= 2**31
         or positions.dtype != torch.long
         or not _vectorizable(x, weight, *kv, attn.q_norm.weight, attn.k_norm.weight)
     ):
@@ -370,7 +373,11 @@ def warp_paged_attention(q, layout, layer, combined, fp16_accum):
     """Tune warp-level attention over the same pages as the SM90 and FlashAttention paths."""
     half = fp16_accum and q.dtype == torch.float16
     options = _ATTENTION_OPTIONS
-    if torch.cuda.get_device_capability(q.device)[0] >= 8 and _cute() is not None:
+    if (
+        combined.numel() < 2**31
+        and torch.cuda.get_device_capability(q.device)[0] >= 8
+        and _cute() is not None
+    ):
         options += (("cutedsl", (32,)), ("cutedsl", (64,)))
     y = q.new_empty(1, len(q), 1280)
 
