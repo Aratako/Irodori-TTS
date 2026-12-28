@@ -694,7 +694,9 @@ without loading the model again.
 
 To add a word, add a line to `irodori_tts/v5_token_splits.tsv`. The first command shows how
 words are tokenized, with candidate lines for those that are not listed; the second checks the
-whole file against the `sbintuitions/modernbert-ja-310m` vocabulary:
+whole file against the `sbintuitions/modernbert-ja-310m` vocabulary. A listed word cannot be part
+of another word's replacement, so the first command also names the lines that already use the word;
+change those lines together with the new one:
 
 ```bash
 uv run --no-sync python -m irodori_tts.token_split 源泉徴収票 HashMap GOOGLE

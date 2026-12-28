@@ -47,6 +47,7 @@ from irodori_tts.request import (
     DEFAULT_RF_STEPS,
     DEFAULT_SPEAKER_KV_MIN_T,
 )
+from irodori_tts.token_split import SPLIT_TOKENIZER_REPO
 
 DEFAULT_HF_CHECKPOINT = "Aratako/Irodori-TTS-v5-Small"
 MAX_CANDIDATES = 32
@@ -357,7 +358,13 @@ def describe_runtime(runtime: InferenceRuntime, *, loaded_now: bool) -> str:
     if not traits.supports_voice_caption:
         lines.append("voice caption: not available (distilled without voice captions)")
     if key.split_rare_tokens:
-        lines.append("splitting of misread words: on")
+        if runtime.tokenizer.rare_token_splitter is not None:
+            lines.append("splitting of misread words: on")
+        else:
+            lines.append(
+                "splitting of misread words: unavailable (the word list is for the "
+                f"{SPLIT_TOKENIZER_REPO} tokenizer)"
+            )
     if not runtime.watermarker.ready:
         lines.append(
             "warning: SilentCipher watermark is unavailable; generated audio will not be "

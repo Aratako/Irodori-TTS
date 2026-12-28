@@ -132,19 +132,20 @@ class RareTokenSplitter:
 def suggest_token_splits(
     backend_tokenizer,
     word: str,
-    splits: Mapping[str, Sequence[str]] = (),
+    splits: Mapping[str, Sequence[str]] | None = None,
 ) -> list[tuple[str, ...]]:
     """Suggest valid replacement token tuples for a single-token ``word``."""
     from tokenizers import Tokenizer
 
     if backend_tokenizer.token_to_id(word) is None:
         return []
+    listed = () if splits is None else splits
     suggestions: list[tuple[str, ...]] = []
     # 1. Shorter-token split from the Unigram vocabulary with this token (and listed words) disabled.
     data = json.loads(backend_tokenizer.to_str())
     model = data.get("model", {})
     if model.get("type") == "Unigram" and model.get("vocab"):
-        avoid = set(splits) | {word}
+        avoid = set(listed) | {word}
         for item in model["vocab"]:
             if item[0] in avoid:
                 item[1] = -1e9
@@ -159,7 +160,7 @@ def suggest_token_splits(
             len(pieces) >= 2
             and "".join(pieces) == word
             and all(backend_tokenizer.token_to_id(p) is not None for p in pieces)
-            and not (set(pieces) & set(splits))
+            and not (set(pieces) & set(listed))
         ):
             suggestions.append(pieces)
     # 2. Single-token letter-case variants present in the vocabulary.
@@ -170,7 +171,7 @@ def suggest_token_splits(
         if len(token) == len(word)
         and token.lower() == lower
         and token != word
-        and token not in splits
+        and token not in listed
     )
     for variant in variants:
         suggestions.append((variant,))
@@ -204,11 +205,7 @@ def _load_released_backend_tokenizer():
 def _inspect_word(backend_tokenizer, word: str, splits: Mapping[str, Sequence[str]]) -> list[str]:
     lines: list[str] = []
     targets = [word]
-    if (
-        word.isascii()
-        and not word.startswith(SPACE_PREFIX)
-        and backend_tokenizer.token_to_id(SPACE_PREFIX + word) is not None
-    ):
+    if word.isascii() and backend_tokenizer.token_to_id(SPACE_PREFIX + word) is not None:
         targets.append(SPACE_PREFIX + word)
     for target in targets:
         raw = (" " + target[1:]) if target.startswith(SPACE_PREFIX) else target
@@ -231,6 +228,13 @@ def _inspect_word(backend_tokenizer, word: str, splits: Mapping[str, Sequence[st
         else:
             formatted = ", ".join(f"{target}\t{'|'.join(c)}" for c in candidates)
             lines.append(f"{target}: single token -> {formatted}")
+        # A listed word cannot be part of another word's replacement.
+        used_by = [f"{w} ({'|'.join(tokens)})" for w, tokens in splits.items() if target in tokens]
+        if used_by:
+            lines.append(
+                f"{target}: used in the replacement of {', '.join(used_by)}; "
+                "to list it, change those lines too"
+            )
     return lines
 
 

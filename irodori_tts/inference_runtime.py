@@ -334,6 +334,7 @@ class InferenceRuntime:
 
     def set_split_rare_tokens(self, enabled: bool) -> None:
         """Turn ``RuntimeKey.split_rare_tokens`` on or off; the loaded weights stay as they are."""
+        enabled = bool(enabled)
         tokenizer = self.caption_tokenizer
         if enabled and self.model_cfg.text_tokenizer_repo == SPLIT_TOKENIZER_REPO:
             tokenizer = tokenizer.with_rare_token_split()
@@ -1449,7 +1450,6 @@ class InferenceRuntime:
 
 # One runtime shared by a process, for callers that serve one model at a time.
 _RUNTIME_CACHE_LOCK = threading.Lock()
-_RUNTIME_CACHE_KEY: RuntimeKey | None = None
 _RUNTIME_CACHE_VALUE: InferenceRuntime | None = None
 
 
@@ -1459,20 +1459,18 @@ def get_cached_runtime(key: RuntimeKey) -> tuple[InferenceRuntime, bool]:
     A runtime for another key is unloaded once the new one is built. If the keys differ only
     in ``split_rare_tokens``, the loaded runtime is switched and kept.
     """
-    global _RUNTIME_CACHE_KEY, _RUNTIME_CACHE_VALUE
+    global _RUNTIME_CACHE_VALUE
     with _RUNTIME_CACHE_LOCK:
-        if (
-            _RUNTIME_CACHE_VALUE is not None
-            and replace(_RUNTIME_CACHE_KEY, split_rare_tokens=key.split_rare_tokens) == key
-        ):
-            if _RUNTIME_CACHE_KEY != key:
-                _RUNTIME_CACHE_VALUE.set_split_rare_tokens(key.split_rare_tokens)
-                _RUNTIME_CACHE_KEY = key
-            return _RUNTIME_CACHE_VALUE, False
-
         old_runtime = _RUNTIME_CACHE_VALUE
+        # Compare with the runtime's own key: set_split_rare_tokens() changes it.
+        if old_runtime is not None:
+            cached_key = old_runtime.key
+            if replace(cached_key, split_rare_tokens=key.split_rare_tokens) == key:
+                if cached_key != key:
+                    old_runtime.set_split_rare_tokens(key.split_rare_tokens)
+                return old_runtime, False
+
         runtime = InferenceRuntime.from_key(key)
-        _RUNTIME_CACHE_KEY = key
         _RUNTIME_CACHE_VALUE = runtime
 
     if old_runtime is not None:
@@ -1483,10 +1481,9 @@ def get_cached_runtime(key: RuntimeKey) -> tuple[InferenceRuntime, bool]:
 
 def clear_cached_runtime() -> None:
     """Unload the process-wide runtime, if there is one."""
-    global _RUNTIME_CACHE_KEY, _RUNTIME_CACHE_VALUE
+    global _RUNTIME_CACHE_VALUE
     with _RUNTIME_CACHE_LOCK:
         runtime = _RUNTIME_CACHE_VALUE
-        _RUNTIME_CACHE_KEY = None
         _RUNTIME_CACHE_VALUE = None
 
     if runtime is not None:

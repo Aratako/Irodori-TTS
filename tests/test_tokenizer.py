@@ -130,6 +130,8 @@ class TokenSplitListTests(unittest.TestCase):
                     ("源泉", -5.0),
                     ("徴収", -5.0),
                     ("票", -5.0),
+                    ("徴", -6.0),
+                    ("収", -6.0),
                 ],
                 unk_id=0,
             )
@@ -150,6 +152,17 @@ class TokenSplitListTests(unittest.TestCase):
             self.assertIn("2 entries OK", run())
             self.assertIn("GOOGLE\tGoogle", run("GOOGLE"))
             self.assertIn("listed as SOFTWARE\tSoft|ware", run("SOFTWARE"))
+            self.assertNotIn("replacement", run("GOOGLE"))
+            # A word that other lines are split into cannot be added on its own.
+            shown = run("徴収")
+            self.assertIn("徴収\t徴|収", shown)
+            self.assertIn("used in the replacement of 源泉徴収票 (源泉|徴収|票)", shown)
+            # Also report replacement usage when no automatic split candidate is found.
+            no_candidate = run("票")
+            self.assertIn("no automatic split candidate found", no_candidate)
+            self.assertIn("used in the replacement of 源泉徴収票 (源泉|徴収|票)", no_candidate)
+            with self.assertRaisesRegex(ValueError, "contains another listed word"):
+                RareTokenSplitter(backend, {**load_token_splits(path), "徴収": ("徴", "収")})
             with self.assertRaises(FileNotFoundError):
                 run(path=Path(tmp) / "missing.tsv")
             # Chaining one listed word into another is rejected.
@@ -306,6 +319,7 @@ class RareTokenSplitTests(unittest.TestCase):
         def from_key(key):
             loaded.append(key)
             runtime = self.runtime(model, split_rare_tokens=key.split_rare_tokens)
+            runtime.key = key
             runtime.unload = lambda: None
             return runtime
 
@@ -322,9 +336,35 @@ class RareTokenSplitTests(unittest.TestCase):
                 self.assertEqual(self.pieces(runtime.tokenizer, RARE[0]), pieces)
                 self.assertIs(runtime.caption_tokenizer, self.plain)
             self.assertEqual(loaded, [on])
-            # Any other change still loads.
-            self.assertTrue(get_cached_runtime(replace(on, model_precision="bf16"))[1])
-            self.assertEqual(len(loaded), 2)
+            # A direct switch of the shared runtime does not hide what the next key asks for,
+            # in either direction (off -> set(True) -> off and on -> set(False) -> on).
+            for key, direct, pieces in (
+                (off, True, [RARE[0]]),
+                (off, False, [RARE[0]]),
+                (on, False, list(SPLITS[RARE[0]])),
+                (on, True, list(SPLITS[RARE[0]])),
+            ):
+                self.assertEqual(get_cached_runtime(key), (runtime, False))
+                runtime.set_split_rare_tokens(direct)
+                self.assertIs(runtime.key.split_rare_tokens, direct)
+                self.assertEqual(get_cached_runtime(key), (runtime, False))
+                self.assertEqual(runtime.key, key)
+                self.assertEqual(self.pieces(runtime.tokenizer, RARE[0]), pieces)
+            runtime.set_split_rare_tokens(1)
+            self.assertIs(runtime.key.split_rare_tokens, True)
+            runtime.set_split_rare_tokens(0)
+            self.assertIs(runtime.key.split_rare_tokens, False)
+            self.assertEqual(loaded, [on])
+            # Any other change still loads, also after a direct switch.
+            runtime.set_split_rare_tokens(False)
+            other = replace(on, model_precision="bf16")
+            reloaded, loaded_now = get_cached_runtime(other)
+            self.assertTrue(loaded_now)
+            self.assertIsNot(reloaded, runtime)
+            self.assertEqual(loaded, [on, other])
+            self.assertEqual(get_cached_runtime(other), (reloaded, False))
+            clear_cached_runtime()
+            self.assertTrue(get_cached_runtime(other)[1])
 
     def test_inference_splits_the_reading_text_only(self):
         torch.manual_seed(0)
