@@ -124,6 +124,8 @@ def _compile_rms(device, dtype, num_warps, residual, gated, shifted):
 
 def modulated_rms(x, shift, scale, eps, update=None, gate=None, *, num_warps=4):
     """Commit a pending update to x and return the separately modulated 1280-wide rows."""
+    if num_warps not in (2, 4, 5):
+        raise ValueError("modulated_rms requires num_warps in (2, 4, 5)")
     out = torch.empty_like(x)
     _compile_rms(
         x.device, x.dtype, num_warps, update is not None, gate is not None, shift is not None
@@ -135,6 +137,84 @@ def modulated_rms(x, shift, scale, eps, update=None, gate=None, *, num_warps=4):
         (scale if gate is None else gate).view(-1),
         out.view(-1),
         eps,
+    )
+    return out
+
+
+@cute.jit
+def _load4(x, index):
+    vec = cute.make_rmem_tensor((4,), x.element_type)
+    cute.autovec_copy(cute.local_tile(x, (4,), (index,)), vec)
+    return vec.load()
+
+
+@cache
+def _compile_final(device, dtype):
+    dt = element_type(dtype)
+
+    @cute.kernel
+    def kernel(
+        x: cute.Tensor,
+        update: cute.Tensor,
+        gate: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: c.Float32,
+    ):
+        row, _, _ = cute.arch.block_idx()
+        lane, _, _ = cute.arch.thread_idx()
+        # Match PyTorch's FP32 reduction tree (four running sums per lane)
+        # without materializing the updated residual or its squares.
+        values = cute.make_rmem_tensor((4, 10), dt)
+        weights = cute.make_rmem_tensor((4, 10), dt)
+        sums = cute.make_rmem_tensor((4,), c.Float32)
+        sums.fill(0.0)
+        for j in c.range_constexpr(10):
+            col = lane + j * 32
+            i = row * 320 + col
+            z = _load4(x, i) + _load4(update, i) * _load4(gate, col)
+            values[None, j].store(z)
+            weights[None, j].store(_load4(weight, col))
+            f = z.to(c.Float32)
+            sums.store(sums.load() + f * f)
+        total = cute.arch.warp_reduction_sum(sums[0] + sums[1] + sums[2] + sums[3])
+        mean = cute.math.mul(total, 1.0 / 1280, rounding=cute.RoundingMode.NEAREST_EVEN)
+        inv = cute.math.rsqrt(mean + eps, fastmath=True)
+        for j in c.range_constexpr(10):
+            vec = cute.make_rmem_tensor((4,), dt)
+            normalized = values[None, j].load().to(c.Float32) * inv
+            vec.store((normalized * weights[None, j].load().to(c.Float32)).to(dt))
+            cute.autovec_copy(vec, cute.local_tile(out, (4,), (row * 320 + j * 32 + lane,)))
+
+    @cute.jit
+    def launch(
+        x: cute.Tensor,
+        update: cute.Tensor,
+        gate: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: c.Float32,
+        stream,
+    ):
+        kernel(x, update, gate, weight, out, eps).launch(
+            grid=(x.shape[0] // 1280, 1, 1), block=(32, 1, 1), stream=stream
+        )
+
+    with torch.cuda.device(device):
+        return cute.compile(
+            launch,
+            *[fake(dt) for _ in range(5)],
+            c.Float32(0),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            # Round the gated update before adding it to the residual.
+            options="--enable-tvm-ffi --ptxas-options=--fmad=false",
+        )
+
+
+def final_norm(layer, x, update, gate):
+    out = torch.empty_like(x)
+    _compile_final(x.device, x.dtype)(
+        x.view(-1), update.view(-1), gate.view(-1), layer.weight.view(-1), out.view(-1), layer.eps
     )
     return out
 
@@ -159,7 +239,7 @@ def _rotate(a, cs, sn):
 
 
 @cache
-def _compile_rope(device, dtype):
+def _compile_rope(device, dtype, stride_bits):
     dt = element_type(dtype)
 
     @cute.kernel
@@ -213,7 +293,10 @@ def _compile_rope(device, dtype):
 
     def projection():
         return cute.runtime.make_fake_tensor(
-            dt, (cute.sym_int32(), 1280), stride=(cute.sym_int32(8), 1), assumed_align=16
+            dt,
+            (cute.sym_int32(), 1280),
+            stride=(cute.sym_int(stride_bits, divisibility=8), 1),
+            assumed_align=16,
         )
 
     with torch.cuda.device(device):
@@ -229,17 +312,43 @@ def _compile_rope(device, dtype):
         )
 
 
+def _projection_rows(x, name):
+    if x.shape[-1:] != (1280,) and x.shape[-2:] != (20, 64):
+        raise ValueError(f"{name} must have 1280-wide rows or 20 heads of width 64")
+    # Q is updated in place, so reshaping must never materialize a copy.
+    x = x.view(-1, 1280)
+    if x.stride(1) != 1 or x.stride(0) % 8 or x.data_ptr() % 16:
+        raise ValueError(f"{name} requires contiguous, 16-byte aligned rows")
+    return x
+
+
+def _prefix(x, size, name):
+    if not x.is_contiguous() or x.data_ptr() % 16 or x.numel() < size:
+        raise ValueError(f"{name} requires at least {size} contiguous, 16-byte aligned elements")
+    flat = x.view(-1)
+    return flat if flat.numel() == size else flat[:size]
+
+
 def norm_rope(q, k, attention, cos, sin, v, keys, values):
     """Normalize 20x64 Q in place and populate only the frame prefix of the KV pages."""
-    _compile_rope(q.device, q.dtype)(
-        q.view(-1, 1280),
-        k.view(-1, 1280),
-        v.view(-1, 1280),
-        keys.view(-1),
-        values.view(-1),
-        attention.q_norm.weight.view(-1),
-        attention.k_norm.weight.view(-1),
-        cos.view(-1),
-        sin.view(-1),
+    q = _projection_rows(q, "q")
+    k = _projection_rows(k, "k")
+    v = _projection_rows(v, "v")
+    if not 0 < q.numel() < 2**31 or k.shape != q.shape or v.shape != q.shape:
+        raise ValueError("q, k and v require matching, nonempty rows with int32 element counts")
+    if q.stride(0) < 1280:
+        raise ValueError("in-place q rows must not overlap")
+    span = len(q) * max(q.stride(0), k.stride(0), v.stride(0))
+    bits = 64 if span >= 2**31 else 32
+    _compile_rope(q.device, q.dtype, bits)(
+        q,
+        k,
+        v,
+        _prefix(keys, q.numel(), "keys"),
+        _prefix(values, q.numel(), "values"),
+        _prefix(attention.q_norm.weight, 1280, "q_norm.weight"),
+        _prefix(attention.k_norm.weight, 1280, "k_norm.weight"),
+        _prefix(cos, len(q) * 32, "cos"),
+        _prefix(sin, len(q) * 32, "sin"),
         attention.q_norm.eps,
     )

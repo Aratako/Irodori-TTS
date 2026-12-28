@@ -21,9 +21,9 @@ FIELDS = {
     "attention": "dtype batch time length heads",
     "paged_attention": "dtype batch time length tokens gated fp16_accum",
     "modulated_rms": "dtype rows dim update gated",
-    "upsample": "dtype batch time c stride wide",
+    "upsample": "dtype batch time c stride wide activated",
     "conv": "dtype batch time c dilation pointwise wide",
-    "decoder_residual": "dtype batch time c dilation wide",
+    "decoder_residual": "dtype batch time c dilation wide activated",
     "qk": "dtype rows",
     "snake": "dtype rows c biased",
 }
@@ -127,7 +127,7 @@ def _validate(op, rule):
         if key == "dtype":
             if test not in ("fp16", "bf16"):
                 raise ValueError("Expected fp16 or bf16")
-        elif key in ("fp16_accum", "gated", "wide", "pointwise", "biased", "update"):
+        elif key in ("fp16_accum", "gated", "wide", "pointwise", "biased", "update", "activated"):
             if type(test) is not bool:
                 raise ValueError(f"Expected a boolean for {key}")
         elif isinstance(test, list):

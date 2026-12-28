@@ -11,6 +11,7 @@ from cutlass.memory import SmemAllocator
 from cutlass.utils import hopper_helpers
 
 from .. import element_type
+from ..fusions import read, reciprocal, write
 
 
 class _Upsample:
@@ -22,6 +23,11 @@ class _Upsample:
         self.m, self.n = tile
         self.steps = 2 * channels // 64
         self.stages = 3
+        # The store maps whole 128-thread panels; the ring must wrap
+        # exactly between pairs of taps.
+        assert self.m in (64, 128, 192) and self.n in (64, 128)
+        assert self.width % self.n == 0 and 2 * channels % 64 == 0
+        assert 2 * self.steps % self.stages == 0
 
     @cute.jit
     def __call__(
@@ -30,6 +36,8 @@ class _Upsample:
         w: cute.Tensor,
         bias: cute.Tensor,
         y: cute.Tensor,
+        alpha,
+        activated,
         stream: cuda.CUstream,
     ):
         mma = hopper_helpers.make_trivial_tiled_mma(
@@ -57,7 +65,7 @@ class _Upsample:
             cute.slice_(lb, (None, None, 0)),
             (self.n, 64),
         )
-        self.kernel(a, b, ga, gb, la, lb, mma, bias, y, x.shape[0]).launch(
+        self.kernel(a, b, ga, gb, la, lb, mma, bias, y, x.shape[0], alpha, activated).launch(
             grid=(cute.ceil_div(x.shape[0] + 1, self.m) * (self.width // self.n), x.shape[2], 1),
             block=(160, 1, 1),
             stream=stream,
@@ -76,6 +84,8 @@ class _Upsample:
         bias: cute.Tensor,
         y: cute.Tensor,
         length: c.Int32,
+        alpha,
+        activated,
     ):
         pid, batch, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -171,6 +181,9 @@ class _Upsample:
             crop = c.Int32(col < self.width // 2)
             biasval = cute.make_rmem_tensor((8,), self.dtype)
             cute.autovec_copy(cute.local_tile(bias, (8,), ((col % self.channels) // 8,)), biasval)
+            if c.const_expr(alpha is not None):
+                gain = read(alpha, (col % self.channels) // 8).to(c.Float32)
+                inv = reciprocal(gain + 1.0e-9)
             for part in c.range_constexpr(self.m * lanes // 128):
                 dr = tid // lanes + part * (128 // lanes)
                 row = i * self.m + dr
@@ -184,10 +197,14 @@ class _Upsample:
                     base = (c.Int64(batch) * length + row) * (self.width // 8)
                     pos = base + col // 8 - self.width // 16
                     cute.autovec_copy(reg, cute.local_tile(y, (8,), (pos,)))
+                    if c.const_expr(alpha is not None):
+                        v = reg.load().to(c.Float32)
+                        wave = cute.math.sin(v * gain, fastmath=True)
+                        write(activated, pos, v + wave * wave * inv)
 
 
 @cache
-def _compile(device, dtype, channels, stride, wide, tile):
+def _compile(device, dtype, channels, stride, wide, tile, snake):
     dt = element_type(dtype)
     fake = cute.runtime.make_fake_compact_tensor
     with torch.cuda.device(device):
@@ -202,21 +219,32 @@ def _compile(device, dtype, channels, stride, wide, tile):
             fake(dt, (2 * stride * channels, 2 * channels), assumed_align=16),
             fake(dt, (channels,), assumed_align=2),
             fake(dt, (cute.sym_int(64),), assumed_align=16),
+            fake(dt, (channels,), assumed_align=16) if snake else None,
+            fake(dt, (cute.sym_int(64),), assumed_align=16) if snake else None,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi --divmod-semantics=legacy",
         )
 
 
-def upsample(x, weight, bias, y, wide, tile):
+def upsample(x, weight, bias, y, wide, tile, alpha=None, activated=None):
     channels = weight.size(1)
     stride = weight.size(-1) // 2
-    kernel = _compile(x.device, x.dtype, channels, stride, wide, tile)
+    kernel = _compile(x.device, x.dtype, channels, stride, wide, tile, alpha is not None)
     w = weight.permute(2, 3, 1, 0).view(2 * stride * channels, 2 * channels)
-    kernel(x.permute(2, 1, 0), w, bias, y.view(-1))
+    kernel(
+        x.permute(2, 1, 0),
+        w,
+        bias,
+        y.view(-1),
+        alpha.view(-1) if alpha is not None else None,
+        activated.view(-1) if activated is not None else None,
+    )
 
 
 @cute.kernel
-def _mono(x: cute.Tensor, w: cute.Tensor, bias: cute.Tensor, y: cute.Tensor, length: c.Int32):
+def _mono(
+    x: cute.Tensor, w: cute.Tensor, bias: cute.Tensor, y: cute.Tensor, length: c.Int32, alpha
+):
     block, batch, _ = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
     lane = tid % 32
@@ -238,6 +266,9 @@ def _mono(x: cute.Tensor, w: cute.Tensor, bias: cute.Tensor, y: cute.Tensor, len
         if group < 7:
             src = cute.local_tile(w, (8,), (group * 12 + k * 4 + col,))
             cute.autovec_copy(src, weights)
+        if c.const_expr(alpha is not None):
+            a = read(alpha, k * 4 + col).to(c.Float32)
+            inv = reciprocal(a + 1.0e-9)
         for m in c.range_constexpr(2):
             values = cute.make_rmem_tensor((8, 2), dt)
             values.fill(0.0)
@@ -245,8 +276,12 @@ def _mono(x: cute.Tensor, w: cute.Tensor, bias: cute.Tensor, y: cute.Tensor, len
                 offset = m * 16 + i * 8
                 r = row + offset - 3
                 if r >= 0 and r < length:
-                    src = cute.local_tile(x, (8,), (start + offset * 12 + k * 4,))
-                    cute.autovec_copy(src, values[None, i])
+                    raw = read(x, start + offset * 12 + k * 4)
+                    if c.const_expr(alpha is not None):
+                        v = raw.to(c.Float32)
+                        wave = cute.math.sin(v * a, fastmath=True)
+                        raw = (v + wave * wave * inv).to(dt)
+                    values[None, i].store(raw)
 
             # Both operands use the same channel permutation. Split each
             # lane's eight channels between two K=16 MMAs, interleaving rows.
@@ -286,15 +321,16 @@ def _launch_mono(
     y: cute.Tensor,
     length: c.Int32,
     batch: c.Int32,
+    alpha,
     stream: cuda.CUstream,
 ):
-    _mono(x, w, bias, y, length).launch(
+    _mono(x, w, bias, y, length, alpha).launch(
         grid=(cute.ceil_div(length, 96), batch, 1), block=(128, 1, 1), stream=stream
     )
 
 
 @cache
-def _compile_mono(device, dtype, align):
+def _compile_mono(device, dtype, align, snake):
     dt = element_type(dtype)
     fake = cute.runtime.make_fake_compact_tensor
     with torch.cuda.device(device):
@@ -306,16 +342,20 @@ def _compile_mono(device, dtype, align):
             fake(dt, (cute.sym_int(64),), assumed_align=16),
             c.Int32(1),
             c.Int32(1),
+            fake(dt, (96,), assumed_align=align) if snake else None,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi --divmod-semantics=legacy",
         )
 
 
-def mono(x, weight, bias):
+def mono(x, weight, bias, alpha=None):
     batch, _, samples = x.shape
     y = x.new_empty(batch, 1, samples)
-    align = 2 if (x.data_ptr() | weight.data_ptr()) % 16 else 16
-    kernel = _compile_mono(x.device, x.dtype, align)
+    pointers = x.data_ptr() | weight.data_ptr()
+    if alpha is not None:
+        pointers |= alpha.data_ptr()
+        alpha = alpha.view(-1)
+    kernel = _compile_mono(x.device, x.dtype, 2 if pointers % 16 else 16, alpha is not None)
     w = weight.permute(0, 2, 3, 1).view(-1)
-    kernel(x.transpose(1, 2).view(-1), w, bias, y.view(-1), samples, batch)
+    kernel(x.transpose(1, 2).view(-1), w, bias, y.view(-1), samples, batch, alpha)
     return y

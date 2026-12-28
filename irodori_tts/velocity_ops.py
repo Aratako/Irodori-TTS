@@ -46,7 +46,9 @@ class TorchOps:
 
     @staticmethod
     def final_norm(norm, residual, update, gate):
-        return norm(residual + gate * update)
+        from .kernels.f16_dispatcher import final_norm
+
+        return final_norm(norm, residual, update, gate)
 
     def attention(self, i, attn, h, qkvg):
         from .kernels.triton.norm import gated_product, norm_rope

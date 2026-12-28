@@ -97,8 +97,11 @@ then export once.
 
 Omit `--generalize` to export only the shapes you measured. The quick and
 full sweeps already extend measurements to nearby lengths where supported.
-On Hopper, DiT attention rules match exact packed capacities. Check
-coverage with the [requests you plan to serve](#test-before-shipping).
+On Hopper, DiT attention rules keep the measured batch size, precision
+and gate layout. They select the nearest query capacity, then key capacity
+and packed token count, without crossing the 768-query boundary. SwiGLU
+rules stay within the row ranges where the measured tiles are eligible.
+Check coverage with the [requests you plan to serve](#test-before-shipping).
 
 ## Improving on the full sweep
 
@@ -195,6 +198,8 @@ then Triton. Shorter queries go directly to Triton.
   Omitted fields match any value except `dtype`, which defaults to FP16.
 - Keep `fp16_accum` explicit unless both accumulation modes use the same
   choice. Keep a fallback for installations without optional kernels.
+- For `upsample` and `decoder_residual`, `activated` distinguishes calls
+  that also compute the next Snake activation from those that do not.
 - Copy `backend` and `param` together from a measured rule. Use `[]` for
   a backend with no launch parameters.
 

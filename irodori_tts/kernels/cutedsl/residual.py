@@ -55,7 +55,7 @@ def _compile(device, dtype, wide):
         # beyond this clip even when the adjacent batch row is in bounds.
         index = row + (step // 3 - 3) * dilation
         # A row index fits in int32, but the flattened element index can exceed it.
-        offset = c.Int64(batch * length + index) * bn + (step % 3) * bk
+        offset = (c.Int64(batch) * length + index) * bn + (step % 3) * bk
         a = cute.make_tensor(
             (x.iterator + offset).align(16), cute.make_layout((bm, bk), stride=(bn, 1))
         )
@@ -86,7 +86,7 @@ def _compile(device, dtype, wide):
             p = tid + i * 128
             r = row + (p // 4) % bm
             j = (p // (bm * 4)) * 4 + p % 4
-            dst = c.Int64(batch * length + r) * (bn // 8) + j
+            dst = (c.Int64(batch) * length + r) * (bn // 8) + j
             # Apply the same XOR as the store layout, in units of eight elements.
             src = p ^ ((p // 8) % 4)
             shared_vec = cute.make_tensor((ptr + src * 8).align(16), cute.make_layout((8,)))

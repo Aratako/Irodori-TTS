@@ -201,6 +201,55 @@ class KernelTests(unittest.TestCase):
         ref = (norm * (1 + scale) + shift).to(self.dtype)
         torch.testing.assert_close(y, ref, atol=0.002, rtol=0.002)
 
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and importlib.util.find_spec("cutlass")
+        and importlib.util.find_spec("tvm_ffi"),
+        "requires Hopper and CuTe DSL",
+    )
+    def test_hopper_norm_input_contracts(self):
+        from irodori_tts.kernels.cutedsl.sm90 import norm
+
+        q = self.rand(2, 1280)
+        weight = self.rand(20, 64)
+        for warps in (1, 3, 6):
+            with self.assertRaisesRegex(ValueError, "num_warps"):
+                norm.modulated_rms(q, None, weight, 1e-6, num_warps=warps)
+
+        layer = SimpleNamespace(weight=weight, eps=1e-6)
+        attn = SimpleNamespace(q_norm=layer, k_norm=layer)
+        angle = self.rand(2, 32).float()
+        k = self.rand(2, 1296)[:, :1280]
+        v = self.rand(2, 1312)[:, :1280]
+        keys, values = self.rand(2, 3, 20, 64)
+        args = {
+            "q": q,
+            "k": k,
+            "v": v,
+            "attention": attn,
+            "cos": angle.cos(),
+            "sin": angle.sin(),
+            "keys": keys,
+            "values": values,
+        }
+        for name, bad in (
+            ("q", q[:1].expand_as(q)),
+            ("k", self.rand(2, 1281)[:, :1280]),
+            ("v", self.rand(1280, 2).t()),
+            ("k", k[:1]),
+            ("v", self.rand(2561)[1:].view_as(v)),
+            ("keys", keys[:1]),
+            ("values", self.rand(2561)[1:]),
+        ):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                norm.norm_rope(**(args | {name: bad}))
+
+        tail = values[-1].clone()
+        norm.norm_rope(**args)
+        self.assertTrue(torch.equal(values[:2].view_as(v), v))
+        self.assertTrue(torch.equal(values[-1], tail))
+
     def test_gates_and_projection(self):
         from irodori_tts.kernels.f16_dispatcher import half_linear
         from irodori_tts.kernels.triton.norm import gated_product
@@ -309,6 +358,48 @@ class KernelTests(unittest.TestCase):
         pair = F.linear(unaligned, weight)
         expected = f16.gated_product(*pair.chunk(2, -1), silu=True)
         torch.testing.assert_close(f16.packed_swiglu(unaligned, weight), expected)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and importlib.util.find_spec("cutlass")
+        and importlib.util.find_spec("tvm_ffi"),
+        "requires Hopper and CuTe DSL",
+    )
+    @torch.inference_mode()
+    def test_hopper_multicast_projection_tails(self):
+        from irodori_tts.kernels.cutedsl.sm90.projection import project, qkvg
+
+        # Compare the last cluster, including a partial second CTA, with
+        # standalone CTAs after modifying both the input and the up weights.
+        rows, tail = 8191, 255
+        x = self.rand(rows, 1280)
+        weight = self.rand(7360, 1280) * 0.02
+        attn = SimpleNamespace(
+            q_norm=SimpleNamespace(weight=self.rand(1280), eps=1e-6),
+            k_norm=SimpleNamespace(weight=self.rand(1280), eps=1e-6),
+        )
+        angle = self.rand(rows, 32).float()
+        cos, sin = angle.cos(), angle.sin()
+        kv = tuple(self.rand(rows + 7, 1280) for _ in range(2))
+        context = [v[rows:].clone() for v in kv]
+
+        def apply(x, cos, sin, k, v):
+            tile = (128, 128, 3, 1)
+            q, gate = qkvg(x, weight[:5120], tile, attn, cos, sin, k, v)
+            return q, gate, project(x, weight, tile)
+
+        graph, outputs = capture(apply, (x, cos, sin, *kv), torch.cuda.Stream())
+        x.neg_()
+        weight[3680:].neg_()
+        graph.replay()
+        expected_kv = tuple(torch.empty_like(v[:tail]) for v in kv)
+        expected = apply(x[-tail:], cos[-tail:], sin[-tail:], *expected_kv)
+        for actual, ref in zip(outputs, expected, strict=True):
+            torch.testing.assert_close(actual[-tail:], ref, rtol=0, atol=0)
+        for actual, ref, prior in zip(kv, expected_kv, context, strict=True):
+            torch.testing.assert_close(actual[rows - tail : rows], ref, rtol=0, atol=0)
+            self.assertTrue(torch.equal(actual[rows:], prior))
 
     def test_swiglu_fallback(self):
         from irodori_tts.kernels import f16_dispatcher as f16
@@ -868,7 +959,11 @@ class KernelTests(unittest.TestCase):
             h = f16.decoder_conv(y, w, b1, alpha=alpha, dilation=dilation)
             return y, h, f16.decoder_conv(h, proj, b2, skip=y)
 
-        with patch.object(f16, "dispatch", select):
+        # Exercise the fallback even on a machine with native SM90 kernels.
+        with (
+            patch.object(f16, "_hopper_codec", return_value=False),
+            patch.object(f16, "dispatch", select),
+        ):
             graph, outputs = capture(apply, (x,), torch.cuda.Stream())
         x.neg_()
         x[1].zero_()

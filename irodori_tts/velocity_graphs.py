@@ -1,4 +1,4 @@
-"""CUDA graphs for conditioning, sampling and fast decoding in one inference runtime."""
+"""CUDA graphs for conditioning, sampling and decoding in one inference runtime."""
 
 from __future__ import annotations
 
@@ -182,13 +182,10 @@ class _PackedFrames:
         self.keys[n:].copy_(keys.view(-1, 1, heads, dim))
         self.values[n:].copy_(values.view(-1, 1, heads, dim))
 
-        # The largest query stride is that of the joined Q/K/V/gate projection.
         # Decide once per graph so the native path never probes or schedules FA3.
         self.native = (
             (heads, dim) == (20, 64)
             and keys.dtype in (torch.float16, torch.bfloat16)
-            and len(self.counts) <= 65535
-            and n * 5120 < 2**31
             and hopper_cute(keys.device)
         )
         if not fused and not self.native and fa3.usable(keys.device, keys.dtype):
@@ -476,6 +473,46 @@ class VelocityGraphs:
             )
         return torch.log1p(frames.clamp_min(0))
 
+    def _capture_decoder(self, run, device):
+        # Decoding follows the last sampler replay. The CPU copy must finish
+        # before any other graph reuses the sampler pool.
+        graph = torch.cuda.CUDAGraph()
+        current = torch.cuda.current_stream(device)
+        self.stream.wait_stream(current)
+        with torch.cuda.stream(self.stream):
+            run()
+            output = _capture(graph, self.pool, run)
+        current.wait_stream(self.stream)
+        return graph, output
+
+    def decode_dacvae(self, codec, clips: torch.Tensor) -> torch.Tensor:
+        """Keep exact single-row convolution shapes, including the right boundary."""
+        key = clips.shape, clips.dtype
+        cached = self.decoders.get(key)
+        if cached is None:
+            # Replay retains cuDNN's transposed-convolution algorithm. Select
+            # a deterministic one for both the first decode and capture.
+            with torch.backends.cudnn.flags(
+                enabled=torch.backends.cudnn.enabled, deterministic=True
+            ):
+                # Predicted durations often occur only once. Capture only on reuse.
+                if key not in self.decoders:
+                    if len(self.decoders) == _CACHE_ENTRIES:
+                        self.decoders.popitem(last=False)
+                    self.decoders[key] = None
+                    return codec.decode_latent(clips).cpu()
+                inputs = clips.clone(memory_format=torch.contiguous_format)
+                graph, output = self._capture_decoder(
+                    lambda: codec.decode_latent(inputs), clips.device
+                )
+            self.decoders[key] = inputs, graph, output
+        else:
+            inputs, graph, output = cached
+            inputs.copy_(clips)
+        self.decoders.move_to_end(key)
+        graph.replay()
+        return output.cpu()
+
     def decode(
         self, decoder: LFMDecoder, clips: torch.Tensor, lengths: list[int]
     ) -> list[torch.Tensor]:
@@ -506,13 +543,7 @@ class VelocityGraphs:
             def run():
                 return decoder.decode_frames(inputs.transpose(1, 2), positions=positions)
 
-            graph = torch.cuda.CUDAGraph()
-            current = torch.cuda.current_stream(clips.device)
-            self.stream.wait_stream(current)
-            with torch.cuda.stream(self.stream):
-                run()
-                output = _capture(graph, self.pool, run)
-            current.wait_stream(self.stream)
+            graph, output = self._capture_decoder(run, clips.device)
             self.decoders[key] = inputs, positions, graph, output
         graph.replay()
         hop = decoder.samples_per_frame

@@ -130,15 +130,63 @@ class ProfileTests(unittest.TestCase):
             )
             self.assertIsNone(profile.lookup(0, (*rms[:-2], False, False)))
             self.assertEqual(profile.lookup(0, attention), CUTE64)
-            self.assertIsNone(profile.lookup(0, (*attention[:-3], 320, True, False)))
+            self.assertEqual(profile.lookup(0, (*attention[:-3], 320, True, False)), CUTE64)
             self.assertIsNone(profile.lookup(0, (*attention[:-2], False, False)))
+            long_clip = (*attention[:3], 768, 864, 2304, True, False)
+            self.assertIsNone(profile.lookup(0, long_clip))
+
+    def test_hopper_paged_ranges_keep_capacity_winners_and_launch_groups(self):
+        def sig(t, length, tokens):
+            return ("paged_attention", "fp16", 8, t, length, tokens, True, False)
+
+        n96, n112, n128 = (("cutedsl", (n,)) for n in (96, 112, 128))
+        entries = [
+            (sig(128, 192, 1024), n96),
+            (sig(128, 224, 1024), n112),
+            (sig(384, 480, 3072), n128),
+            (sig(768, 864, 6016), n96),
+            (sig(768, 864, 6144), CUTE64),
+        ]
+        with self.generated_profile(entries, profile.Device("H200", (9, 0), 132)):
+            for signature, winner in entries:
+                self.assertEqual(profile.lookup(0, signature), winner)
+            self.assertEqual(profile.lookup(0, sig(96, 128, 768)), n96)
+            self.assertEqual(profile.lookup(0, sig(160, 225, 1280)), n112)
+            self.assertEqual(profile.lookup(0, sig(736, 832, 5888)), n128)
+            self.assertEqual(profile.lookup(0, sig(768, 865, 6080)), n96)
+            self.assertEqual(profile.lookup(0, sig(800, 896, 6400)), CUTE64)
+            layout = sig(128, 192, 1024)
+            self.assertIsNone(profile.lookup(0, (*layout[:2], 4, *layout[3:])))
+            self.assertIsNone(profile.lookup(0, (*layout[:-1], True)))
+            self.assertIsNone(profile.lookup(0, layout, (TRITON, CUTE32)))
+
+    @unittest.skipUnless(importlib.util.find_spec("triton"), "requires Triton")
+    def test_hopper_swiglu_ranges_follow_eligible_tiles(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        def sig(m):
+            return ("swiglu", "bf16", m, False)
+
+        def native(m):
+            (tile,) = f16._hopper_glu_shapes(m, True, 0)
+            return ("sm90_cute", (*tile, 0))
+
+        gemm = ("gemm", ())
+        entries = [(sig(m), native(m)) for m in (128, 192, 256, 288, 384, 512, 640, 768)]
+        entries.append((sig(352), gemm))
+        with self.generated_profile(entries, profile.Device("H200", (9, 0), 132)):
+            for m in (128, 129, 192, 193, 256, 257, 384, 390, 512, 513, 640, 641, 768):
+                with self.subTest(m=m):
+                    self.assertEqual(profile.lookup(0, sig(m), (native(m), gemm)), native(m))
+            self.assertEqual(profile.lookup(0, sig(352), (native(352), gemm)), gemm)
+            self.assertIsNone(profile.lookup(0, sig(800)))
 
     def test_decoder_generalizes_lengths_and_keeps_arithmetic_and_layout(self):
         tile = ("triton", (128, 64, 32))
         with self.generated_profile(
             [
                 (("conv", "fp16", 1, 120000, 192, 3, False, False), tile),
-                (("decoder_residual", "fp16", 1, 240000, 96, 9, True), ("cutedsl", ())),
+                (("decoder_residual", "fp16", 1, 240000, 96, 9, True, True), ("cutedsl", ())),
                 (("snake", "fp16", 1500, 768, True), ("cutedsl", (64,))),
             ]
         ):
@@ -161,15 +209,16 @@ class ProfileTests(unittest.TestCase):
                 ("triton", ()),
             )
             self.assertIsNone(profile.lookup(0, ("snake", "bf16", 1740, 768, True)))
-            sig = ("decoder_residual", "fp16", 2, 480000, 96, 9, True)
+            sig = ("decoder_residual", "fp16", 2, 480000, 96, 9, True, True)
             self.assertEqual(profile.lookup(0, sig), ("cutedsl", ()))
             self.assertEqual(profile.lookup(0, sig, (("conv", ()),)), ("conv", ()))
+            self.assertIsNone(profile.lookup(0, (*sig[:-2], False, True)))
             self.assertIsNone(profile.lookup(0, (*sig[:-1], False)))
 
     def test_cudnn_profile_retains_portable_tiles(self):
         cudnn = ("cudnn", ())
         cases = [
-            (("upsample", "bf16", 1, 125, 768, 12, True), ("triton", (64, 64))),
+            (("upsample", "bf16", 1, 125, 768, 12, True, False), ("triton", (64, 64))),
             (("conv", "fp16", 1, 240000, 96, 9, False, True), ("triton", (64, 32, 32))),
         ]
         with self.generated_profile([(sig, cudnn) for sig, _ in cases]):

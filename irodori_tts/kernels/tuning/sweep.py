@@ -237,8 +237,10 @@ class Sweep:
                 if c == 768 and is_hopper(self.device):
                     f16.snake(x, self.tensor(2 * c).add_(1))
                 weight = self.tensor(2 * c, 1, 2 * stride, c).permute(0, 3, 1, 2)
+                activated = (c == 96 or (c == 192 and t >= 2048)) and f16.hopper_cute(self.device)
+                post = self.tensor(c).add_(1) if activated else None
                 for wide in (True, False) if both and c != 96 else (True,):
-                    f16.upsample(x, weight, self.tensor(c), wide)
+                    f16.upsample(x, weight, self.tensor(c), wide, next_alpha=post)
                 t *= stride
                 x = self.tensor(1, t, c).transpose(1, 2)
                 bias = self.tensor(c)
@@ -255,9 +257,18 @@ class Sweep:
                 for wide in (True, False) if both and c == 96 else (c in (96, 768),):
                     for dilation in (1, 3, 9):
                         f16.decoder_conv(x, weight, bias, alpha=alpha, dilation=dilation, wide=wide)
-                        if c == 96:
+                        if c == 96 or (c == 192 and is_hopper(self.device)):
                             f16.decoder_residual(
-                                x, weight, bias, alpha, dilation, proj, bias, skip, wide=wide
+                                x,
+                                weight,
+                                bias,
+                                alpha,
+                                dilation,
+                                proj,
+                                bias,
+                                skip,
+                                wide=wide,
+                                next_alpha=post if dilation != 9 else None,
                             )
 
 

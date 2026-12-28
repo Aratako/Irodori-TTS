@@ -18,6 +18,26 @@ from irodori_tts.velocity_graphs import _PackedFrames
 )
 class HopperPagedAttentionTests(unittest.TestCase):
     @torch.inference_mode()
+    def test_final_norm_replay_rounds_gate_before_cancellation(self):
+        from irodori_tts.kernels.f16_dispatcher import final_norm
+        from irodori_tts.layers import RMSNorm
+        from tests.test_kernels import capture
+
+        rng = torch.Generator(device="cuda").manual_seed(44)
+        for dtype in (torch.float16, torch.bfloat16):
+            opts = {"device": "cuda", "dtype": dtype, "generator": rng}
+            x, update = torch.randn(2, 1, 129, 1280, **opts)
+            gate = torch.randn(1280, **opts)
+            layer = RMSNorm(1280).to(x)
+            layer.weight.normal_(generator=rng)
+            graph, y = capture(final_norm, (layer, x, update, gate), torch.cuda.Stream())
+            gate.neg_()
+            x[:, :1].copy_(-gate * update[:, :1])
+            graph.replay()
+            torch.testing.assert_close(y, layer(x + gate * update))
+            self.assertEqual(y[:, :1].count_nonzero().item(), 0)
+
+    @torch.inference_mode()
     def test_paged_gate_without_fa3_and_without_cute(self):
         from irodori_tts.kernels import f16_dispatcher as f16
         from irodori_tts.kernels import fa3
@@ -53,6 +73,92 @@ class HopperPagedAttentionTests(unittest.TestCase):
         if fa3.usable(q.device, q.dtype):
             with patch.object(f16, "_cute", return_value=None):
                 run()
+
+    @torch.inference_mode()
+    def test_shared_pages_with_large_scores_and_empty_keys(self):
+        from irodori_tts.kernels.cutedsl.sm90.attention import paged
+
+        opts = {"device": "cuda", "dtype": torch.bfloat16}
+        # Large equal scores must give each key an equal share. The second
+        # sequence has live queries but no keys, unlike the final padding row.
+        q = torch.full((1536, 20, 64), 5e4, **opts)
+        keys = torch.full((3, 1, 20, 64), 5e4, **opts)
+        values = torch.empty_like(keys)
+        for page, value in zip(values, (1, 3, 7), strict=True):
+            page.fill_(value)
+        layout = SimpleNamespace(
+            keys=keys,
+            values=values,
+            pages=torch.tensor(
+                [[[1, 2], [-1, -1], [2, 0], [1, 0], [0, 0]]], device="cuda", dtype=torch.int32
+            ).repeat(1, 1, 192),
+            counts=torch.tensor([384, 0, 1, 2, 1], device="cuda", dtype=torch.int32),
+            cu_q=torch.tensor([0, 384, 768, 1152, 1535, 1536], device="cuda", dtype=torch.int32),
+            max_q=384,
+        )
+        expected = torch.tensor([5, 0, 7, 2], **opts).repeat_interleave(384)
+        expected[-1] = 1
+        # n=64 pairs two query tiles at this medium clip width and batch size.
+        for n in (64, 112):
+            with self.subTest(n=n):
+                y = paged(q, layout, 0, n=n)
+                torch.testing.assert_close(y, expected[:, None, None].expand_as(y))
+
+    @torch.inference_mode()
+    def test_joined_projection_crosses_int32_offset_without_fa3(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+        from irodori_tts.kernels import fa3
+        from irodori_tts.kernels.cutedsl.sm90 import norm
+
+        if torch.cuda.mem_get_info()[0] < 10 << 30:
+            self.skipTest("large joined projection needs 10 GiB free")
+        # 70 requests × 4 CFG branches. The last sequence straddles 2**31
+        # elements in joined QKVG, but not in the contiguous output.
+        rows, frames, tokens = 280, 1500, 420032
+        opts = {"device": "cuda", "dtype": torch.float16}
+        mask = (torch.arange(1504, device="cuda") < frames).expand(rows, -1)
+        layout = _PackedFrames(mask, mask, tokens, 70, paged_layers=1)
+        context = torch.empty(70, 0, 1, 20, 64, **opts)
+        joined = torch.zeros(1, tokens, 5120, **opts)
+        last = slice((rows - 1) * frames, rows * frames)
+        joined[:, last].normal_(generator=torch.Generator(device="cuda").manual_seed(42))
+        q, k, v, gate = joined.chunk(4, -1)
+        scale = SimpleNamespace(weight=torch.ones(20, 64, **opts), eps=1e-6)
+        attn = SimpleNamespace(q_norm=scale, k_norm=scale)
+        angle = torch.zeros(1, tokens, 32, device="cuda")
+
+        def heads(t):
+            return t[0, last].view(frames, 20, 64).transpose(0, 1).float()
+
+        def normalized(t):
+            return F.rms_norm(heads(t), (64,), eps=scale.eps).half().float()
+
+        expected = F.scaled_dot_product_attention(normalized(q), normalized(k), heads(v))
+        expected = expected * heads(gate).sigmoid()
+        with patch.object(fa3, "usable", side_effect=AssertionError("unexpected FA3 probe")):
+            layout.prepare_pages(context, context)
+            norm.norm_rope(q, k, attn, angle.cos(), angle.sin(), v, layout.keys, layout.values)
+            actual = f16.paged_attention(q.view(tokens, 20, 64), layout, 0, gate)
+        torch.testing.assert_close(
+            actual[last].transpose(0, 1).float(), expected, atol=0.002, rtol=0.002
+        )
+
+    @torch.inference_mode()
+    def test_padding_sequence_exceeds_grid_z_limit(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        rows, tokens = 65535, 65536
+        mask = torch.ones(rows, 1, device="cuda", dtype=torch.bool)
+        layout = _PackedFrames(mask, mask, tokens, 1, paged_layers=1)
+        context = torch.empty(1, 0, 1, 20, 64, device="cuda", dtype=torch.bfloat16)
+        layout.prepare_pages(context, context)
+        layout.keys.zero_()
+        layout.values.fill_(1)
+        layout.values[0].fill_(2)
+        q = layout.keys[:, 0]
+        actual = f16.paged_attention(q, layout, 0)
+        self.assertTrue(torch.equal(actual[:rows], layout.values[:rows, 0]))
+        self.assertTrue(torch.equal(actual[-1], layout.values[0, 0]))
 
     @torch.inference_mode()
     def test_packed_qkvg_replay_updates_only_frame_pages(self):
@@ -128,9 +234,10 @@ class HopperPagedAttentionTests(unittest.TestCase):
         for dtype in (torch.float16, torch.bfloat16):
             with self.subTest(dtype=dtype):
                 opts = {"device": "cuda", "dtype": dtype, "generator": generator}
-                qkvg = torch.randn(3, 512, 4, 20, 64, **opts)
+                # The 64-key kernel uses two consumer groups at this graph width.
+                qkvg = torch.randn(3, 768, 4, 20, 64, **opts)
                 keys, values = torch.randn(2, 2, 83, 2, 20, 64, **opts)
-                mask = torch.zeros(3, 512, dtype=torch.bool, device="cuda")
+                mask = torch.zeros(3, 768, dtype=torch.bool, device="cuda")
                 context = torch.zeros(3, 83, dtype=torch.bool, device="cuda")
 
                 # The same graph must handle a partial tile, an empty row, and a
@@ -143,7 +250,14 @@ class HopperPagedAttentionTests(unittest.TestCase):
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph, stream=stream):
                     outputs, restore = self._attend(mask, context, keys, values, qkvg)
-                for lengths in ((0, 125, 125), (64, 63, 120), (82, 82, 82), (511, 64, 65)):
+                for lengths in (
+                    (0, 1, 0),
+                    (0, 125, 125),
+                    (64, 63, 120),
+                    (82, 82, 82),
+                    (511, 64, 65),
+                    (0, 512, 128),
+                ):
                     order = torch.rand(mask.shape, device="cuda", generator=generator).argsort(1)
                     mask.copy_(order < torch.tensor(lengths, device="cuda")[:, None])
                     context.copy_(

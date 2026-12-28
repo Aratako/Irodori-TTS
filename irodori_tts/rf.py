@@ -16,6 +16,7 @@ import torch
 
 from .conditions import CONDITION_NAMES, Conditions
 from .guidance import CfgGuidance
+from .kernels.flash import is_hopper
 from .model import ContextKV, TextToLatentRFDiT
 from .speaker_inversion import SPEAKER_INVERSION_UNCOND_MODES
 from .velocity_graphs import VelocityGraphs
@@ -355,7 +356,8 @@ def sample_euler_rf_cfg(
     independent = cfg_guidance_mode == "independent"
 
     t_schedule = _time_schedule(num_steps, t_schedule_mode, sway_coeff, device)
-    times = t_schedule[:-1].tolist()
+    host_schedule = t_schedule.cpu()
+    times = host_schedule[:-1].tolist()
 
     # Guided conditions with their scales, and the branch that drops each of them.
     scales = {
@@ -436,12 +438,19 @@ def sample_euler_rf_cfg(
 
     fuse_step = (
         reuse
-        and velocity_graphs.fused
+        and (velocity_graphs.fused or (velocity_graphs.paged and is_hopper(device)))
         and tag_rows is None
         and (rescale_k is None or rescale_sigma is None)
     )
     if fuse_step:
         from .kernels.triton.guidance import guided_step
+
+        # TorchOps multiplies by a zero-dimensional time tensor, rounding the
+        # step to the activation dtype. FusedOps uses the full FP32 scalar.
+        steps = host_schedule.diff()
+        if not velocity_graphs.fused:
+            steps = steps.to(dtype)
+        step_sizes = steps.tolist()
 
     if reuse:
         # Each CFG phase shares one row of the modulation table across its branches.
@@ -533,8 +542,7 @@ def sample_euler_rf_cfg(
             factors = tuple(
                 float(tag_coefs[i] if name == "tag" else scales[name]) for name in active
             )
-            next_time = times[i + 1] if i + 1 < num_steps else 0.0
-            x_t = guided_step(x_t, velocities, factors, next_time - times[i])
+            x_t = guided_step(x_t, velocities, factors, step_sizes[i])
             continue
         if not active:
             v = evaluate("cond", x_t, tt, latent_mask)

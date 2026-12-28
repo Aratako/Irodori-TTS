@@ -56,10 +56,9 @@ class ChannelsLastConv(torch.nn.Module):
             and self.bias is not None
         )
 
-    def forward(self, x, *, bias=True):
-        if (
+    def _can_upsample(self, x):
+        return (
             self.fast_upsample
-            and bias
             and x.is_cuda
             and x.dtype == self.weight.dtype == self.bias.dtype in (torch.float16, torch.bfloat16)
             and x.device == self.weight.device == self.bias.device
@@ -68,11 +67,11 @@ class ChannelsLastConv(torch.nn.Module):
             and self.weight.is_contiguous(memory_format=torch.channels_last)
             and x.numel() > 0
             and x.size(0) <= 65535
-        ):
-            return upsample(x, self.weight, self.bias, self.wide_upsample)
-        if (
+        )
+
+    def _can_mono(self, x):
+        return (
             self.mono
-            and bias
             and x.dtype == self.weight.dtype == self.bias.dtype in (torch.float16, torch.bfloat16)
             and x.device == self.weight.device == self.bias.device
             and x.size(1) == 96
@@ -81,7 +80,12 @@ class ChannelsLastConv(torch.nn.Module):
             and x.transpose(1, 2).is_contiguous()
             and self.weight.is_contiguous(memory_format=torch.channels_last)
             and hopper_cute(x.device)
-        ):
+        )
+
+    def forward(self, x, *, bias=True):
+        if bias and self._can_upsample(x):
+            return upsample(x, self.weight, self.bias, self.wide_upsample)
+        if bias and self._can_mono(x):
             from .kernels.cutedsl.sm90.upsample import mono
 
             return mono(x, self.weight, self.bias)
@@ -139,20 +143,68 @@ class SnakeResidual(torch.nn.Module):
             and x.numel() > 0
             and x.size(0) <= 65535
         ):
-            return decoder_residual(
-                first(x),
-                conv.weight,
-                conv.bias,
-                second.alpha,
-                self.dilation,
-                out.weight,
-                out.bias,
-                x,
-                wide=self.wide,
-            )
+            return self._after_snake(first(x), x)
         y = conv(first(x), bias=False)
         y = snake(y, second.alpha, bias=conv.bias)
         return snake(out(y, bias=False), None, bias=out.bias, skip=x)
+
+    def _after_snake(self, activated, skip, next_alpha=None):
+        _, conv, second, out = self.block
+        return decoder_residual(
+            activated,
+            conv.weight,
+            conv.bias,
+            second.alpha,
+            self.dilation,
+            out.weight,
+            out.bias,
+            skip,
+            wide=self.wide,
+            next_alpha=next_alpha,
+        )
+
+
+class _DecoderStage(torch.nn.Module):
+    """Keep the DACVAE block indices and pass both residual inputs between kernels."""
+
+    def __init__(self, block):
+        super().__init__()
+        self.block = block
+
+    def forward(self, x):
+        x = self.block[0](x)
+        up, first, middle, last = (self.block[i] for i in (1, 4, 5, 8))
+        # At 192 channels, short grids don't amortize the extra epilogue work.
+        if (
+            (up.channels == 192 and x.size(2) < 2048)
+            or not up._can_upsample(x)
+            or not hopper_cute(x.device)
+        ):
+            x = up(x)
+            x = first(x)
+            x = middle(x)
+            return last(x)
+
+        # Only the upsample result is reused in place, never the stage input.
+        skip, h = upsample(x, up.weight, up.bias, up.wide_upsample, next_alpha=first.block[0].alpha)
+        del x
+        skip, h = first._after_snake(h, skip, middle.block[0].alpha)
+        skip, h = middle._after_snake(h, skip, last.block[0].alpha)
+        return last._after_snake(h, skip)
+
+
+class _MonoHead(torch.nn.Sequential):
+    def forward(self, x):
+        activation, conv, tanh, tail = self
+        if (
+            not conv._can_mono(x)
+            or activation.alpha.dtype != x.dtype
+            or activation.alpha.device != x.device
+        ):
+            return super().forward(x)
+        from .kernels.cutedsl.sm90.upsample import mono
+
+        return tail(tanh(mono(x, conv.weight, conv.bias, activation.alpha)))
 
 
 def prepare_codec(module, *, in_decoder=False, decoder_fp16_accum=False):
@@ -189,6 +241,34 @@ def prepare_codec(module, *, in_decoder=False, decoder_fp16_accum=False):
                 in_decoder=in_decoder or name == "decoder",
                 decoder_fp16_accum=decoder_fp16_accum,
             )
+            if in_decoder and isinstance(child, DecoderBlock):
+                block = child.block
+                up = block[1]
+                if (
+                    isinstance(up, ChannelsLastConv)
+                    and up.fast_upsample
+                    and up.channels in (96, 192)
+                    and isinstance(block[9], torch.nn.Identity)
+                    and all(
+                        isinstance(block[i], SnakeResidual)
+                        and block[i].fused_decoder
+                        and block[i].block[0].alpha.numel() == up.channels
+                        for i in (4, 5, 8)
+                    )
+                ):
+                    setattr(module, name, _DecoderStage(block))
+            if (
+                in_decoder
+                and name == "pre"
+                and isinstance(child, torch.nn.Sequential)
+                and len(child) == 4
+                and isinstance(child[0], Snake)
+                and isinstance(child[1], ChannelsLastConv)
+                and child[1].mono
+                and child[0].alpha.numel() == 96
+                and child[0].alpha.is_contiguous()
+            ):
+                setattr(module, name, _MonoHead(*child))
             if isinstance(child, ResidualUnit) and len(child.block) == 4:
                 first, conv, second, out = child.block
                 if (

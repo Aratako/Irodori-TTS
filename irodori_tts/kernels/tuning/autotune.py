@@ -27,7 +27,7 @@ _log = logging.getLogger(__name__)
 # Timing separate GEMM and SwiGLU launches can itself tune the GEMM.
 _lock = RLock()
 # Increment when the implementation changes without a change in shape or choices.
-KERNEL_REVISION = 24
+KERNEL_REVISION = 27
 _DTYPES = {torch.float16: "fp16", torch.bfloat16: "bf16"}
 
 
