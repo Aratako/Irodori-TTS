@@ -445,7 +445,8 @@ Irodori-TTS/
 │   ├── dataset.py              # Manifest index, dataset, collator
 │   ├── tokenizer.py            # Tokenizer wrapper and strict length checks
 │   ├── text_normalization.py   # Text normalization and tag handling
-│   ├── token_split.py          # Optional rare-token splitting at inference
+│   ├── token_split.py          # Splitting of words that v5 misreads, at inference
+│   ├── v5_token_splits.tsv     # Those words and their replacement tokens
 │   ├── lora.py                 # LoRA presets and adapter loading
 │   ├── speaker_inversion.py    # Speaker Inversion embedding
 │   ├── quantization.py         # torchao quantization and checkpoint layout

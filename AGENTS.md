@@ -51,6 +51,7 @@ Where to make which kind of change:
 | Inference requests and runtime | `irodori_tts/request.py`, `inference_runtime.py`, `reference.py` |
 | Checkpoint formats, loading, export | `irodori_tts/checkpoint.py`, `initialization.py`, `convert_checkpoint_to_safetensors.py` |
 | Data, tokenization, text | `irodori_tts/dataset.py`, `tokenizer.py`, `text_normalization.py`, `prepare_manifest.py` |
+| Words that v5 misreads as one token | `irodori_tts/v5_token_splits.tsv` (the words), `token_split.py` (`python -m irodori_tts.token_split`) |
 | Training options | `irodori_tts/training/cli.py` |
 | Which base checkpoint a run may start from | `irodori_tts/training/checkpoint_init.py` |
 | Train/validation split, samplers, resume position in the data | `irodori_tts/training/data.py` |

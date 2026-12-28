@@ -31,7 +31,15 @@ from irodori_tts.request import check_condition_inputs
 ALL_SOURCES = (SPEAKER_NONE, SPEAKER_VOICE_CAPTION, SPEAKER_REFERENCE, SPEAKER_EMBEDDING)
 
 
-def stub_runtime(*, meanflow=False, voice_dropout=None, duration_predictor=True, clip_frames=1500):
+def stub_runtime(
+    *,
+    meanflow=False,
+    voice_dropout=None,
+    duration_predictor=True,
+    clip_frames=1500,
+    split_rare_tokens=False,
+    rare_token_splitter=None,
+):
     """What CheckpointTraits and the actions read from a runtime, with a synthesize() that
     records its request."""
     seen = []
@@ -58,7 +66,12 @@ def stub_runtime(*, meanflow=False, voice_dropout=None, duration_predictor=True,
         train_cfg=None if voice_dropout is None else {"voice_condition_dropout": voice_dropout},
         defaults=SimpleNamespace(max_clip_frames=clip_frames),
         watermarker=SimpleNamespace(ready=False),
-        key=RuntimeKey(checkpoint="model.safetensors", model_device="cpu"),
+        key=RuntimeKey(
+            checkpoint="model.safetensors",
+            model_device="cpu",
+            split_rare_tokens=split_rare_tokens,
+        ),
+        tokenizer=SimpleNamespace(rare_token_splitter=rare_token_splitter),
         synthesize=synthesize,
         seen=seen,
     )
@@ -553,10 +566,24 @@ class GradioAppTests(unittest.TestCase):
         self.assertIn("voice caption: not available", status)
         self.assertIn("SilentCipher watermark is unavailable", status)
 
+    def test_status_reports_whether_misread_words_are_split(self):
+        def line(**stub):
+            status = gradio_app.describe_runtime(stub_runtime(**stub), loaded_now=False)
+            return [text for text in status.splitlines() if "misread words" in text]
+
+        self.assertEqual(line(), [])
+        self.assertEqual(
+            line(split_rare_tokens=True, rare_token_splitter=object()),
+            ["splitting of misread words: on"],
+        )
+        # Requested, but the list is for the vocabulary of another tokenizer.
+        (unavailable,) = line(split_rare_tokens=True)
+        self.assertIn("splitting of misread words: unavailable", unavailable)
+
     def test_runtime_errors_become_page_errors(self):
         @gradio_app._readable_errors
         def load():
-            raise ValueError("split_rare_tokens is only available for checkpoints that use X")
+            raise ValueError("low_vram requires a CUDA model or codec device")
 
-        with self.assertRaisesRegex(gr.Error, "split_rare_tokens is only available"):
+        with self.assertRaisesRegex(gr.Error, "low_vram requires a CUDA model"):
             load()

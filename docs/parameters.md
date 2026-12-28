@@ -390,7 +390,7 @@ reports that in the result's `messages`.
 | `model_deterministic` | `--model-deterministic` / `--no-model-deterministic` | `True` | Exclude atomic split-K reductions from fused FP16 and BF16 DiT projections. Fixed-order split-K remains available. |
 | `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |
 | `codec_deterministic_decode` | `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Decode with the deterministic path of the codec. |
-| `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `False` | Encode the text without rare long tokens of the `sbintuitions/modernbert-ja-310m` tokenizer (an error for a checkpoint with another tokenizer). Captions and tags are not affected. Off by default: the rule has not been evaluated on v5. |
+| `split_rare_tokens` | `--split-rare-tokens` / `--no-split-rare-tokens` | `False` | Split or replace the [listed words that v5 misreads](inference.md#words-that-v5-misreads) as one token. Captions and tags are not affected. No effect for a checkpoint with another tokenizer than `sbintuitions/modernbert-ja-310m`. |
 
 ### `SamplingRequest`: text, captions and adapter
 
@@ -508,12 +508,13 @@ length, seed and number of candidates may differ. A key of `None` (a request wit
 
 ### Public names of `irodori_tts.inference_runtime`
 
-`InferenceRuntime` (`from_key`, `synthesize`, `synthesize_batch`, `unload`), `RuntimeKey`,
-`SamplingRequest`, `SamplingResult`, `batch_compatibility_key`, `get_cached_runtime`,
-`clear_cached_runtime`, `default_runtime_device`, `list_available_runtime_devices`,
-`list_available_runtime_precisions`, `download_hf_checkpoint` and `save_wav`.
+`InferenceRuntime` (`from_key`, `synthesize`, `synthesize_batch`, `set_split_rare_tokens`,
+`unload`), `RuntimeKey`, `SamplingRequest`, `SamplingResult`, `batch_compatibility_key`,
+`get_cached_runtime`, `clear_cached_runtime`, `default_runtime_device`,
+`list_available_runtime_devices`, `list_available_runtime_precisions`,
+`download_hf_checkpoint` and `save_wav`.
 `get_cached_runtime(key)` keeps one runtime per process and replaces it when the key
-changes.
+changes; a change of `split_rare_tokens` alone switches the loaded runtime instead.
 
 ## `gradio_app.py`
 

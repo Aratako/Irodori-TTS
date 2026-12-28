@@ -39,6 +39,7 @@ The examples use `infer.py`. The Gradio web UI (`gradio_app.py`) and the Python 
   - [Tuning](#tuning)
 - [Fast decoder](#fast-decoder)
 - [MeanFlow model](#meanflow-model)
+- [Words that v5 misreads](#words-that-v5-misreads)
 - [When the result is not what you wanted](#when-the-result-is-not-what-you-wanted)
 
 ## The inputs at a glance
@@ -678,6 +679,30 @@ uv run --no-sync python infer.py \
   --ref-wav path/to/reference.wav \
   --style-caption "明るく元気な話し方。テンポはやや速めで、はきはきと発音する。" \
   --output-wav outputs/meanflow.wav
+```
+
+## Words that v5 misreads
+
+The tokenizer keeps many long phrases and words as one token. v5 garbles some of those that
+were rare in its training data, such as 源泉徴収票 or all-caps `GOOGLE`, although it reads them
+correctly when split into shorter tokens or mapped to a better-trained letter-case token.
+`irodori_tts/v5_token_splits.tsv` lists such words with their replacement tokens, and the
+runtime can apply it to the spoken text (not to captions or tags). Words that are not listed
+keep their tokens, and the input string is not rewritten.
+
+This is off by default. To turn it on, use `--split-rare-tokens`,
+`RuntimeKey(..., split_rare_tokens=True)` or check **Split misread words**, which takes effect
+without loading the model again.
+
+To add a word, add a line to `irodori_tts/v5_token_splits.tsv`. The first command shows how
+words are tokenized, with candidate lines for those that are not listed; the second checks the
+whole file against the `sbintuitions/modernbert-ja-310m` vocabulary. A listed word cannot be part
+of another word's replacement, so the first command also names the lines that already use the word;
+change those lines together with the new one:
+
+```bash
+uv run --no-sync python -m irodori_tts.token_split 源泉徴収票 HashMap GOOGLE
+uv run --no-sync python -m irodori_tts.token_split
 ```
 
 ## When the result is not what you wanted

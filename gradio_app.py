@@ -47,6 +47,7 @@ from irodori_tts.request import (
     DEFAULT_RF_STEPS,
     DEFAULT_SPEAKER_KV_MIN_T,
 )
+from irodori_tts.token_split import SPLIT_TOKENIZER_REPO
 
 DEFAULT_HF_CHECKPOINT = "Aratako/Irodori-TTS-v5-Small"
 MAX_CANDIDATES = 32
@@ -357,7 +358,13 @@ def describe_runtime(runtime: InferenceRuntime, *, loaded_now: bool) -> str:
     if not traits.supports_voice_caption:
         lines.append("voice caption: not available (distilled without voice captions)")
     if key.split_rare_tokens:
-        lines.append("rare-token splitting: on")
+        if runtime.tokenizer.rare_token_splitter is not None:
+            lines.append("splitting of misread words: on")
+        else:
+            lines.append(
+                "splitting of misread words: unavailable (the word list is for the "
+                f"{SPLIT_TOKENIZER_REPO} tokenizer)"
+            )
     if not runtime.watermarker.ready:
         lines.append(
             "warning: SilentCipher watermark is unavailable; generated audio will not be "
@@ -769,9 +776,9 @@ def _build_model_section(
                     value=KEY_DEFAULTS["pin_memory"],
                 )
                 c["split_rare_tokens"] = gr.Checkbox(
-                    label="Split rare tokens",
-                    info="Encode the text without rare long tokens, which the model can "
-                    "misread. Only for checkpoints with the tokenizer the rule was tuned on.",
+                    label="Split misread words",
+                    info="Replace the listed words that v5 misreads as one token with tokens "
+                    "that it reads correctly (shorter pieces or another letter case).",
                     value=KEY_DEFAULTS["split_rare_tokens"],
                 )
         with gr.Row():

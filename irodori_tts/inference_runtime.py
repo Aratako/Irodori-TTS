@@ -138,8 +138,8 @@ class RuntimeKey:
     codec_precision: str = "fp32"
     codec_deterministic_encode: bool = True
     codec_deterministic_decode: bool = True
-    # Encode reading text without rare long tokens (see token_split.py). The rule was tuned
-    # on v4.1 Small and is not evaluated on v5 yet.
+    # Split the words that v5 misreads as one token in reading text (see token_split.py). No
+    # effect for a checkpoint with another tokenizer than the one the words are listed for.
     split_rare_tokens: bool = False
     low_vram: bool = False
     pin_memory: bool = True
@@ -208,17 +208,10 @@ class InferenceRuntime:
         self.model_cfg = model_cfg
         self.train_cfg = train_cfg
         self.model = model
-        # Captions always use the tokenizer as trained; reading text can avoid rare tokens.
+        # Captions always use the tokenizer as trained; reading text can split listed words.
         self.caption_tokenizer = tokenizer
-        self.tokenizer = tokenizer
-        if key.split_rare_tokens:
-            if model_cfg.text_tokenizer_repo != SPLIT_TOKENIZER_REPO:
-                raise ValueError(
-                    "split_rare_tokens is only available for checkpoints that use the "
-                    f"{SPLIT_TOKENIZER_REPO} tokenizer (its thresholds are on that tokenizer's "
-                    f"score scale); this checkpoint uses {model_cfg.text_tokenizer_repo}."
-                )
-            self.tokenizer = tokenizer.with_rare_token_split()
+        self._infer_lock = threading.Lock()
+        self.set_split_rare_tokens(key.split_rare_tokens)
         self.codec = codec
         self._host_parameters: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
         if key.low_vram:
@@ -235,7 +228,6 @@ class InferenceRuntime:
             self._release_cuda_cache()
         self.defaults = InferenceDefaults.from_train_config(train_cfg)
         self.watermarker = SilentCipherWatermarker(device=str(self.codec_device))
-        self._infer_lock = threading.Lock()
         self._active_weights: str | None = None
         self._model_dtype = next(self.model.parameters()).dtype
         # Adapter directory -> name of the adapter once it is loaded into the model.
@@ -339,6 +331,16 @@ class InferenceRuntime:
         if not offload_model:
             runtime._packed_projections = projections
         return runtime
+
+    def set_split_rare_tokens(self, enabled: bool) -> None:
+        """Turn ``RuntimeKey.split_rare_tokens`` on or off; the loaded weights stay as they are."""
+        enabled = bool(enabled)
+        tokenizer = self.caption_tokenizer
+        if enabled and self.model_cfg.text_tokenizer_repo == SPLIT_TOKENIZER_REPO:
+            tokenizer = tokenizer.with_rare_token_split()
+        with self._infer_lock:
+            self.tokenizer = tokenizer
+            self.key = replace(self.key, split_rare_tokens=enabled)
 
     def unload(self) -> None:
         """Drop the model, tokenizer and codec and release their device memory. The runtime
@@ -1448,23 +1450,27 @@ class InferenceRuntime:
 
 # One runtime shared by a process, for callers that serve one model at a time.
 _RUNTIME_CACHE_LOCK = threading.Lock()
-_RUNTIME_CACHE_KEY: RuntimeKey | None = None
 _RUNTIME_CACHE_VALUE: InferenceRuntime | None = None
 
 
 def get_cached_runtime(key: RuntimeKey) -> tuple[InferenceRuntime, bool]:
     """The process-wide runtime for ``key`` and whether this call loaded it.
 
-    A runtime for another key is unloaded once the new one is built.
+    A runtime for another key is unloaded once the new one is built. If the keys differ only
+    in ``split_rare_tokens``, the loaded runtime is switched and kept.
     """
-    global _RUNTIME_CACHE_KEY, _RUNTIME_CACHE_VALUE
+    global _RUNTIME_CACHE_VALUE
     with _RUNTIME_CACHE_LOCK:
-        if _RUNTIME_CACHE_VALUE is not None and _RUNTIME_CACHE_KEY == key:
-            return _RUNTIME_CACHE_VALUE, False
-
         old_runtime = _RUNTIME_CACHE_VALUE
+        # Compare with the runtime's own key: set_split_rare_tokens() changes it.
+        if old_runtime is not None:
+            cached_key = old_runtime.key
+            if replace(cached_key, split_rare_tokens=key.split_rare_tokens) == key:
+                if cached_key != key:
+                    old_runtime.set_split_rare_tokens(key.split_rare_tokens)
+                return old_runtime, False
+
         runtime = InferenceRuntime.from_key(key)
-        _RUNTIME_CACHE_KEY = key
         _RUNTIME_CACHE_VALUE = runtime
 
     if old_runtime is not None:
@@ -1475,10 +1481,9 @@ def get_cached_runtime(key: RuntimeKey) -> tuple[InferenceRuntime, bool]:
 
 def clear_cached_runtime() -> None:
     """Unload the process-wide runtime, if there is one."""
-    global _RUNTIME_CACHE_KEY, _RUNTIME_CACHE_VALUE
+    global _RUNTIME_CACHE_VALUE
     with _RUNTIME_CACHE_LOCK:
         runtime = _RUNTIME_CACHE_VALUE
-        _RUNTIME_CACHE_KEY = None
         _RUNTIME_CACHE_VALUE = None
 
     if runtime is not None:
