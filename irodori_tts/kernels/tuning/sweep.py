@@ -77,7 +77,9 @@ class Sweep:
             # up to the largest requested batch.
             sizes.update(self.scaled_rows(range(64, 4 * _FRAME_BUCKETS[-1] + 1, 64)))
         sizes.update(tokens for _, _, _, _, tokens in self.paged_layouts())
-        return sorted(sizes)
+        # Start with the largest outputs so both the warmup allocator and the
+        # private CUDA graph pool can reuse their blocks for smaller trials.
+        return sorted(sizes, reverse=True)
 
     def tensor(self, *shape):
         return torch.empty(shape, dtype=self.dtype, device=self.device).normal_(std=0.02)
@@ -126,7 +128,7 @@ class Sweep:
 
         weight = self.tensor(5120, 1280)
         attn = self._attention_weights()
-        for batch, b, t, live, tokens in self.paged_layouts():
+        for batch, b, t, live, tokens in sorted(self.paged_layouts(), key=lambda x: -x[-1]):
             mask = self.mask(b, t)
             mask[:, live:] = False
             x = self.tensor(1, tokens, 1280)
@@ -137,13 +139,14 @@ class Sweep:
                 layout.prepare_pages(*self.tensor(2, batch, width, 12, 20, 64), fused=True)
                 # Use the winning projection's actual Q and gate strides.
                 positions = layout.take % t
-                q, _, combined = f16.qkvg(
+                q, k, combined = f16.qkvg(
                     x, weight, attn, positions, (layout.keys, layout.values), fp16_accum=half
                 )
                 f16.warp_paged_attention(q[0], layout, 0, combined, half)
+                del q, k, combined, layout
 
     def encoder(self, batch):
-        for t in (32, 128, 384, 768, 1504) if self.full else (128,):
+        for t in (1504, 768, 384, 128, 32) if self.full else (128,):
             # Latent encoder V and gate are views into a joined projection.
             joined = self.tensor(batch, t, 4 * 768)
             v = joined[..., 2 * 768 : 3 * 768].view(batch, t, 12, 64)
@@ -197,7 +200,7 @@ class Sweep:
         # DACVAE keeps the 96-channel upsample wide and uses FP32 for the
         # pointwise residual regardless of the decoder accumulation setting.
         both = self.full and self.dtype == torch.float16
-        for seconds in (5, 10, 15, 30, 60) if self.full else (5,):
+        for seconds in (60, 30, 15, 10, 5) if self.full else (5,):
             t = seconds * 25
             for c, stride in ((768, 12), (384, 10), (192, 8), (96, 2)):
                 x = self.tensor(1, t, 2 * c).transpose(1, 2)
@@ -242,14 +245,21 @@ def run(device, full, batches=(1,)):
                         f"Measuring {dtype} projections and attention, fp16_accum={half}",
                         flush=True,
                     )
-                    sweep.projections(half)
+                    try:
+                        sweep.projections(half)
+                    finally:
+                        # The pool owner keeps graph scratch reserved even across empty_cache().
+                        autotune._projection_resources.cache_clear()
+                        torch.cuda.empty_cache()
                     sweep.paged_attention(half)
+                    torch.cuda.empty_cache()
                 print(f"Measuring {dtype} conditioning", flush=True)
-                for batch in batches:
+                for batch in sorted(batches, reverse=True):
                     sweep.encoder(batch)
                     sweep.duration(batch)
             print(f"Measuring {dtype} decoder", flush=True)
             sweep.decoder()
+            torch.cuda.empty_cache()
         # A non-atomic winner also wins in the restricted candidate set.
         for sig, choice in autotune.measurements(device):
             if sig[0] != "gemm" or choice[0] != "triton_atomic":

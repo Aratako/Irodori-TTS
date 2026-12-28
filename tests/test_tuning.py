@@ -416,7 +416,9 @@ class TuningTests(unittest.TestCase):
         self.assertIn((1, 1, 1504, 1500, 1504), layouts)
         self.assertIn((8, 32, 128, 125, 4032), layouts)
         rows = sweep.packed_rows()
-        self.assertEqual(rows.count(8 * 128), 1)
+        # Each larger output would reserve another block in the graph pool.
+        self.assertEqual(rows, sorted(set(rows), reverse=True))
+        self.assertIn(8 * 128, rows)
         self.assertTrue({tokens for *_, tokens in layouts}.issubset(sweep.fused_rows()))
         self.assertTrue(sweep.fused_rows().issubset(rows))
         self.assertEqual(len(layouts), len({(b, t, n) for _, b, t, _, n in layouts}))
