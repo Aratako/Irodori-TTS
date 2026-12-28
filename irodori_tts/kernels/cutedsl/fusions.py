@@ -45,10 +45,8 @@ def build_qk(threads):
         q: cute.Tensor,
         wq: cute.Tensor,
         wk: cute.Tensor,
-        start: cute.Tensor,
-        b: c.Int32,
-        t: c.Int32,
-        length: c.Int32,
+        positions: cute.Tensor,
+        rows: c.Int32,
         eps: c.Float32,
     ):
         tid, _, _ = cute.arch.thread_idx()
@@ -56,14 +54,12 @@ def build_qk(threads):
         idx = bid * threads + tid
         row = idx // 160
         col = idx % 160
-        if row < b * t:
-            batch = row // t
-            dst = (batch * length + row % t) * 160 + col
-            pos = c.Float32(c.Int32(start[batch]) + row % t)
+        if row < rows:
+            pos = c.Float32(c.Int32(positions[row]))
             src = row * 640 + col
             a = read(x, src).to(c.Float32)
             h = read(x, src + 160).to(c.Float32)
-            write(v, dst, read(x, src + 320))
+            write(v, idx, read(x, src + 320))
             u = (a * a).reduce(cute.ReductionOp.ADD, c.Float32(0.0), 0)
             z = (h * h).reduce(cute.ReductionOp.ADD, c.Float32(0.0), 0)
             ai = cute.math.rsqrt(
@@ -93,7 +89,7 @@ def build_qk(threads):
                     hh[j * 2] = hr * cs - hv * sn
                     hh[j * 2 + 1] = hr * sn + hv * cs
             write(q, idx, aa.load())
-            write(k, dst, hh.load())
+            write(k, idx, hh.load())
 
     @cute.jit
     def launch(
@@ -103,15 +99,13 @@ def build_qk(threads):
         q: cute.Tensor,
         wq: cute.Tensor,
         wk: cute.Tensor,
-        start: cute.Tensor,
-        b: c.Int32,
-        t: c.Int32,
-        length: c.Int32,
+        positions: cute.Tensor,
+        rows: c.Int32,
         eps: c.Float32,
         stream,
     ):
-        kernel(x, k, v, q, wq, wk, start, b, t, length, eps).launch(
-            grid=[cute.ceil_div(b * t * 160, threads), 1, 1], block=[threads, 1, 1], stream=stream
+        kernel(x, k, v, q, wq, wk, positions, rows, eps).launch(
+            grid=[cute.ceil_div(rows * 160, threads), 1, 1], block=[threads, 1, 1], stream=stream
         )
 
     return launch
@@ -126,15 +120,13 @@ def compile_qk(device, dtype, threads):
             *[fake(element_type(dtype)) for _ in range(6)],
             fake(c.Int64, 8),
             c.Int32(0),
-            c.Int32(0),
-            c.Int32(0),
             c.Float32(0.0),
             stream,
             options="--enable-tvm-ffi",
         )
 
 
-def qk(x, attn, start, kv, threads=128):
+def qk(x, attn, positions, kv, threads=128):
     b, t, _ = x.shape
     k, v = kv
     q = x.new_empty(b, t, 20, 64)
@@ -145,10 +137,8 @@ def qk(x, attn, start, kv, threads=128):
         q.view(-1),
         attn.q_norm.weight.view(-1),
         attn.k_norm.weight.view(-1),
-        start.contiguous().view(-1),
-        b,
-        t,
-        k.size(1),
+        positions.contiguous().view(-1),
+        b * t,
         attn.q_norm.eps,
     )
     return q, k

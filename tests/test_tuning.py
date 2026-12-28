@@ -5,6 +5,7 @@ import json
 import os
 import unittest
 from contextlib import contextmanager, nullcontext
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -21,9 +22,22 @@ TRITON = ("triton", (64, 4, 3))
 CUTE32 = ("cutedsl", (32,))
 CUTE64 = ("cutedsl", (64,))
 DESKTOP = profile.Device("GeForce RTX 5080", (12, 0), 84)
+ENVIRONMENT = {"revision": profile.MIN_PROFILE_REVISION}
 
 
 class ProfileTests(unittest.TestCase):
+    def test_projection_order_depends_on_activation_footprint(self):
+        from irodori_tts.kernels.tuning import projection_orders
+
+        props = SimpleNamespace(L2_cache_size=48 << 20)
+        with patch.object(torch.cuda, "get_device_properties", return_value=props):
+            x = torch.empty(25, 1024, 1024, device="meta", dtype=torch.half)
+            self.assertEqual(projection_orders(x[:7], 1280), (0,))
+            self.assertEqual(projection_orders(x[:8], 1280), (0, 1))
+            self.assertEqual(projection_orders(x[:24], 1280), (1, 0))
+            self.assertEqual(projection_orders(x.to(torch.bfloat16), 1280), (1,))
+            self.assertEqual(projection_orders(x, 32768), (0,))
+
     def tearDown(self):
         profile.lookup.cache_clear()
         profile._profiles.cache_clear()
@@ -32,12 +46,12 @@ class ProfileTests(unittest.TestCase):
     def generated_profile(self, entries):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "example.json"
-            doc = generalize(profile.document(DESKTOP, {}, entries))
+            doc = generalize(profile.document(DESKTOP, ENVIRONMENT, entries))
             path.write_text(json.dumps(doc))
             profiles = profile.registry(path.parent)
         with (
             patch.object(profile, "identify", return_value=DESKTOP),
-            patch.object(profile, "_profiles", return_value=(profiles, {})),
+            patch.object(profile, "_profiles", return_value=profiles),
         ):
             yield
 
@@ -56,6 +70,24 @@ class ProfileTests(unittest.TestCase):
             self.assertIsNone(profile.lookup(0, sig(640, half=False)))
             self.assertIsNone(profile.lookup(0, ("gemm", "fp16", 640, 1280, 1280, True)))
 
+    def test_projection_order_survives_profile_export_and_cache_boundaries(self):
+        sig = ("gemm", "fp16", 8192, 1280, 3680, True)
+        tile = ("triton", (128, 128))
+        row = ("triton", (128, 128, 0))
+        column = ("triton", (128, 128, 1))
+
+        def options(orders):
+            return profile.projection_options("gemm", (CUBLAS, tile), orders)
+
+        self.assertEqual(options((1, 0)), (CUBLAS, column, row))
+        with self.generated_profile([(sig, row)]):
+            self.assertEqual(profile.lookup(0, sig, options((1, 0))), row)
+            self.assertEqual(profile.lookup(0, sig, options((1,))), column)
+            self.assertEqual(profile.lookup(0, sig, options((0,))), tile)
+        profile.lookup.cache_clear()
+        with self.generated_profile([(sig, tile)]):
+            self.assertEqual(profile.lookup(0, sig, options((1, 0))), column)
+
     def test_atomic_and_deterministic_gemm_ranges_share_boundaries(self):
         def sig(m):
             return ("gemm", "fp16", m, 1280, 3680, True)
@@ -68,14 +100,15 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile.lookup(0, sig(256), (atomic, split, CUBLAS)), atomic)
             self.assertEqual(profile.lookup(0, sig(257), (atomic, split, CUBLAS)), CUBLAS)
 
-    def test_attention_ranges_preserve_context_and_batch_exceptions(self):
-        def sig(batch, t, length):
-            return ("attention", "fp16", batch, t, length, 20, False, True)
+    def test_paged_attention_ranges_preserve_context_batch_and_capacity_exceptions(self):
+        def sig(batch, t, length, tokens=None):
+            return ("paged_attention", "fp16", batch, t, length, tokens or batch * t, True, True)
 
         inputs = [
             (sig(1, 128, 192), CUTE64),
             (sig(1, 128, 224), CUTE32),
             (sig(3, 128, 192), TRITON),
+            (sig(3, 128, 192, 320), CUTE32),
         ]
         with self.generated_profile(inputs):
             for signature, winner in inputs:
@@ -83,9 +116,8 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile.lookup(0, sig(1, 160, 288), (CUTE32, TRITON)), CUTE32)
             self.assertEqual(profile.lookup(0, sig(3, 160, 256)), TRITON)
             self.assertEqual(profile.lookup(0, sig(2, 160, 256), (TRITON,)), TRITON)
-            self.assertIsNone(
-                profile.lookup(0, ("attention", "fp16", 1, 160, 160, 12, True, False))
-            )
+            self.assertIsNone(profile.lookup(0, ("attention", "fp16", 1, 160, 160, 12)))
+            self.assertIsNone(profile.lookup(0, (*sig(1, 128, 192)[:-1], False)))
 
     def test_decoder_generalizes_lengths_and_keeps_arithmetic_and_layout(self):
         tile = ("triton", (128, 64, 32))
@@ -164,7 +196,7 @@ class ProfileTests(unittest.TestCase):
                     )
 
     def test_device_matching(self):
-        sig = ("attention", "fp16", 1, 75, 75, 20, False, True)
+        sig = ("paged_attention", "fp16", 1, 96, 160, 96, True, True)
         for gpu in (
             DESKTOP,
             profile.Device("GeForce RTX 5080 Laptop GPU", (12, 0), 84),
@@ -184,16 +216,31 @@ class ProfileTests(unittest.TestCase):
             gpu, rules = profile.read_profile(path)
         with (
             patch.object(profile, "identify", return_value=gpu),
-            patch.object(profile, "_profiles", return_value=({gpu: rules}, {})),
+            patch.object(profile, "_profiles", return_value={gpu: rules}),
         ):
-            sig = ("attention", "fp16", 1, 512, 576, 20, False, False)
+            sig = ("paged_attention", "fp16", 1, 512, 576, 512, True, False)
             self.assertEqual(profile.lookup(0, sig, (TRITON, CUTE32, CUTE64)), CUTE64)
             self.assertEqual(profile.lookup(0, sig, (TRITON, CUTE32)), CUTE32)
             self.assertEqual(profile.lookup(0, sig, (TRITON,)), TRITON)
 
+    def test_unversioned_profile_is_skipped_before_checking_obsolete_rules(self):
+        rule = {"when": {"encoder": False}, "backend": "cutedsl", "param": [64]}
+        doc = {
+            "schema": profile.SCHEMA,
+            "device": asdict(DESKTOP),
+            "rules": {"attention": [rule]},
+        }
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "manual.json"
+            for extra in ({}, {"environment": {}}):
+                path.write_text(json.dumps(doc | extra))
+                with self.subTest(extra=extra), self.assertLogs(profile.__name__) as log:
+                    self.assertEqual(profile.registry(path.parent), {})
+                self.assertIn("missing environment.revision", log.output[0])
+                self.assertIn("--tune quick", log.output[0])
+
     def test_bundled_projection_fallbacks(self):
-        _, bundled = profile._profiles()
-        for gpu, rules in bundled.items():
+        for gpu, rules in profile._profiles().items():
             with patch.object(profile, "identify", return_value=gpu):
                 profile.lookup.cache_clear()
                 for rule in rules.get("gemm", ()):
@@ -215,9 +262,9 @@ class ProfileTests(unittest.TestCase):
                     with self.subTest(dtype=dtype, half=half, rows=rows):
                         sig = ("qk", dtype, rows)
                         self.assertIn(profile.lookup(0, sig, triton), triton)
-                        attn = ("attention", dtype, 3, rows, rows + 96, 20, False, half)
+                        attn = ("paged_attention", dtype, 3, rows, rows + 96, 3 * rows, True, half)
                         self.assertIn(profile.lookup(0, attn, tiles), tiles)
-                encoder = ("attention", dtype, 1, 192, 192, 12, True, False)
+                encoder = ("attention", dtype, 1, 192, 192, 12)
                 self.assertIn(profile.lookup(0, encoder, tiles), tiles)
 
     def test_invalid_backend_and_parameters(self):
@@ -229,11 +276,12 @@ class ProfileTests(unittest.TestCase):
                 {"backend": "cutedsl"},
                 {"backend": "triton", "param": [64]},
                 {"backend": "triton", "param": [64, False]},
+                {"backend": "triton", "param": [64, 64, 2]},
                 {"backend": "triton_split", "param": [64, 64, 1]},
                 {"param": None},
                 {"when": {"fp16_accum": 1}},
             ):
-                doc = profile.document(DESKTOP, {}, [(sig, TORCH)])
+                doc = profile.document(DESKTOP, ENVIRONMENT, [(sig, TORCH)])
                 doc["rules"]["gemm"][0].update(change)
                 path.write_text(json.dumps(doc))
                 with (
@@ -245,7 +293,9 @@ class ProfileTests(unittest.TestCase):
     def test_invalid_and_duplicate_profiles(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "a.json"
-            doc = profile.document(DESKTOP, {}, [(("gemm", "fp16", 1, 2, 3, True), CUBLAS)])
+            doc = profile.document(
+                DESKTOP, ENVIRONMENT, [(("gemm", "fp16", 1, 2, 3, True), CUBLAS)]
+            )
             path.write_text(json.dumps(doc))
             (path.parent / "b.json").write_text(json.dumps(doc))
             with self.assertRaisesRegex(ValueError, "Duplicate"):
@@ -276,8 +326,15 @@ class ProjectionTimingTests(unittest.TestCase):
 
         # Keep both captures alive so a released pool cannot be recycled between trials.
         with patch.object(torch.cuda, "CUDAGraph", record_graph):
-            for option in (1, 2):
-                autotune._measure(lambda n: x + n, option, projection=True)
+            for rows, launches in ((64, 8), (8192, 1)):
+                calls = []
+
+                def run(n, calls=calls):
+                    calls.append(n)
+                    return x + n
+
+                autotune._measure(run, 1, rows=rows)
+                self.assertEqual(len(calls), 1 + launches)
         self.assertGreaterEqual(len(graphs), 2)
         self.assertEqual(len({graph.pool() for graph in graphs}), 1)
 
@@ -346,6 +403,42 @@ class TuningTests(unittest.TestCase):
     def run_kernel(self, options=(TORCH, CUBLAS)):
         return self.tuning.dispatch(self.x, self.signature, options, lambda choice: choice)
 
+    def test_batched_sweep_covers_live_and_padded_cfg_layouts(self):
+        from irodori_tts.kernels.tuning.sweep import Sweep
+
+        sweep = Sweep(self.x.device, self.x.dtype, True, (1, 8))
+        layouts = list(sweep.paged_layouts())
+        # 8 requests at 25 Hz, not 8 independently padded latent sequences.
+        self.assertIn((8, 24, 1504, 1500, 36032), layouts)
+        self.assertIn((8, 24, 1504, 1504, 36096), layouts)
+        self.assertIn((8, 16, 1504, 1500, 24000), layouts)
+        self.assertIn((8, 8, 1504, 1500, 12032), layouts)
+        self.assertIn((1, 1, 1504, 1500, 1504), layouts)
+        self.assertIn((8, 32, 128, 125, 4032), layouts)
+        rows = sweep.packed_rows()
+        self.assertEqual(rows.count(8 * 128), 1)
+        self.assertTrue({tokens for *_, tokens in layouts}.issubset(sweep.fused_rows()))
+        self.assertTrue(sweep.fused_rows().issubset(rows))
+        self.assertEqual(len(layouts), len({(b, t, n) for _, b, t, _, n in layouts}))
+
+    def test_invalid_batch_sizes_are_not_exported(self):
+        path = self.folder / "invalid.json"
+        for args in (
+            ["--tune", "quick", "--batch-size", "8", "0"],
+            ["--tune", "full", "--batch-size", "-1"],
+            ["--batch-size", "8"],
+        ):
+            with (
+                self.subTest(args=args),
+                patch("sys.argv", ["tuning", *args, "--export", str(path)]),
+                patch("sys.stderr") as stderr,
+                self.assertRaises(SystemExit) as error,
+            ):
+                self.tuning.main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("error: --batch-size", stderr.write.call_args.args[0])
+            self.assertFalse(path.exists())
+
     def test_quick_sweep_exports_only_its_workload_even_on_cache_hits(self):
         from irodori_tts.kernels.tuning import sweep
 
@@ -359,7 +452,9 @@ class TuningTests(unittest.TestCase):
         os.environ["IRODORI_AUTOTUNE"] = "off"
         path = self.folder / "sweep.json"
         with (
-            patch.object(sweep, "run", side_effect=lambda device, full: self.run_kernel()) as run,
+            patch.object(
+                sweep, "run", side_effect=lambda device, full, batches: self.run_kernel()
+            ) as run,
             patch.object(torch.version, "cuda", "13.4"),
             patch.object(torch.cuda, "is_available", return_value=True),
             patch(
@@ -369,7 +464,7 @@ class TuningTests(unittest.TestCase):
             patch("builtins.print"),
         ):
             self.tuning.main()
-        run.assert_called_once_with(self.x.device, False)
+        run.assert_called_once_with(self.x.device, False, (1,))
         self.measure.assert_not_called()
         _, rules = profile.read_profile(path)
         self.assertEqual({r["when"]["n"] for r in rules["gemm"]}, {1280})
@@ -463,6 +558,33 @@ class TuningTests(unittest.TestCase):
             calls,
             [("scratch", ("triton", ())), ("scratch", CUTE64), ("live", CUTE64), ("live", CUTE64)],
         )
+
+    def test_stale_profile_falls_back_to_autotune_without_affecting_other_gpus(self):
+        sig = ("paged_attention", "fp16", 1, 128, 192, 128, True, True)
+        self.signature = (sig[0], *sig[2:])
+        options = (TRITON, CUTE32, CUTE64)
+        other = profile.identify(self.x.device)
+        floor = profile.MIN_PROFILE_REVISION
+        path = self.folder / "local.json"
+        doc = profile.document(DESKTOP, {"revision": floor - 1}, [(sig, TRITON)])
+        doc["rules"] = {"obsolete": []}
+        path.write_text(json.dumps(doc))
+        current = profile.document(other, {"revision": floor}, [(sig, CUTE32)])
+        (self.folder / "other.json").write_text(json.dumps(current))
+
+        self.measure.side_effect = [1.0, 2.0, 3.0]
+        with (
+            patch.object(profile, "identify", return_value=DESKTOP),
+            self.assertLogs(profile.__name__, level="WARNING") as log,
+        ):
+            self.assertEqual(set(profile._profiles()), {other})
+            self.assertEqual(self.run_kernel(options), TRITON)
+            self.assertEqual(self.measure.call_count, len(options))
+            self.assertIsNone(profile.lookup(self.x.device, sig))
+        self.assertEqual(profile.lookup(0, sig), CUTE32)
+        self.assertEqual(len(log.output), 1)
+        self.assertIn(path.name, log.output[0])
+        self.assertIn("--tune quick", log.output[0])
 
     def test_modes_and_candidate_invalidation(self):
         os.environ["IRODORI_AUTOTUNE"] = "off"

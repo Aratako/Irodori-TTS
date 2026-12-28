@@ -4,10 +4,14 @@ import torch
 import triton
 import triton.language as tl
 
+from . import row_index
+
 
 @triton.jit
-def _gated_product(X, Y, Out, SX, SY, D: tl.constexpr, SILU: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
+def _gated_product(
+    X, Y, Out, SX, SY, D: tl.constexpr, SILU: tl.constexpr, BLOCK: tl.constexpr, INDEX: tl.constexpr
+):
+    row = tl.program_id(0).to(INDEX)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(X + row * SX + col, col < D, 0.0).to(tl.float32)
     y = tl.load(Y + row * SY + col, col < D, 0.0)
@@ -21,8 +25,10 @@ def gated_product(x, y, *, silu=False):
     """Round the activation to the projection dtype before the gate product."""
     width = x.shape[-1]
     out = x.new_empty(x.shape)
-    _gated_product[(x.numel() // width, triton.cdiv(width, 1024))](
-        x, y, out, x.stride(-2), y.stride(-2), width, silu, 1024
+    rows = x.numel() // width
+    sx, sy = x.stride(-2), y.stride(-2)
+    _gated_product[(rows, triton.cdiv(width, 1024))](
+        x, y, out, sx, sy, width, silu, 1024, row_index(rows, max(sx, sy, width))
     )
     return out
 
@@ -115,9 +121,10 @@ def _modulated_rms(
     EPS: tl.constexpr,
     DIM: tl.constexpr,
     BLOCK: tl.constexpr,
+    INDEX: tl.constexpr,
 ):
     col = tl.arange(0, BLOCK)
-    offset = tl.program_id(0) * DIM + col
+    offset = tl.program_id(0).to(INDEX) * DIM + col
     x = tl.load(X + offset, col < DIM, 0.0).to(tl.float32)
     if Update is not None:
         update = tl.load(Update + offset, col < DIM, 0.0).to(tl.float32)
@@ -156,6 +163,7 @@ def norm(x, w, eps, *, mod=False, residual=None, gate=None):
         eps,
         dim,
         triton.next_power_of_2(dim),
+        row_index(x.numel() // dim, dim),
         num_warps=1 if dim <= 128 else 4,
     )
     return out
@@ -176,6 +184,7 @@ def modulated_rms(x, shift, scale, eps, update=None, gate=None):
         eps,
         dim,
         triton.next_power_of_2(dim),
+        row_index(x.numel() // dim, dim),
         enable_fp_fusion=False,
     )
     return out
@@ -189,9 +198,7 @@ def _norm_rope(
     Keys,
     Values,
     OutQ,
-    Start,
-    Time,
-    Length,
+    Positions,
     STRIDE: tl.constexpr,
     Wq,
     Wk,
@@ -201,9 +208,10 @@ def _norm_rope(
     HEADS: tl.constexpr,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
+    INDEX: tl.constexpr,
 ):
     # One row may contain the entire QKVG projection.
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(INDEX)
     if tl.program_id(1) == 0:
         X, W = Q, Wq
     else:
@@ -216,23 +224,23 @@ def _norm_rope(
     squares = tl.reshape(x * x, (BLOCK // D, D))
     inv = tl.rsqrt(tl.sum(squares, axis=1) / D + EPS)
     y = tl.reshape(tl.reshape(x, (BLOCK // D, D)) * inv[:, None], (BLOCK,)) * weight
-    if Start is None:
+    if Positions is None:
         y = y.to(X.dtype.element_ty).to(tl.float32)
     even, odd = tl.split(tl.reshape(y, (BLOCK // 2, 2)))
     pair = tl.arange(0, BLOCK // 2)
     angle = row * (D // 2) + pair % (D // 2)
     rotate = pair < ((HEADS + 1) // 2) * (D // 2)
-    if Start is None:
+    if Positions is None:
         c = tl.load(Cos + angle, rotate, 1.0)
         s = tl.load(Sin + angle, rotate, 0.0)
     else:
-        pos = tl.load(Start + row // Time) + row % Time
+        pos = tl.load(Positions + row)
         theta = pos.to(tl.float32) * tl.exp2((-2.0 * 13.28771237955 / D) * (pair % (D // 2)))
         c = tl.where(rotate, tl.cos(theta), 1.0)
         s = tl.where(rotate, tl.sin(theta), 0.0)
     result = tl.join(even * c - odd * s, even * s + odd * c)
     if Keys is not None and tl.program_id(1) == 1:
-        slot = (row + (row // Time) * (Length - Time)) * HEADS * D + col
+        slot = row * HEADS * D + col
         tl.store(Keys + slot, tl.reshape(result, (BLOCK,)), valid)
         if Values is not None:
             tl.store(Values + slot, tl.load(V + offset, valid, 0.0), valid)
@@ -242,7 +250,9 @@ def _norm_rope(
         tl.store(X + offset, tl.reshape(result, (BLOCK,)), valid)
 
 
-def norm_rope(q, k, attention, cos, sin, v=None, keys=None, values=None, *, out_q=None, start=None):
+def norm_rope(
+    q, k, attention, cos, sin, v=None, keys=None, values=None, *, out_q=None, positions=None
+):
     heads, d = attention.heads, attention.head_dim
     _norm_rope[(q.shape[0] * q.shape[1], 2)](
         q,
@@ -251,9 +261,7 @@ def norm_rope(q, k, attention, cos, sin, v=None, keys=None, values=None, *, out_
         keys,
         values,
         out_q,
-        start,
-        q.shape[1],
-        keys.shape[1] if start is not None else q.shape[1],
+        positions,
         q.stride(1),
         attention.q_norm.weight,
         attention.k_norm.weight,
@@ -263,14 +271,15 @@ def norm_rope(q, k, attention, cos, sin, v=None, keys=None, values=None, *, out_
         heads,
         d,
         triton.next_power_of_2(heads * d),
+        row_index(q.shape[0] * q.shape[1], q.stride(1)),
     )
 
 
-def qk(x, attn, start, kv=None):
+def qk(x, attn, positions, kv=None):
     """Write contiguous queries and fill the target slots of the K/V destination."""
     b, t, _ = x.shape
     q = x.new_empty(b, t, attn.heads, attn.head_dim)
     k, v = (torch.empty_like(q), None) if kv is None else kv
     q_in, k_in, v_in, _ = x.chunk(4, -1)
-    norm_rope(q_in, k_in, attn, None, None, v_in, k, v, out_q=q, start=start.contiguous())
+    norm_rope(q_in, k_in, attn, None, None, v_in, k, v, out_q=q, positions=positions.contiguous())
     return q, k

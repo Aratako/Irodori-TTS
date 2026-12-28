@@ -94,7 +94,7 @@ def _store_vectors(
 @cute.jit
 def _store_qkvg(ptr, y, i, j, m, tid, bm: c.Constexpr, bn: c.Constexpr, nthreads: c.Constexpr):
     # Eight lanes own one 64-channel head, including in partial row tiles.
-    q, keys, values, gate, wq, wk, start, t, length, eps = y
+    q, keys, values, gate, wq, wk, positions, eps = y
     dt = c.Float16
     for z in c.range(bm * bn // (8 * nthreads), unroll=1):
         p = tid + z * nthreads
@@ -107,8 +107,7 @@ def _store_qkvg(ptr, y, i, j, m, tid, bm: c.Constexpr, bn: c.Constexpr, nthreads
         cute.autovec_copy(cute.make_tensor((ptr + src * 8).align(16), cute.make_layout((8,))), reg)
         # Q, K, V and gate each span 160 vectors of eight elements.
         offset = j * (bn // 8) + col
-        batch = r // t
-        dest = (batch * length + r % t) * 160
+        dest = r * 160
         if offset < 320:
             h = offset % 160
             x = reg.load().to(c.Float32)
@@ -122,7 +121,7 @@ def _store_qkvg(ptr, y, i, j, m, tid, bm: c.Constexpr, bn: c.Constexpr, nthreads
             else:
                 tmp.store(x * inv * read(wk, h).to(c.Float32))
             if h < 80 and r < m:
-                pos = c.Float32(c.Int32(start[batch]) + r % t)
+                pos = c.Float32(c.Int32(positions[r]))
                 for e in c.range_constexpr(4):
                     ang = pos * cute.math.exp2(
                         -0.41524101186 * c.Float32(h % 8 * 4 + e), fastmath=True
@@ -146,27 +145,27 @@ def _store_qkvg(ptr, y, i, j, m, tid, bm: c.Constexpr, bn: c.Constexpr, nthreads
                     write(gate, r * 160 + offset - 480, reg.load())
 
 
-def linear(x, weight, tile):
+def linear(x, weight, tile, *, n_first=False):
     n, k = weight.shape
     y = x.new_empty(*x.shape[:-1], n)
-    kernel = compile_gemm(x.device, x.dtype, True, n, k, tile, shared_store=shared_store)
+    group = (n + tile[1] - 1) // tile[1] if n_first else 1
+    kernel = compile_gemm(x.device, x.dtype, True, n, k, tile, group, shared_store=shared_store)
     kernel(x.view(-1, k), weight, y.view(-1))
     return y
 
 
-def qkvg(x, w, attn, start, kv, tile):
+def qkvg(x, w, attn, positions, kv, tile, *, n_first=False):
     b, t, _ = x.shape
     q = x.new_empty(b, t, 20, 64)
     gate = x.new_empty(b, t, 1280)
     args = (
         *(v.view(-1) for v in (q, *kv, gate, attn.q_norm.weight, attn.k_norm.weight)),
-        start.contiguous().view(-1),
-        t,
-        kv[0].size(1),
+        positions.contiguous().view(-1),
         attn.q_norm.eps,
     )
+    group = 5120 // tile[1] if n_first else 1
     kernel = compile_gemm(
-        x.device, x.dtype, True, 5120, 1280, tile, shared_store=shared_store, qkvg=True
+        x.device, x.dtype, True, 5120, 1280, tile, group, shared_store=shared_store, qkvg=True
     )
     kernel(x.view(-1, 1280), w, args)
     return q, gate

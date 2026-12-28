@@ -261,8 +261,6 @@ def compile_gemm(device, dtype, fp16_accum, n, k, tile, group=1, *, shared_store
         output = (
             *[vector(dt) for _ in range(6)],
             vector(c.Int64),
-            c.Int32(1),
-            c.Int32(1),
             c.Float32(1.0e-6),
         )
 
@@ -276,8 +274,10 @@ def compile_gemm(device, dtype, fp16_accum, n, k, tile, group=1, *, shared_store
     )
 
 
-def swiglu(x, weight, tile, *, fp16_accum):
+def swiglu(x, weight, tile, *, fp16_accum, n_first=False):
     bm, bn, stages, group = tile
+    if n_first:
+        group = (7360 + bn - 1) // bn
     config = (bm, bn, 32, stages, 2, 2)
     y = x.new_empty(*x.shape[:-1], 3680)
     compile_gemm(x.device, x.dtype, fp16_accum, 7360, 1280, config, group)(

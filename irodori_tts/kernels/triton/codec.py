@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 
 from ..workspace import empty_workspace
+from . import row_index
 
 
 def empty_activation(x, b, t, c):
@@ -83,19 +84,13 @@ def _upsample(
     tl.store(Y + pos, y, (pos >= 0) & (pos < tl.cast(T, INDEX) * S * C))
 
 
-def _clip_index(rows, width):
-    # Batch offsets are always 64-bit. Include masked rows of the last tile
-    # when choosing the width of the offsets within each clip.
-    return tl.int32 if rows * width < 2**31 else tl.int64
-
-
 def upsample(x, weight, bias, y, wide, tile):
     b, _, t = x.shape
     c = weight.size(1)
     s = weight.size(-1) // 2
     m, n = tile
     tiles = triton.cdiv(t + 1, m)
-    index = _clip_index(tiles * m, s * c)
+    index = row_index(tiles * m, s * c)
     _upsample[(tiles * (s * c // n), b)](
         x, weight, bias, y, t, c, s, m, n, 32, wide, index, num_warps=4, num_stages=3
     )
@@ -163,7 +158,7 @@ def decoder_conv(x, weight, bias, alpha, dilation, skip, y, wide, tile):
     b, c, t = x.shape
     m, n, k = tile
     tiles = triton.cdiv(t, m)
-    index = _clip_index(tiles * m + 3 * dilation, c)
+    index = row_index(tiles * m + 3 * dilation, c)
     _decoder_conv[(tiles * (c // n), b)](
         x,
         weight,

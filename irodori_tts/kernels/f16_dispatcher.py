@@ -13,7 +13,9 @@ from .triton.norm import gated_product
 from .triton.norm import qk as triton_qk
 from .triton.qkvg import project as triton_qkvg
 from .triton.swiglu import swiglu as triton_swiglu
+from .tuning import projection_orders
 from .tuning.autotune import ProjectionTrial, dispatch
+from .tuning.profile import projection_options, split_order
 
 # Both vector kernels use the same CuTe thread counts.
 _VECTOR_OPTIONS = (("triton", ()), ("cutedsl", (64,)), ("cutedsl", (128,)))
@@ -140,7 +142,8 @@ def half_linear(x, weight, *, fp16_accum=True, deterministic=False):
         options += _cute_gemm_options(x.device, n, k)
 
     def run(choice, weight=weight):
-        backend, param = choice
+        backend = choice[0]
+        param, n_first = split_order("gemm", choice)
         if backend == "torch":
             return F.linear(x, weight)
         if backend == "cublas":
@@ -148,21 +151,21 @@ def half_linear(x, weight, *, fp16_accum=True, deterministic=False):
         if backend == "cutedsl":
             from .cutedsl.sm12x.gemm import linear
 
-            return linear(x, weight, param)
+            return linear(x, weight, param, n_first=n_first)
         if backend == "cutedsl_tma":
             from .cutedsl.sm12x.gemm_tma import linear
 
-            return linear(x, weight, param)
+            return linear(x, weight, param, n_first=n_first)
         if backend in ("triton_split", "triton_atomic"):
             return gemm.split_linear(
                 x, weight, param, fp16_accum=fp16_accum, atomic=backend == "triton_atomic"
             )
-        return gemm.linear(x, weight, param, fp16_accum=fp16_accum)
+        return gemm.linear(x, weight, param, fp16_accum=fp16_accum, n_first=n_first)
 
     return dispatch(
         x,
         ("gemm", m, n, k, fp16_accum),
-        options,
+        projection_options("gemm", options, projection_orders(x, n)),
         run,
         trial=ProjectionTrial(run, weight, m),
     )
@@ -226,45 +229,50 @@ def swiglu(x, weight, *, fp16_accum=True, deterministic=False):
         or not torch.version.cuda
         or x.size(-1) != 1280
         or weight.shape != (7360, 1280)
+        or (x.numel() // 1280 + 192) * 3680 >= 2**31
         or not _vectorizable(x, weight)
     ):
         return separate()
 
     def run(choice):
-        backend, tile = choice
+        backend = choice[0]
+        tile, n_first = split_order("swiglu", choice)
         if backend == "gemm":
             return separate()
         if backend == "cutedsl":
             from .cutedsl.gemm import swiglu as cute_swiglu
 
-            return cute_swiglu(x, weight, tile, fp16_accum=fp16_accum)
+            return cute_swiglu(x, weight, tile, fp16_accum=fp16_accum, n_first=n_first)
         if backend == "cutedsl_tma":
             from .cutedsl.sm12x.gemm_tma import linear
 
-            return linear(x, weight, tile, glu=True)
+            return linear(x, weight, tile, glu=True, n_first=n_first)
         return triton_swiglu(x, weight, tile, fp16_accum=fp16_accum, tma=backend == "triton_tma")
 
     options = _swiglu_options(x.device, fp16_accum)
+    options = projection_options("swiglu", options, projection_orders(x, 7360))
     return dispatch(x, ("swiglu", x.numel() // 1280, fp16_accum), options, run)
 
 
-def qk(x, attn, start, kv=None):
+def qk(x, attn, positions, kv=None):
+    assert positions.numel() == x.size(0) * x.size(1)
     # The fused candidate stages V into the preallocated graph cache.
     if (
         kv is None
-        or start.dtype != torch.long
+        or x.numel() >= 2**31
+        or positions.dtype != torch.long
         or not _vectorizable(x, *kv, attn.q_norm.weight, attn.k_norm.weight)
     ):
-        return triton_qk(x, attn, start, kv)
+        return triton_qk(x, attn, positions, kv)
     cute = _cute()
     if cute is None:
-        return triton_qk(x, attn, start, kv)
+        return triton_qk(x, attn, positions, kv)
 
     def run(choice):
         backend, param = choice
         if backend == "cutedsl":
-            return cute.qk(x, attn, start, kv, param[0])
-        return triton_qk(x, attn, start, kv)
+            return cute.qk(x, attn, positions, kv, param[0])
+        return triton_qk(x, attn, positions, kv)
 
     return dispatch(x, ("qk", x.numel() // 5120), _VECTOR_OPTIONS, run)
 
@@ -300,23 +308,29 @@ def _qkvg_options(device, fp16_accum):
     return options
 
 
-def qkvg(x, weight, attn, start, kv, *, fp16_accum, deterministic=False):
+def qkvg(x, weight, attn, positions, kv, *, fp16_accum, deterministic=False):
     """Return Q, K and either a compact gate or the complete joined projection."""
+    m = x.size(0) * x.size(1)
+    assert positions.numel() == m
+    if kv is not None:
+        # Only the contiguous frame prefix is writable by the projection.
+        kv = kv[0][:m], kv[1][:m]
     half = fp16_accum and x.dtype == torch.float16
 
     def run(choice, weight=weight):
-        backend, tile = choice
+        backend = choice[0]
+        tile, n_first = split_order("qkvg", choice)
         if backend == "gemm":
             combined = half_linear(x, weight, fp16_accum=half, deterministic=deterministic)
-            q, k = qk(combined, attn, start, kv)
+            q, k = qk(combined, attn, positions, kv)
             return q, k, combined
         if backend == "cutedsl":
             from .cutedsl.sm12x.gemm import qkvg as cute_qkvg
 
-            q, gate = cute_qkvg(x, weight, attn, start, kv, tile)
+            q, gate = cute_qkvg(x, weight, attn, positions, kv, tile, n_first=n_first)
             return q, kv[0], gate
         q, gate = triton_qkvg(
-            x, weight, attn, start, kv, tile, fp16_accum=half, tma=backend == "triton_tma"
+            x, weight, attn, positions, kv, tile, fp16_accum=half, tma=backend == "triton_tma"
         )
         return q, kv[0], gate
 
@@ -324,88 +338,76 @@ def qkvg(x, weight, attn, start, kv, *, fp16_accum, deterministic=False):
         kv is None
         or x.size(-1) != 1280
         or weight.shape != (5120, 1280)
-        or start.dtype != torch.long
+        or (m + 192) * 1280 >= 2**31
+        or positions.dtype != torch.long
         or not _vectorizable(x, weight, *kv, attn.q_norm.weight, attn.k_norm.weight)
     ):
         return run(("gemm", ()))
-    m = x.numel() // 1280
+    options = _qkvg_options(x.device, half)
     return dispatch(
         x,
         ("qkvg", m, half),
-        _qkvg_options(x.device, half),
+        projection_options("qkvg", options, projection_orders(x, 5120)),
         run,
         trial=ProjectionTrial(run, weight, m),
     )
 
 
-def _cute_attention_available(device):
-    return torch.cuda.get_device_capability(device)[0] >= 8 and _cute() is not None
+_ATTENTION_OPTIONS = (("triton", (32, 2, 2)), ("triton", (64, 4, 2)), ("triton", (64, 4, 3)))
 
 
-def prepare_key_mask(mask, dtype):
-    if not mask.is_cuda:
-        return None
-    prefix = dtype == torch.float16 and _cute_attention_available(mask.device)
-    return triton_attention.pack_key_mask(mask, prefix=prefix)
+def _paged_signature(q, layout, *, gated, fp16_accum):
+    # Live counts change on replay. Only graph capacities identify a launch.
+    return (
+        "paged_attention",
+        layout.restore.size(0),
+        layout.max_q,
+        layout.pages.size(-1),
+        len(q),
+        gated,
+        fp16_accum,
+    )
 
 
-def latent_attention(combined, attn, factors, mask):
-    q, k, v = triton_attention.latent_qkv(combined, attn, factors)
-    return attention(q, k, v, mask, combined, encoder=True)
-
-
-def attention(
-    q, k, v, mask, combined, *, packed_mask=None, encoder=False, fp16_accum=True, context=None
-):
-    b, t, heads, dim = q.shape
-    length = k.size(1) if context is None else context.length
-    fp16_accum = fp16_accum and not encoder and q.dtype == torch.float16
-    options = (("triton", (32, 2, 2)), ("triton", (64, 4, 2)), ("triton", (64, 4, 3)))
+def warp_paged_attention(q, layout, layer, combined, fp16_accum):
+    """Tune warp-level attention over the same pages as the SM90 and FlashAttention paths."""
+    half = fp16_accum and q.dtype == torch.float16
+    options = _ATTENTION_OPTIONS
     if (
-        not encoder
-        and (heads, dim) == (20, 64)
-        and combined.shape in ((b, t, 5120), (b, t, 1280))
-        and length > 0
-        and length % 32 == 0
-        and mask.dtype == torch.bool
-        and mask.shape == (b, length)
-        and mask.is_contiguous()
-        and mask.data_ptr() % 16 == 0
-        and _vectorizable(q, k, v, combined)
-        and _cute_attention_available(q.device)
+        combined.numel() < 2**31
+        and torch.cuda.get_device_capability(q.device)[0] >= 8
+        and _cute() is not None
     ):
-        options += (("cutedsl", (32,)),)
-        if length % 64 == 0:
-            options += (("cutedsl", (64,)),)
-
-    y = q.new_empty(b, t, heads * dim)
+        options += (("cutedsl", (32,)), ("cutedsl", (64,)))
+    y = q.new_empty(1, len(q), 1280)
 
     def run(choice):
         backend, param = choice
         if backend == "cutedsl":
             from .cutedsl import attention as cute_attention
 
-            n = param[0]
-            use_bits = packed_mask is not None and (n == 32 or q.dtype == torch.bfloat16)
-            keys = packed_mask if use_bits else mask
-            return cute_attention.attention(
-                q, k, v, keys, combined, n=n, y=y, fp16_accum=fp16_accum, context=context
-            )
-        keys = mask if packed_mask is None else packed_mask
+            return cute_attention.paged(q, layout, layer, combined, y, n=param[0], fp16_accum=half)
+        return triton_attention.paged(q, layout, layer, combined[..., -1280:], y, param, half)
+
+    signature = _paged_signature(q, layout, gated=True, fp16_accum=half)
+    return dispatch(q, signature, options, run)
+
+
+def latent_attention(combined, attn, factors, mask):
+    q, k, v = triton_attention.latent_qkv(combined, attn, factors)
+    return encoder_attention(q, k, v, mask, combined)
+
+
+def encoder_attention(q, k, v, mask, combined):
+    b, t, heads, dim = q.shape
+    y = q.new_empty(b, t, heads * dim)
+
+    def run(choice):
         return triton_attention.gated_attention(
-            q,
-            k,
-            v,
-            keys,
-            combined[..., -heads * dim :],
-            y,
-            param,
-            encoder=encoder,
-            fp16_accum=fp16_accum,
-            context=context,
+            q, k, v, mask, combined[..., -heads * dim :], y, choice[1]
         )
 
-    return dispatch(q, ("attention", b, t, length, heads, encoder, fp16_accum), options, run)
+    return dispatch(q, ("attention", b, t, k.size(1), heads), _ATTENTION_OPTIONS, run)
 
 
 def snake(x, alpha, bias=None, skip=None):

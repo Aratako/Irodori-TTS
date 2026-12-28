@@ -637,6 +637,7 @@ See the [tuning guide](tuning.md#adding-a-gpu-profile) for the workloads and val
 | `--export` | (required) | New JSON file for the current GPU. Parent directories are created automatically. |
 | `--device` | `cuda` | CUDA device to measure or export, for example `cuda:1`. |
 | `--tune` | - | Run the `quick` FP16 sweep or the `full` sweep across supported modes. Both export range rules. Omit to export existing SQLite measurements. |
+| `--batch-size` | `1` | One or more positive model batch sizes before guidance expansion, e.g. `--batch-size 1 4 8`. Requires `--tune`. |
 | `--generalize` | `False` | Extend cached measurements to nearby shapes when exporting without a sweep. |
 
 ## Environment variables
@@ -645,6 +646,6 @@ See the [tuning guide](tuning.md#adding-a-gpu-profile) for the workloads and val
 | --- | --- |
 | `IRODORI_AUTOTUNE` | [Kernel selection](inference.md#tuning) during inference. Use `auto` (default), `on` or `off`. |
 | `IRODORI_TUNING_CACHE` | SQLite measurement database. Defaults to `~/.cache/irodori/tuning.sqlite3`. |
-| `IRODORI_TUNING_DIR` | Directory of local GPU profiles checked before bundled profiles. |
+| `IRODORI_TUNING_DIR` | Directory of GPU profiles to use in place of the bundled directory. |
 | `IRODORI_ATTENTION_BACKEND=sdpa` | Disable FlashAttention 3 before runtime creation. Sampling graphs without fused attention can still use [PyTorch FlashAttention 2](inference.md#pytorch-flashattention-2). Use the model's graph switch to disable replay. |
 | `IRODORI_SDPA_CUDNN=0` | Remove cuDNN from the attention backends tried for masked attention in the latent encoders. |

@@ -14,10 +14,8 @@ def _project(
     Gate,
     WQ,
     WK,
-    Start,
+    Positions,
     M,
-    T,
-    L,
     EPS: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
@@ -51,8 +49,7 @@ def _project(
             w = tl.load(W + col[:, None] * 1280 + k[None, :])
         acc = tl.dot(a, tl.trans(w), acc, out_dtype=DT)
     raw = acc.to(Q.dtype.element_ty)
-    # Length is the row stride of the target K/V destination in tokens.
-    dest = (r + r // T * (L - T)) * 1280
+    dest = r * 1280
     if j < 2560:
         src = tl.where(j < 1280, WQ, WK)
         weight = tl.load(src + col % 1280).to(tl.float32)
@@ -62,7 +59,7 @@ def _project(
         # Only the first ten heads of each projection use rotary embeddings.
         if j % 1280 < 640:
             pair = tl.arange(0, BN // 2)
-            pos = tl.load(Start + r // T, r < M, 0).to(tl.int32) + r % T
+            pos = tl.load(Positions + r, r < M, 0).to(tl.int32)
             freq = tl.exp2(-0.41524101186 * (pair % 32))
             theta = pos[:, None].to(tl.float32) * freq[None, :]
             c, s = tl.cos(theta), tl.sin(theta)
@@ -79,7 +76,7 @@ def _project(
             tl.store(Gate + r[:, None] * 1280 + (col[None, :] - 3840), raw, r[:, None] < M)
 
 
-def project(x, w, attn, start, kv, tile, *, fp16_accum, tma):
+def project(x, w, attn, positions, kv, tile, *, fp16_accum, tma):
     b, t, _ = x.shape
     bm, bn, bk, stages, group, order = tile
     a, weight = x, w
@@ -97,10 +94,8 @@ def project(x, w, attn, start, kv, tile, *, fp16_accum, tma):
         gate,
         attn.q_norm.weight,
         attn.k_norm.weight,
-        start.contiguous(),
+        positions.contiguous(),
         b * t,
-        t,
-        kv[0].size(1),
         attn.q_norm.eps,
         bm,
         bn,
