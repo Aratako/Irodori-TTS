@@ -37,7 +37,7 @@ class WavOutputTests(unittest.TestCase):
     def test_overshoot_gets_one_gain_across_channels_in_both_writers(self):
         audio = torch.tensor([[0.25, -0.5, 0.0], [1.001, 0.75, -1.002]])
         original = audio.clone()
-        expected = audio * (10 ** (-1 / 20) / 1.002)
+        expected = audio / 1.002
         with (
             patch("irodori_tts.audio_io.torchaudio.save") as save,
             patch("soundfile.write") as write,
@@ -50,6 +50,14 @@ class WavOutputTests(unittest.TestCase):
             save_wav("test.wav", audio, 48000)
             torch.testing.assert_close(torch.from_numpy(write.call_args.args[1]), expected.T)
         torch.testing.assert_close(audio, original)
+
+    def test_crossing_full_scale_does_not_introduce_a_volume_step(self):
+        audio = torch.tensor([[1.0, -1.0, 0.5]])
+        with patch("irodori_tts.audio_io.torchaudio.save") as save:
+            for peak in (1.0, 1.0 + torch.finfo(torch.float32).eps):
+                with self.subTest(peak=peak):
+                    save_wav("test.wav", audio * peak, 48000)
+                    torch.testing.assert_close(save.call_args.args[1], audio)
 
     def test_in_range_audio_is_not_normalized(self):
         with patch("irodori_tts.audio_io.torchaudio.save") as save:
