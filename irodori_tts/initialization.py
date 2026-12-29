@@ -27,7 +27,7 @@ from .checkpoint import (
     unsupported_model_config_error,
 )
 from .config import ModelConfig, check_config_value_types
-from .quantization import parse_quantization_metadata
+from .quantization.torchao import parse_quantization_metadata
 
 
 def load_base_checkpoint(path: str | Path) -> LoadedCheckpoint:

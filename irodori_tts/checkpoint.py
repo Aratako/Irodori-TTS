@@ -38,7 +38,7 @@ from .config import (
 )
 from .lora import checkpoint_state_uses_lora
 from .model import TextToLatentRFDiT
-from .quantization import parse_quantization_metadata, unflatten_quantized_state_dict
+from .quantization.torchao import parse_quantization_metadata, unflatten_quantized_state_dict
 from .tokenizer import PretrainedTextTokenizer
 
 # Header fields of an exported checkpoint.
@@ -436,6 +436,18 @@ def _split_hf_checkpoint_source(source: str) -> tuple[str, str | None]:
             f"Hugging Face checkpoint subfolders must use owner/repo/subfolder format: {source!r}"
         )
     return "/".join(parts[:2]), "/".join(parts[2:])
+
+
+def download_hf_packed_codec(source: str) -> str | None:
+    """Resolve a packed codec if present. Ordinary DACVAE repos use weights.pth."""
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import EntryNotFoundError
+
+    repo_id, subfolder = _split_hf_checkpoint_source(source)
+    try:
+        return hf_hub_download(repo_id=repo_id, subfolder=subfolder, filename="codec.safetensors")
+    except EntryNotFoundError:
+        return None
 
 
 def download_hf_checkpoint(source: str) -> str:

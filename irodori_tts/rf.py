@@ -420,24 +420,19 @@ def sample_euler_rf_cfg(
     else:
         bundles.update({name: dropped[name] for name in scales})
     use_cache = bool(use_context_kv_cache or speaker_kv_scale is not None)
-    reuse = (
-        velocity_graphs is not None
-        and rf_cuda_graph
-        and use_cache
-        and independent
-        and speaker_kv_scale is None
-    )
+    reuse = velocity_graphs is not None and rf_cuda_graph and use_cache
     context_kv = {
         name: model.project_context(bundle) if use_cache and not reuse else None
         for name, bundle in bundles.items()
     }
-    if speaker_kv_scale is not None:
+    if speaker_kv_scale is not None and not reuse:
         for kv in context_kv.values():
             scale_speaker_kv(kv, float(speaker_kv_scale), speaker_kv_max_layers)
     speaker_kv_active = speaker_kv_scale is not None
 
     fuse_step = (
         reuse
+        and independent
         and (velocity_graphs.fused or (velocity_graphs.paged and is_hopper(device)))
         and tag_rows is None
         and (rescale_k is None or rescale_sigma is None)
@@ -457,17 +452,22 @@ def sample_euler_rf_cfg(
         table = velocity_graphs.modulations(t_schedule, (num_steps, t_schedule_mode, sway_coeff))
         # The tag-drop branch is last and can contain only a subset of the batch.
         # It needs its own text states. Other mask-only branches share the base rows.
-        shared_rows = batch_size if speaker_uncond_mode == "mask" else None
+        shared_rows = batch_size if independent and speaker_uncond_mode == "mask" else None
         tag_sizes = {p.key: p.sizes[-1] for names, p in packs.items() if "tag" in names}
         phase = velocity = None
 
         def evaluate(name, x, modulation, mask):
             nonlocal phase, velocity
-            if phase != name:
+            if phase != (name, speaker_kv_active):
                 velocity = velocity_graphs.bind(
-                    bundles[name], mask, shared_rows=shared_rows, tag_rows=tag_sizes.get(name, 0)
+                    bundles[name],
+                    mask,
+                    shared_rows=shared_rows,
+                    tag_rows=tag_sizes.get(name, 0),
+                    speaker_kv_scale=speaker_kv_scale if speaker_kv_active else None,
+                    speaker_kv_max_layers=speaker_kv_max_layers,
                 )
-                phase = name
+                phase = (name, speaker_kv_active)
             return velocity(x, modulation, borrow=fuse_step)
 
     else:
@@ -524,7 +524,9 @@ def sample_euler_rf_cfg(
             if tag_rows is None:
                 v = v + tag_coefs[i] * (full - evaluate("tag", x_t, tt, latent_mask))
             else:
-                plain = evaluate("tag", x_t[tag_rows], tt[tag_rows], latent_mask[tag_rows])
+                plain = evaluate(
+                    "tag", x_t[tag_rows], tt if reuse else tt[tag_rows], latent_mask[tag_rows]
+                )
                 v = v.index_add(0, tag_rows, tag_coefs[i] * (full[tag_rows] - plain))
         return v
 
@@ -534,6 +536,12 @@ def sample_euler_rf_cfg(
         t = t_schedule[i]
         t_next = t_schedule[i + 1]
         tt = table[i] if reuse else t.to(dtype).expand(batch_size)
+
+        if speaker_kv_active and speaker_kv_min_t is not None and times[i] < speaker_kv_min_t:
+            if not reuse:
+                for kv in context_kv.values():
+                    scale_speaker_kv(kv, 1.0 / float(speaker_kv_scale), speaker_kv_max_layers)
+            speaker_kv_active = False
 
         active = active_per_step[i]
         if fuse_step:
@@ -559,16 +567,6 @@ def sample_euler_rf_cfg(
                 rescale_k=float(rescale_k),
                 rescale_sigma=float(rescale_sigma),
             )
-
-        if (
-            speaker_kv_active
-            and speaker_kv_min_t is not None
-            and (t_next < speaker_kv_min_t)
-            and (t >= speaker_kv_min_t)
-        ):
-            for kv in context_kv.values():
-                scale_speaker_kv(kv, 1.0 / float(speaker_kv_scale), speaker_kv_max_layers)
-            speaker_kv_active = False
 
         x_t = x_t + v * (t_next - t)
 

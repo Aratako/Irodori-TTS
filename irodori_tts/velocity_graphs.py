@@ -201,7 +201,14 @@ class _PackedFrames:
 class _Velocity:
     """Fixed input addresses. Only the current CFG phase may use these buffers."""
 
-    def __init__(self, model: TextToLatentRFDiT, conditions: Conditions, mask: torch.Tensor):
+    def __init__(
+        self,
+        model: TextToLatentRFDiT,
+        conditions: Conditions,
+        mask: torch.Tensor,
+        *,
+        scale_speaker: bool,
+    ):
         self.conditions = Conditions(
             **{f.name: _buffer(getattr(conditions, f.name)) for f in fields(conditions)}
         )
@@ -209,11 +216,26 @@ class _Velocity:
         self.x = torch.zeros(
             *self.mask.shape, model.cfg.latent_dim, dtype=model.dtype, device=mask.device
         )
+        self.speaker_scale = (
+            torch.ones((len(model.blocks), 1, 1), device=mask.device, dtype=torch.float32)
+            if scale_speaker
+            else None
+        )
         self.modulation = self.x.new_zeros(len(model.blocks), 6, 1, model.cfg.model_dim)
         self.project = torch.cuda.CUDAGraph()
         self.step = torch.cuda.CUDAGraph()
 
-    def load(self, conditions: Conditions, mask: torch.Tensor) -> None:
+    def load(
+        self,
+        conditions: Conditions,
+        mask: torch.Tensor,
+        speaker_kv_scale: float | None,
+        speaker_kv_max_layers: int | None,
+    ) -> None:
+        if self.speaker_scale is not None:
+            limit = None if speaker_kv_max_layers is None else max(0, speaker_kv_max_layers)
+            self.speaker_scale.fill_(1.0)
+            self.speaker_scale[:limit].fill_(speaker_kv_scale)
         for f in fields(conditions):
             _load(getattr(self.conditions, f.name), getattr(conditions, f.name))
         _load(self.mask, mask)
@@ -251,7 +273,7 @@ class _Velocity:
                 # Only the original rows and the tag-drop rows have distinct states.
                 rows = torch.arange(len(self.mask), device=self.mask.device)
                 c = c.index(torch.cat((rows[:context_rows], rows[-tag_rows:])))
-            keys, values = project_context(c, context_rows + tag_rows)
+            keys, values = project_context(c, context_rows + tag_rows, self.speaker_scale)
             head_dim = model.cfg.model_dim // model.cfg.num_heads
             pos = self.conditions.target_start[:, None] + torch.arange(
                 self.mask.shape[1], device=self.mask.device
@@ -272,6 +294,20 @@ class _Velocity:
                 ]
             if paged:
                 layout.prepare_pages(keys, values, fused=fused)
+                if fused and hasattr(model, "mx_attention_precision"):
+                    from .mx_layers import MXOps
+
+                    return MXOps(
+                        layout,
+                        pos,
+                        valid,
+                        context_rows,
+                        tag_rows,
+                        precision=model.mx_attention_precision,
+                        layers=len(model.blocks),
+                        fp16_accum=model_fp16_accum,
+                        deterministic=model_deterministic,
+                    )
                 if fused:
                     return FusedOps(
                         layout, pos, fp16_accum=model_fp16_accum, deterministic=model_deterministic
@@ -389,23 +425,31 @@ class VelocityGraphs:
                 )
         self.context_norm = torch.stack([a.k_norm.weight for a in layers], out=self.context_norm)
         for name in (*CONDITION_NAMES, "latent"):
+            if hasattr(model, "context_kv"):
+                self.context_weights[name] = model.context_kv[name]
+                continue
             wk, wv = self.context_weights.get(name, (None, None))
             self.context_weights[name] = (
                 torch.cat([getattr(a, "wk_" + name).weight for a in layers], out=wk),
                 torch.cat([getattr(a, "wv_" + name).weight for a in layers], out=wv),
             )
 
-    def _project_context(self, c: Conditions, rows: int):
+    def _project_context(self, c: Conditions, rows: int, speaker_scale: torch.Tensor | None):
         """Project a condition for all layers together and use it for every CFG mask."""
         keys, values = [], []
         layers, heads, dim = self.context_norm.shape
         eps = self.model.cfg.norm_eps
-        for name, (wk, wv) in self.context_weights.items():
+        for name, projection in self.context_weights.items():
             state = (c.prefix if name == "latent" else getattr(c, name))[:rows]
             if state.shape[1] == 0:
                 continue
             shape = (rows, state.shape[1], layers, heads, dim)
-            k = F.linear(state, wk).view(shape)
+            if isinstance(projection, tuple):
+                wk, wv = projection
+                k = F.linear(state, wk).view(shape)
+                v = F.linear(state, wv).view(shape)
+            else:
+                k, v = projection(state).view(rows, state.size(1), 2, layers, heads, dim).unbind(2)
             if self.fused:
                 from .kernels.triton.norm import norm
 
@@ -416,8 +460,12 @@ class VelocityGraphs:
                 pos = c.prefix_positions[:rows, None].expand(-1, layers, -1)
                 k = half_rotary(k.transpose(1, 2).flatten(0, 1), pos.flatten(0, 1))
                 k = k.view(rows, layers, -1, heads, dim).transpose(1, 2)
+            if name == "speaker" and speaker_scale is not None:
+                # Scale normalized keys and projected values before packing the attention pages.
+                k.mul_(speaker_scale)
+                v.mul_(speaker_scale)
             keys.append(k)
-            values.append(F.linear(state, wv).view(shape))
+            values.append(v)
         return torch.cat(keys, 1), torch.cat(values, 1)
 
     def _duration_layout(self, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor | None:
@@ -754,6 +802,8 @@ class VelocityGraphs:
         *,
         shared_rows: int | None = None,
         tag_rows: int = 0,
+        speaker_kv_scale: float | None = None,
+        speaker_kv_max_layers: int | None = None,
     ) -> _Velocity:
         tokens = 0
         if self.packed and mask.shape[0] == 1:
@@ -764,7 +814,15 @@ class VelocityGraphs:
         context_rows = shared_rows if shared else mask.shape[0]
         if not shared:
             tag_rows = 0
-        key = (mask.shape[0], _width(mask.shape[1]), tokens, context_rows, tag_rows) + tuple(
+        scale_speaker = speaker_kv_scale is not None
+        key = (
+            mask.shape[0],
+            _width(mask.shape[1]),
+            tokens,
+            context_rows,
+            tag_rows,
+            scale_speaker,
+        ) + tuple(
             _width(getattr(conditions, f.name).shape[1])
             for f in fields(conditions)
             if f.name.endswith("_mask")
@@ -777,8 +835,8 @@ class VelocityGraphs:
         if entry is None:
             if len(self.entries) == _SAMPLER_CACHE_ENTRIES:
                 self.entries.popitem(last=False)
-            entry = _Velocity(self.model, conditions, mask)
-            entry.load(conditions, mask)
+            entry = _Velocity(self.model, conditions, mask, scale_speaker=scale_speaker)
+            entry.load(conditions, mask, speaker_kv_scale, speaker_kv_max_layers)
             current = torch.cuda.current_stream(mask.device)
             self.stream.wait_stream(current)
             with torch.cuda.stream(self.stream):
@@ -800,6 +858,6 @@ class VelocityGraphs:
             self.entries[key] = entry
         else:
             self.entries.move_to_end(key)
-            entry.load(conditions, mask)
+            entry.load(conditions, mask, speaker_kv_scale, speaker_kv_max_layers)
         entry.project.replay()
         return entry

@@ -44,6 +44,7 @@ from .conditions import Conditions
 from .config import ModelConfig
 from .dataset import pad_latents
 from .devices import (
+    QK_PRECISIONS,
     default_runtime_device,
     elapsed_seconds,
     list_available_runtime_devices,
@@ -61,7 +62,7 @@ from .kernels.flash import is_hopper, prefer_flash_attention
 from .lfm_decoder import LFMDecoder
 from .lora import apply_lora_in_place, is_lora_adapter_dir, load_lora_adapter
 from .model import TextToLatentRFDiT
-from .quantization import is_torchao_quantized_state_dict
+from .quantization.torchao import is_torchao_quantized_state_dict
 from .reference import (
     ReferenceWavCache,
     load_continuation_latent,
@@ -146,6 +147,7 @@ class RuntimeKey:
     model_fp16_accum: bool = True
     decoder_fp16_accum: bool = False
     model_deterministic: bool = True
+    attention_precision: str = "int8"
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
@@ -258,17 +260,31 @@ class InferenceRuntime:
         model_dtype = resolve_runtime_dtype(precision=key.model_precision, device=model_device)
         codec_dtype = resolve_runtime_dtype(precision=key.codec_precision, device=codec_device)
 
+        mx_model = key.model_precision == "mxfp8"
+        mx_codec = key.codec_precision == "mxfp8"
+        if key.attention_precision not in QK_PRECISIONS:
+            raise ValueError(f"Expected attention_precision in {QK_PRECISIONS}")
+        if key.low_vram and (mx_model or mx_codec):
+            raise ValueError("MX weights must stay on the GPU. Disable low-VRAM mode.")
+        if mx_model and Path(key.checkpoint).suffix.lower() != ".safetensors":
+            raise ValueError(f"{key.model_precision} inference requires a packed model.safetensors")
         checkpoint = load_checkpoint(key.checkpoint)
         offload_model = key.low_vram and model_device.type == "cuda"
         projections = None
-        if any(name.startswith("_packed.") for name in checkpoint.state):
+        if mx_model or any(name.startswith("_packed.") for name in checkpoint.state):
             from .checkpoint import read_safetensors_metadata
             from .packed_weights import check_header, projection_views
 
-            check_header(read_safetensors_metadata(key.checkpoint), "model", model_dtype)
-            checkpoint, projections = projection_views(
-                checkpoint, torch.device("cpu") if offload_model else model_device, model_dtype
+            check_header(
+                read_safetensors_metadata(key.checkpoint),
+                "model",
+                model_dtype,
+                mx_precision=key.model_precision if mx_model else None,
             )
+            if not mx_model:
+                checkpoint, projections = projection_views(
+                    checkpoint, torch.device("cpu") if offload_model else model_device, model_dtype
+                )
         if (
             offload_model
             and not key.pin_memory
@@ -287,7 +303,12 @@ class InferenceRuntime:
                 }
             )
         load_device = torch.device("cpu") if offload_model else model_device
-        model = move_module(build_model(checkpoint), device=load_device, dtype=model_dtype)
+        if mx_model:
+            from .mx_weights import load_model
+
+            model, projections = load_model(checkpoint, load_device, key.attention_precision)
+        else:
+            model = move_module(build_model(checkpoint), device=load_device, dtype=model_dtype)
         if (
             model_dtype in (torch.float16, torch.bfloat16)
             and not offload_model
@@ -314,6 +335,7 @@ class InferenceRuntime:
             deterministic_encode=bool(key.codec_deterministic_encode),
             deterministic_decode=bool(key.codec_deterministic_decode),
             decoder_fp16_accum=key.decoder_fp16_accum,
+            mx_precision=key.codec_precision if mx_codec else None,
         )
         if model_cfg.latent_dim != codec.latent_dim:
             raise ValueError(
@@ -461,6 +483,8 @@ class InferenceRuntime:
         use PEFT's forward path and suspend it for the base model.
         """
         timed = req.lora_adapter is not None and str(req.lora_adapter).strip() != ""
+        if req.lora_adapter_dir is not None and self.key.model_precision == "mxfp8":
+            raise ValueError("LoRA adapters require a dense model checkpoint.")
         start = start_timer(self.model_device) if timed else None
         try:
             resolved_path = self._resolve_lora_adapter_path(req.lora_adapter_dir)
@@ -797,6 +821,8 @@ class InferenceRuntime:
 
     def _graphs_for(self, req: SamplingRequest) -> VelocityGraphs | None:
         if not self._replay_enabled(req):
+            if self.key.model_precision == "mxfp8":
+                raise ValueError("MX model inference requires CUDA graphs and context K/V caching.")
             return None
         if self._velocity_graphs is None:
             self._velocity_graphs = VelocityGraphs(

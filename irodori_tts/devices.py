@@ -10,7 +10,23 @@ from importlib.util import find_spec
 import torch
 
 RUNTIME_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
-RUNTIME_PRECISIONS = tuple(RUNTIME_DTYPES)
+QK_PRECISIONS = ("int8", "mxfp8", "fp16")
+RUNTIME_PRECISIONS = (*RUNTIME_DTYPES, "mxfp8")
+
+
+def has_scaled_mm() -> bool:
+    return all(
+        hasattr(torch.nn.functional, name) for name in ("scaled_mm", "ScalingType", "SwizzleType")
+    )
+
+
+def has_b12x() -> bool:
+    return (
+        bool(torch.version.cuda)
+        and int(torch.version.cuda.split(".")[0]) >= 13
+        and find_spec("cutlass") is not None
+        and find_spec("tvm_ffi") is not None
+    )
 
 
 def _is_mps_available() -> bool:
@@ -78,6 +94,11 @@ def default_runtime_device() -> str:
 
 
 def _precision_requirement(mode: str, device: torch.device) -> str | None:
+    if mode == "mxfp8":
+        if not supports_triton_kernels(device) or torch.cuda.get_device_capability(device)[0] != 12:
+            return "an SM12x CUDA GPU with Triton"
+        if not has_b12x() and not has_scaled_mm():
+            return "CUDA 13 with CuTe DSL and apache-tvm-ffi"
     if mode == "bf16" and device.type not in ("cuda", "xpu"):
         return "a CUDA or XPU device"
     if mode == "fp16" and (device.type != "cuda" or torch.version.cuda is None):
@@ -104,13 +125,13 @@ def list_available_runtime_precisions(device: str | torch.device) -> list[str]:
 def resolve_runtime_dtype(*, precision: str, device: torch.device) -> torch.dtype:
     """The floating-point dtype of a precision name on ``device``."""
     mode = str(precision).strip().lower()
-    if mode not in RUNTIME_DTYPES:
+    if mode not in RUNTIME_PRECISIONS:
         choices = ", ".join(RUNTIME_PRECISIONS)
         raise ValueError(f"Unsupported precision={precision!r}. Expected one of {choices}.")
     requirement = _precision_requirement(mode, device)
     if requirement:
         raise ValueError(f"precision={mode!r} requires {requirement}.")
-    return RUNTIME_DTYPES[mode]
+    return torch.float16 if mode == "mxfp8" else RUNTIME_DTYPES[mode]
 
 
 def move_module(

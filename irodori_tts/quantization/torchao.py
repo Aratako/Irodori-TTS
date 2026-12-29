@@ -291,3 +291,31 @@ def unflatten_quantized_state_dict(
     if not is_torchao_quantized_state_dict(state_dict):
         raise ValueError("Quantized checkpoint metadata did not reconstruct quantized tensors.")
     return state_dict, payload
+
+
+def quantize_for_export(
+    model: torch.nn.Module,
+    metadata: Mapping[str, str],
+    *,
+    quantization: str,
+    profile: str,
+    int4_group_size: int,
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Quantize selected layers and flatten their TorchAO tensors for safetensors."""
+    quantization_type = normalize_quantization_type(quantization)
+    selected = quantize_model(
+        model, quantization_type=quantization_type, profile=profile, int4_group_size=int4_group_size
+    )
+    if quantization_type == QUANTIZATION_TYPE_INT4_WEIGHT_ONLY:
+        print(f"INT4 group size: {int4_group_size}")
+    print(f"Profile: {profile}")
+    print(f"Quantized Linear modules: {len(selected):,}")
+    return flatten_quantized_state_dict(
+        model.cpu().state_dict(),
+        base_metadata=metadata,
+        quantization_type=quantization_type,
+        profile=profile,
+        compute_dtype=torch.bfloat16,
+        quantized_modules=len(selected),
+        int4_group_size=int4_group_size,
+    )

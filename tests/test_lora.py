@@ -28,7 +28,7 @@ from irodori_tts.lora import (
     resolve_lora_modules_to_save,
 )
 from irodori_tts.model import TextToLatentRFDiT
-from irodori_tts.quantization import quantize_model
+from irodori_tts.quantization.torchao import quantize_model
 from irodori_tts.training.checkpoint_init import load_run_base
 from irodori_tts.training.checkpoints import save_checkpoint
 from irodori_tts.training.cli import RunConfig

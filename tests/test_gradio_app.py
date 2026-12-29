@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import gradio as gr
 import torch
+from safetensors.torch import save_file
 
 import gradio_app
 from gradio_app import (
@@ -26,6 +27,7 @@ from gradio_app import (
     build_runtime_key,
 )
 from irodori_tts.inference_runtime import RuntimeKey, SamplingRequest, default_runtime_device
+from irodori_tts.packed_weights import FORMAT
 from irodori_tts.request import check_condition_inputs
 
 ALL_SOURCES = (SPEAKER_NONE, SPEAKER_VOICE_CAPTION, SPEAKER_REFERENCE, SPEAKER_EMBEDDING)
@@ -158,6 +160,117 @@ class GradioAppTests(unittest.TestCase):
         ):
             self.assertEqual(gradio_app._precision_choices("cuda", "fp16")["value"], "fp16")
         self.assertEqual(gradio_app._precision_choices("cpu", "fp16")["value"], "fp32")
+
+    def test_precision_follows_packed_checkpoint_and_resets_on_regular_file(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(
+                gradio_app,
+                "list_available_runtime_precisions",
+                return_value=["fp32", "fp16", "mxfp8"],
+            ),
+        ):
+            for role, mode in (("model", "mxfp8"), ("codec", "fp16")):
+                save_file(
+                    {"x": torch.zeros(1)},
+                    Path(folder) / f"{role}.safetensors",
+                    metadata={"irodori_format": FORMAT, "component": role, "precision": mode},
+                )
+            path = Path(folder) / "model.safetensors"
+            _, controls = gradio_app.build_ui(
+                checkpoint=str(path), codec_repo=str(Path(folder) / "codec.safetensors")
+            )
+            self.assertEqual(controls["model_precision"].value, "mxfp8")
+            self.assertEqual(controls["codec_precision"].value, "fp16")
+            self.assertIn("MXFP8", controls["model_precision"].info)
+            self.assertIn("FP16", controls["codec_precision"].info)
+            update = gradio_app._precision_choices("cuda", "fp32", str(path))
+            self.assertEqual(update["choices"], ["mxfp8"])
+            self.assertEqual(update["value"], "mxfp8")
+            self.assertFalse(update["interactive"])
+            self.assertEqual(update["info"], controls["model_precision"].info)
+            save_file({"x": torch.zeros(1)}, path)
+            update = gradio_app._precision_choices("cuda", "mxfp8", str(path))
+            self.assertEqual(update["choices"], ["fp32", "fp16"])
+            self.assertEqual(update["value"], "fp32")
+            self.assertTrue(update["interactive"])
+            self.assertEqual(update["info"], "")
+
+    def test_official_mxfp8_repo_locks_only_the_selected_component_before_download(self):
+        repo = "Aratako/Irodori-TTS-v5-Small-MXFP8"
+        with (
+            patch("huggingface_hub.snapshot_download", side_effect=AssertionError),
+            patch("huggingface_hub.hf_hub_download", side_effect=AssertionError),
+        ):
+            _, controls = gradio_app.build_ui(checkpoint=repo)
+            self.assertEqual(controls["model_precision"].value, "mxfp8")
+            self.assertFalse(controls["model_precision"].interactive)
+            self.assertTrue(controls["codec_precision"].interactive)
+            update = gradio_app._precision_choices("cuda", "fp16", f"hf://{repo}/")
+            self.assertEqual(update["choices"], ["mxfp8"])
+            self.assertFalse(update["interactive"])
+            for source in ("other/Irodori-TTS-v5-Small-MXFP8", f"{repo}/other"):
+                update = gradio_app._precision_choices("cpu", "mxfp8", source)
+                self.assertTrue(update["interactive"])
+                self.assertEqual(update["value"], "fp32")
+
+    def test_hosted_packed_files_override_ui_before_load_and_update_both_dropdowns(self):
+        values = self.values(
+            checkpoint_source="owner/mirror",
+            codec_repo="other/repo/codec",
+            model_precision="fp32",
+            codec_precision="fp32",
+        )
+        runtime = stub_runtime()
+
+        def cached(key):
+            runtime.key = key
+            return runtime, True
+
+        on_load = next(
+            fn for fn in self.demo.fns.values() if getattr(fn.fn, "__name__", "") == "on_load"
+        )
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("huggingface_hub.snapshot_download", return_value=folder),
+            patch("huggingface_hub.hf_hub_download") as download,
+            patch.object(gradio_app, "get_cached_runtime", cached),
+        ):
+            for role, mode in (("model", "mxfp8"), ("codec", "fp16")):
+                save_file(
+                    {"x": torch.zeros(1)},
+                    Path(folder) / f"{role}.safetensors",
+                    metadata={"irodori_format": FORMAT, "component": role, "precision": mode},
+                )
+            download.return_value = str(Path(folder) / "codec.safetensors")
+            data = {control: values[name] for name, control in self.controls.items()}
+            updates = dict(zip(on_load.outputs, on_load.fn(data), strict=True))
+            download.assert_called_once_with(
+                repo_id="other/repo", subfolder="codec", filename="codec.safetensors"
+            )
+            self.assertEqual(runtime.key.model_precision, "mxfp8")
+            self.assertEqual(runtime.key.codec_precision, "fp16")
+            for role, mode in (("model", "mxfp8"), ("codec", "fp16")):
+                update = updates[self.controls[f"{role}_precision"]]
+                self.assertEqual(update["choices"], [mode])
+                self.assertEqual(update["value"], mode)
+                self.assertFalse(update["interactive"])
+
+            change = next(
+                fn
+                for fn in self.demo.fns.values()
+                if fn.fn is gradio_app._precision_choices
+                and fn.outputs[0] is self.controls["model_precision"]
+            )
+            resolved = updates[change.inputs[-1]]
+            self.assertFalse(change.fn("cpu", "mxfp8", "owner/mirror", resolved)["interactive"])
+            self.assertTrue(change.fn("cpu", "mxfp8", "owner/another", resolved)["interactive"])
+
+    def test_regular_hub_codec_keeps_the_dacvae_loader(self):
+        from huggingface_hub.errors import EntryNotFoundError
+
+        with patch("huggingface_hub.hf_hub_download", side_effect=EntryNotFoundError):
+            self.assertEqual(gradio_app.resolve_codec_path("owner/codec"), "owner/codec")
 
     def test_tag_buttons_cover_the_scoped_tags(self):
         self.assertEqual(len(gradio_app.SCOPED_TAGS), 7)

@@ -24,11 +24,16 @@ from pathlib import Path
 from typing import Any
 
 import gradio as gr
+from safetensors import SafetensorError
 
-from irodori_tts.checkpoint import meanflow_supports_voice_caption
+from irodori_tts.checkpoint import (
+    download_hf_packed_codec,
+    meanflow_supports_voice_caption,
+    read_safetensors_metadata,
+)
 from irodori_tts.codec import FRAMES_PER_SECOND
 from irodori_tts.config import SamplingConfig
-from irodori_tts.devices import RUNTIME_PRECISIONS
+from irodori_tts.devices import QK_PRECISIONS, RUNTIME_DTYPES, RUNTIME_PRECISIONS
 from irodori_tts.inference_runtime import (
     InferenceRuntime,
     RuntimeKey,
@@ -42,6 +47,7 @@ from irodori_tts.inference_runtime import (
     list_available_runtime_precisions,
     save_wav,
 )
+from irodori_tts.packed_weights import FORMAT, PACKED_PRECISIONS
 from irodori_tts.request import (
     DEFAULT_MEANFLOW_STEPS,
     DEFAULT_RF_STEPS,
@@ -50,6 +56,7 @@ from irodori_tts.request import (
 from irodori_tts.token_split import SPLIT_TOKENIZER_REPO
 
 DEFAULT_HF_CHECKPOINT = "Aratako/Irodori-TTS-v5-Small"
+MXFP8_REPO = "Aratako/Irodori-TTS-v5-Small-MXFP8"
 MAX_CANDIDATES = 32
 AUDIO_COLUMNS = 4
 # Where the manual-length slider starts, in seconds.
@@ -189,7 +196,24 @@ def resolve_checkpoint_path(checkpoint: str) -> str:
         if not path.is_file():
             raise FileNotFoundError(f"Checkpoint not found: {path}")
         return str(path)
-    return download_hf_checkpoint(source)
+    return download_hf_checkpoint(source.removeprefix("hf://"))
+
+
+def resolve_codec_path(codec: str) -> str:
+    """Use a hosted codec.safetensors when available, otherwise let DACVAE load the source."""
+    source = codec.strip().removeprefix("hf://").rstrip("/")
+    path = Path(source).expanduser()
+    if path.is_file():
+        return str(path)
+    if (
+        source == KEY_DEFAULTS["codec_repo"]
+        or "/" not in source
+        or path.suffix.lower() in {".pth", ".safetensors"}
+        or path.is_absolute()
+        or path.exists()
+    ):
+        return source
+    return download_hf_packed_codec(source) or source
 
 
 def _optional_float(value: Any, label: str) -> float | None:
@@ -216,8 +240,13 @@ def _setting(values: Values, name: str) -> Any:
 
 
 def build_runtime_key(values: Values, *, checkpoint_path: str) -> RuntimeKey:
-    """The runtime key the model controls describe, for an already resolved checkpoint."""
-    return RuntimeKey(checkpoint=checkpoint_path, **{name: values[name] for name in KEY_FIELDS})
+    """Use packed file headers before validating the device and looking up the runtime."""
+    settings = {name: values[name] for name in KEY_FIELDS}
+    for role, path in (("model", checkpoint_path), ("codec", settings["codec_repo"])):
+        mode = _packed_precision(path)
+        if mode is not None:
+            settings[f"{role}_precision"] = mode
+    return RuntimeKey(checkpoint=checkpoint_path, **settings)
 
 
 def _speaker_fields(values: Values) -> dict[str, Any]:
@@ -383,8 +412,10 @@ def format_timings(result: SamplingResult) -> str:
 
 def load_runtime(values: Values) -> tuple[InferenceRuntime, bool]:
     """The runtime the model controls describe and whether this call loaded it."""
+    checkpoint = resolve_checkpoint_path(values["checkpoint_source"])
     key = build_runtime_key(
-        values, checkpoint_path=resolve_checkpoint_path(values["checkpoint_source"])
+        {**values, "codec_repo": resolve_codec_path(values["codec_repo"])},
+        checkpoint_path=checkpoint,
     )
     return get_cached_runtime(key)
 
@@ -699,16 +730,13 @@ def _build_model_section(
     codec_repo: str,
     model_precision: str,
     codec_precision: str,
+    attention_precision: str,
     model_fp16_accum: bool,
     model_deterministic: bool,
     decoder_fp16_accum: bool,
 ) -> None:
     devices = list_available_runtime_devices()
     device = default_runtime_device()
-    precisions = list_available_runtime_precisions(device)
-    for mode in (model_precision, codec_precision):
-        if mode not in precisions:
-            raise ValueError(f"Precision {mode!r} is unavailable on {device}")
     with gr.Accordion("Model", open=True):
         with gr.Row():
             c["checkpoint_source"] = gr.Textbox(
@@ -724,14 +752,21 @@ def _build_model_section(
                 value="",
                 scale=2,
             )
+        c["codec_repo"] = gr.Textbox(
+            label="Codec",
+            info="Hugging Face repo id or local weights file.",
+            value=codec_repo,
+        )
         with gr.Row():
             c["model_device"] = gr.Dropdown(label="Model device", choices=devices, value=device)
             c["model_precision"] = gr.Dropdown(
-                label="Model precision", choices=precisions, value=model_precision
+                label="Model precision",
+                **_precision_options(device, model_precision, checkpoint, initial=True),
             )
             c["codec_device"] = gr.Dropdown(label="Codec device", choices=devices, value=device)
             c["codec_precision"] = gr.Dropdown(
-                label="Codec precision", choices=precisions, value=codec_precision
+                label="Codec precision",
+                **_precision_options(device, codec_precision, codec_repo, initial=True),
             )
         with gr.Accordion("Precision, codec and tokenizer options", open=False):
             with gr.Row():
@@ -745,11 +780,11 @@ def _build_model_section(
                     info="Speeds up FP16 decoder on GeForce GPUs. Can add slight high-frequency noise.",
                     value=decoder_fp16_accum,
                 )
-            c["codec_repo"] = gr.Textbox(
-                label="Codec",
-                info="Hugging Face repo id or local weights file.",
-                value=codec_repo,
-            )
+                c["attention_precision"] = gr.Dropdown(
+                    label="MXFP8 model Q/K precision",
+                    choices=QK_PRECISIONS,
+                    value=attention_precision,
+                )
             with gr.Row():
                 c["model_deterministic"] = gr.Checkbox(
                     label="Deterministic model inference",
@@ -786,21 +821,63 @@ def _build_model_section(
             w["unload_button"] = gr.Button("Unload model")
         w["status"] = gr.Textbox(label="Model status", value="No model loaded.", interactive=False)
 
-    for device_control, precision_control in (
-        (c["model_device"], c["model_precision"]),
-        (c["codec_device"], c["codec_precision"]),
-    ):
-        device_control.change(
-            _precision_choices,
-            inputs=[device_control, precision_control],
-            outputs=[precision_control],
+    for role, source in (("model", c["checkpoint_source"]), ("codec", c["codec_repo"])):
+        device_control = c[f"{role}_device"]
+        precision_control = c[f"{role}_precision"]
+        w[f"{role}_resolved"] = gr.State()
+        gr.on(
+            triggers=[device_control.change, source.change],
+            fn=_precision_choices,
+            inputs=[device_control, precision_control, source, w[f"{role}_resolved"]],
+            outputs=precision_control,
             api_visibility="private",
+            queue=False,
         )
 
 
-def _precision_choices(device: str, precision: str):
-    choices = list_available_runtime_precisions(device)
-    return gr.update(choices=choices, value=precision if precision in choices else choices[0])
+def _packed_precision(source: str) -> str | None:
+    """Inspect local files without making Hub requests while the user edits a source."""
+    path = Path(str(source or "").strip()).expanduser()
+    if path.suffix.lower() == ".safetensors" and path.is_file():
+        try:
+            metadata = read_safetensors_metadata(path)
+        except (OSError, SafetensorError):
+            # Leave diagnostics for incomplete files to the checkpoint loader.
+            return None
+        mode = metadata.get("precision")
+        if metadata.get("irodori_format") == FORMAT and mode in PACKED_PRECISIONS:
+            return mode
+    return None
+
+
+def _precision_options(device: str, precision: str, source: str, *, initial: bool = False):
+    repo = str(source or "").strip().removeprefix("hf://").rstrip("/")
+    mode = "mxfp8" if repo == MXFP8_REPO else _packed_precision(source)
+    if mode is not None:
+        return {
+            "choices": [mode],
+            "value": mode,
+            "interactive": False,
+            "info": f"This packed checkpoint requires {mode.upper()} precision.",
+        }
+    choices = [p for p in list_available_runtime_precisions(device) if p in RUNTIME_DTYPES]
+    if initial and precision not in choices and precision != "mxfp8":
+        raise ValueError(f"Precision {precision!r} is unavailable for {source!r} on {device}")
+    return {
+        "choices": choices,
+        "value": precision if precision in choices else choices[0],
+        "interactive": True,
+        "info": "",
+    }
+
+
+def _precision_choices(
+    device: str, precision: str, source: str = "", resolved: tuple[str, str] | None = None
+):
+    # Keep a downloaded repo's precision locked across device changes in this session.
+    if resolved is not None and source == resolved[0]:
+        source = resolved[1]
+    return gr.update(**_precision_options(device, precision, source))
 
 
 def _build_text_section(c: dict[str, Any]) -> None:
@@ -1173,6 +1250,7 @@ def build_ui(
     codec_repo: str = KEY_DEFAULTS["codec_repo"],
     model_precision: str = KEY_DEFAULTS["model_precision"],
     codec_precision: str = KEY_DEFAULTS["codec_precision"],
+    attention_precision: str = KEY_DEFAULTS["attention_precision"],
     model_fp16_accum: bool = KEY_DEFAULTS["model_fp16_accum"],
     model_deterministic: bool = KEY_DEFAULTS["model_deterministic"],
     decoder_fp16_accum: bool = KEY_DEFAULTS["decoder_fp16_accum"],
@@ -1197,6 +1275,7 @@ def build_ui(
             codec_repo=codec_repo,
             model_precision=model_precision,
             codec_precision=codec_precision,
+            attention_precision=attention_precision,
             model_fp16_accum=model_fp16_accum,
             model_deterministic=model_deterministic,
             decoder_fp16_accum=decoder_fp16_accum,
@@ -1221,7 +1300,16 @@ def build_ui(
             traits = CheckpointTraits.of(runtime)
             updates = trait_updates(traits, values)
             status = describe_runtime(runtime, loaded_now=loaded_now)
-            return [status, traits] + [updates[name] for name in TRAIT_OUTPUTS]
+            key = runtime.key
+            return [
+                status,
+                traits,
+                *(updates[name] for name in TRAIT_OUTPUTS),
+                _precision_choices(key.model_device, key.model_precision, key.checkpoint),
+                _precision_choices(key.codec_device, key.codec_precision, key.codec_repo),
+                (values["checkpoint_source"], key.checkpoint),
+                (values["codec_repo"], key.codec_repo),
+            ]
 
         @_readable_errors
         def on_generate(data: dict, progress=gr.Progress()):  # noqa: B008
@@ -1246,7 +1334,15 @@ def build_ui(
             shown = speaker_panel_visibility(source, traits)
             return [gr.update(visible=shown[name]) for name in SPEAKER_PANELS]
 
-        load_outputs = [w["status"], traits_state, *(widgets[name] for name in TRAIT_OUTPUTS)]
+        load_outputs = [
+            w["status"],
+            traits_state,
+            *(widgets[name] for name in TRAIT_OUTPUTS),
+            c["model_precision"],
+            c["codec_precision"],
+            w["model_resolved"],
+            w["codec_resolved"],
+        ]
         # Every session shares the one cached runtime: loading, unloading and generating
         # run one at a time across all of them.
         exclusive = {"concurrency_id": RUNTIME_CONCURRENCY_ID, "concurrency_limit": 1}
@@ -1290,6 +1386,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-dir", default="gradio_outputs", help="Directory the generated WAVs are saved to."
     )
     parser.add_argument("--codec-repo", default=KEY_DEFAULTS["codec_repo"])
+    parser.add_argument(
+        "--attention-precision", choices=QK_PRECISIONS, default=KEY_DEFAULTS["attention_precision"]
+    )
     for name in ("model", "codec"):
         parser.add_argument(
             f"--{name}-precision",
@@ -1337,6 +1436,7 @@ def main() -> None:
         codec_repo=args.codec_repo,
         model_precision=args.model_precision,
         codec_precision=args.codec_precision,
+        attention_precision=args.attention_precision,
         model_fp16_accum=args.model_fp16_accum,
         model_deterministic=args.model_deterministic,
         decoder_fp16_accum=args.decoder_fp16_accum,

@@ -13,6 +13,14 @@ SCHEMA = 1
 # Raise this floor only when a kernel revision invalidates exported rules.
 MIN_PROFILE_REVISION = 24
 FIELDS = {
+    "mxfp8": "dtype m n k",
+    "mx_swiglu": "dtype rows",
+    "mx_mlp": "dtype m",
+    "int8_attention": "dtype batch time length packed",
+    "mx_attention": "dtype batch time length packed",
+    "mx_center": "dtype batch time c",
+    "mx_pointwise": "dtype batch time c",
+    "mx_decoder": "dtype batch time c dilation taps",
     "gemm": "dtype m n k fp16_accum",
     "swiglu": "dtype m fp16_accum",
     "qkvg": "dtype m fp16_accum",
@@ -29,6 +37,14 @@ FIELDS = {
 }
 
 PARAM_COUNTS = {
+    "mxfp8": {"torch": 0, "cutedsl": (1, 8)},
+    "mx_mlp": {"gemm": 0, "cutedsl": 0},
+    "mx_swiglu": {"triton": 0, "cutedsl": 1},
+    "int8_attention": {"triton": (3, 4)},
+    "mx_attention": {"triton": (3, 4)},
+    "mx_center": {"triton": 2, "cutedsl": 2},
+    "mx_pointwise": {"triton": 1},
+    "mx_decoder": {"triton": (3, 4, 5)},
     "gemm": {
         "torch": 0,
         "cublas": 0,
@@ -125,9 +141,18 @@ def _validate(op, rule):
         raise ValueError(f"Invalid match fields for {op}")
     for key, test in when.items():
         if key == "dtype":
-            if test not in ("fp16", "bf16"):
-                raise ValueError("Expected fp16 or bf16")
-        elif key in ("fp16_accum", "gated", "wide", "pointwise", "biased", "update", "activated"):
+            if test not in (("mxfp8",) if op in ("mxfp8", "mx_mlp") else ("fp16", "bf16")):
+                raise ValueError("Unexpected kernel input dtype")
+        elif key in (
+            "fp16_accum",
+            "gated",
+            "update",
+            "wide",
+            "pointwise",
+            "biased",
+            "activated",
+            "packed",
+        ):
             if type(test) is not bool:
                 raise ValueError(f"Expected a boolean for {key}")
         elif isinstance(test, list):
@@ -145,7 +170,7 @@ def _validate(op, rule):
     if (
         not isinstance(param, list)
         or (
-            len(param) != count
+            len(param) not in ((count,) if isinstance(count, int) else count)
             and not (ordered and len(param) == count + 1 and param[-1] in (0, 1))
         )
         or any(type(v) is not int or not 0 <= v < 2**31 for v in param)

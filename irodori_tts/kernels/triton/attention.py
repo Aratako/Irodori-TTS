@@ -90,6 +90,9 @@ def _attention(
     FP16_ACCUM: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
     INDEX: tl.constexpr,
+    Store: tl.constexpr,
+    Scales,
+    Smooth,
 ):
     D: tl.constexpr = HEADS * 64
     batch = tl.program_id(2)
@@ -158,10 +161,13 @@ def _attention(
     gate = tl.load(Gate + query_rows * GATE_STRIDE + d[None, :], m[:, None] < T, 0.0)
     y = (acc / tl.maximum(denom, 1.0)[:, None]).to(gate.dtype)
     y *= tl.sigmoid(gate.to(tl.float32)).to(gate.dtype)
-    tl.store(Y + qoff, y, m[:, None] < T)
+    if Store is None:
+        tl.store(Y + qoff, y, m[:, None] < T)
+    else:
+        Store(y, Y, Scales, Smooth, first, T, M, HEADS)
 
 
-def paged(q, layout, layer, gate, y, config, half):
+def paged(q, layout, layer, gate, y, config, half, *, store=None, scales=None, smooth=None):
     m, warps, stages = config
     _attention[(triton.cdiv(layout.max_q, m), 20, len(layout.counts))](
         q,
@@ -183,13 +189,16 @@ def paged(q, layout, layer, gate, y, config, half):
         half,
         gate.stride(-2),
         row_index(len(q) + m, gate.stride(-2)),
+        store,
+        scales,
+        smooth,
         num_warps=warps,
         num_stages=stages,
     )
     return y
 
 
-def gated_attention(q, k, v, mask, gate, y, config):
+def gated_attention(q, k, v, mask, gate, y, config, *, store=None, scales=None, smooth=None):
     b, t, heads, size = q.shape
     assert size == 64 and q.is_contiguous() and k.is_contiguous() and mask.is_contiguous()
     assert v.stride(-3) == 4 * heads * size
@@ -215,6 +224,9 @@ def gated_attention(q, k, v, mask, gate, y, config):
         False,
         gate.stride(-2),
         row_index(b * max(t, length) + m, gate.stride(-2)),
+        store,
+        scales,
+        smooth,
         num_warps=warps,
         num_stages=stages,
     )

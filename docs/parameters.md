@@ -380,13 +380,14 @@ reports that in the result's `messages`.
 | `checkpoint` | - | (required) | Local path of the checkpoint (`.safetensors` or `.pt`). `infer.py` fills it from `--checkpoint` or from the download of `--hf-checkpoint`. |
 | `model_device` | `--model-device` | (required) | Device of the model: `cuda`, `cuda:1`, `mps`, `xpu`, `cpu`. `infer.py` defaults to the best available device. |
 | `codec_repo` | `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | The DACVAE codec: a Hugging Face repository with `weights.pth` (downloaded on first use), or a local path. `Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder` has the same encoder with a smaller decoder that writes 24 kHz audio; see [Fast decoder](inference.md#fast-decoder). |
-| `model_precision` | `--model-precision` | `fp32` | `fp32`, `bf16` (CUDA and XPU) or `fp16` (CUDA). Match the precision of a [packed model](packed_weights.md). For TorchAO this sets the floating-point layers. |
+| `model_precision` | `--model-precision` | `fp32` | `fp32`, `bf16` (CUDA and XPU) or `fp16` (CUDA). For [packed models](packed_weights.md), match the file precision, including `mxfp8` on SM12x. For TorchAO this sets the floating-point layers. |
 | `low_vram` | `--low-vram` / `--no-low-vram` | `False` | Stage the model and codec from system RAM for their CUDA phases. Requires a CUDA model or codec. Transfers trade synthesis time for lower GPU residency. |
 | `pin_memory` | `--pin-memory` / `--no-pin-memory` | `True` | Use page-locked system RAM for faster CUDA transfers of ordinary (non-quantized) weights in low-VRAM mode. Disable to reduce host memory use. Has no effect without `--low-vram`. |
 | `codec_device` | `--codec-device` | `cpu` | Device of the codec. The dataclass default is `cpu`; `infer.py` defaults to the best available device. |
-| `codec_precision` | `--codec-precision` | `fp32` | `fp32`, `bf16` or `fp16`, with the same device requirements as the model. A packed codec requires CUDA, Triton and matching precision. The fast LFM decoder always runs in `fp32`. |
+| `codec_precision` | `--codec-precision` | `fp32` | `fp32`, `bf16` or `fp16`, with the same device requirements as the model. The full codec also supports `mxfp8` on SM12x. A packed codec requires CUDA, Triton and matching precision. The fast LFM decoder always runs in `fp32`. |
+| `attention_precision` | `--attention-precision` | `int8` | Select `int8`, `mxfp8` or `fp16` Q/K for [block-scaled models](inference.md#block-scaled-inference). |
 | `model_fp16_accum` | `--model-fp16-accum` / `--no-model-fp16-accum` | `True` | Allow [FP16 accumulation](inference.md#fp16-accumulation) in fused FP16 DiT attention and projections. |
-| `decoder_fp16_accum` | `--decoder-fp16-accum` / `--no-decoder-fp16-accum` | `False` | Allow FP16 accumulation in selected full DACVAE synthesis kernels. Keeping this disabled reduces high-frequency rounding noise. BF16 always uses FP32 accumulation. |
+| `decoder_fp16_accum` | `--decoder-fp16-accum` / `--no-decoder-fp16-accum` | `False` | Only applies to the FP16 full DACVAE decoder. Allow FP16 accumulation in selected synthesis kernels. Keeping this disabled reduces high-frequency rounding noise. |
 | `model_deterministic` | `--model-deterministic` / `--no-model-deterministic` | `True` | Exclude atomic split-K reductions from fused FP16 and BF16 DiT projections. Fixed-order split-K remains available. |
 | `codec_deterministic_encode` | `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Encode reference audio and the existing audio of a continuation with the deterministic path of the codec. |
 | `codec_deterministic_decode` | `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Decode with the deterministic path of the codec. |
@@ -611,12 +612,13 @@ same defaults.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `input_checkpoint` (positional) | (required) | An exported, full-precision `.safetensors` checkpoint. |
-| `--output` | - | Output path. Defaults to `<input stem>.<quantization>.safetensors`. |
-| `--quantization` | `int8-weight-only` | The scheme (see the table below). Choices: `int8-weight-only`, `int8-dynamic`, `int4-weight-only`, `float8-weight-only`, `float8-dynamic`. |
-| `--profile` | `core` | `core` quantizes the attention and MLP weights of the text and caption backbones (ModernBERT-style and T5Gemma 2 layer layouts), the two latent encoders and the diffusion blocks. `all-linear` quantizes every Linear layer. |
+| `input_checkpoint` (positional) | Required for models | An unquantized model `.safetensors` file. Omit for a codec-only MXFP8 export. |
+| `--output` | - | Path for a single file. Defaults to `<input stem>.<quantization>.safetensors`. |
+| `--output-dir` | - | Write `model.safetensors` or `codec.safetensors` under `<dir>/<quantization>/`. Required for a pair. Use in place of `--output`. |
+| `--quantization` | `int8-weight-only` | Select a scheme from the table below. |
+| `--profile` | `core` | TorchAO only. `core` quantizes the attention and MLP weights of the text and caption backbones (ModernBERT-style and T5Gemma 2 layer layouts), the two latent encoders and the diffusion blocks. `all-linear` quantizes every Linear layer. |
 | `--int4-group-size` | `128` | Group size of `int4-weight-only`. Choices: `32`, `64`, `128`, `256`. |
-| `--device` | `auto` | Device used for the conversion: `auto`, `cpu`, `cuda` or `xpu`. |
+| `--device` | `auto` | Conversion device (`auto`, `cpu`, `cuda` or `xpu`). MXFP8 requires an SM12x CUDA GPU. |
 | `--force` | `False` | Overwrite an existing output file. |
 
 | `--quantization` | Weights | Activations |
@@ -626,8 +628,21 @@ same defaults.
 | `int4-weight-only` | 4-bit integer, in groups of `--int4-group-size` | floating point |
 | `float8-weight-only` | 8-bit float | floating point |
 | `float8-dynamic` | 8-bit float | 8-bit float, quantized dynamically |
+| `mxfp8` | E4M3 with E8M0 block scales | E4M3 with dynamic E8M0 block scales |
 
-Layers outside the selected profile are stored in bfloat16.
+TorchAO stores layers outside the selected profile in bfloat16. MXFP8 keeps
+precision-sensitive layers in FP16 and requires matching calibration files.
+See the [MXFP8 export guide](../irodori_tts/quantization/mx/README.md) for the
+calibration steps and the final conditioning and synthesis fit.
+
+| MXFP8 option | Description |
+| --- | --- |
+| `--codec-repo` | Local `weights.pth` for the full DACVAE codec. Include the positional model path to export both. |
+| `--scales` | Override the model smoothing scales file. |
+| `--mxfp8-backbones` | Override the text and caption backbone calibration file. |
+| `--no-text-fit` | Use projection calibration alone for the initial text backbone export. |
+| `--mxfp8-text-checkpoint` | Reuse a reconstructed text backbone from a compatible MXFP8 model. Mutually exclusive with `--no-text-fit`. |
+| `--w8a8-codec` | Override the residual convolution calibration file for the codec. |
 
 ## `python -m irodori_tts.kernels.tuning`
 

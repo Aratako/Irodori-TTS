@@ -463,7 +463,7 @@ The `irodori_tts` package:
 | `v5_token_splits.tsv` | Those words and the tokens they are replaced with |
 | `lora.py` | LoRA presets and adapter loading |
 | `speaker_inversion.py` | Speaker Inversion embedding and its file format |
-| `quantization.py` | Quantization with torchao and the quantized checkpoint layout |
+| `quantization/` | Shared checkpoint export, TorchAO quantization and MXFP8 calibration and packing |
 | `optim.py` | Muon and AdamW parameter groups, learning-rate schedules |
 | `codec.py`, `audio_io.py` | DACVAE wrapper; audio file I/O and tail detection |
 | `watermark.py` | SilentCipher watermark |

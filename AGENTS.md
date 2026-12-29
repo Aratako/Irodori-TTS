@@ -59,7 +59,7 @@ Where to make which kind of change:
 | Training checkpoint files, their names and retention | `irodori_tts/training/checkpoints.py` |
 | Training loop, losses, logging | `irodori_tts/training/loop.py`, `step.py`, `losses.py`, `reporting.py` |
 | What a mode trains; model and optimizer setup | `irodori_tts/training/freezing.py`, `model_setup.py`, `irodori_tts/optim.py` |
-| LoRA, Speaker Inversion, quantization | `irodori_tts/lora.py`, `speaker_inversion.py`, `quantization.py` |
+| LoRA, Speaker Inversion, quantization | `irodori_tts/lora.py`, `speaker_inversion.py`, `quantization/` |
 
 `irodori_tts/training/__init__.py` lists the training modules in the order a run goes
 through them. `docs/architecture.md` has a module map of the whole package.
@@ -226,7 +226,7 @@ UI, and decide whether the field belongs in `batch_compatibility_key`.
 `LORA_TARGET_PRESETS` in `irodori_tts/lora.py`. `tests/test_lora.py`
 (`LoraPresetTests`) pins the set of modules every preset matches and fails for a preset
 without a pinned set; add the expected set there. The same pattern applies to quantization
-profiles (`irodori_tts/quantization.py`, `tests/test_quantization.py`).
+profiles (`irodori_tts/quantization/torchao.py`, `tests/test_quantization.py`).
 
 **Change the model without breaking checkpoints.** Changes that keep every parameter and
 persistent buffer (name, shape, order) are safe: restructuring `forward`, moving code between

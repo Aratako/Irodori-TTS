@@ -513,6 +513,42 @@ class GuidanceTests(unittest.TestCase):
                 )
                 torch.testing.assert_close(actual, expected)
 
+    @requires_graphs
+    @torch.inference_mode()
+    def test_guidance_replay_without_eager_context_projections(self):
+        model = TextToLatentRFDiT(tiny_config()).cuda().eval()
+        make_nonzero(model)
+        inputs = batch(device="cuda")
+        cond = model.encode_conditions(inputs)
+        plain_mask = inputs["text_mask"].clone()
+        plain_mask[0] = False
+        plain_mask[1, -2:] = False
+        mask = torch.ones(2, 5, device="cuda", dtype=torch.bool)
+        args = {
+            "initial_noise": torch.randn(2, 5, model.cfg.latent_dim, device="cuda"),
+            "untagged_text": (model.encode_text(inputs["text_ids"], plain_mask), plain_mask),
+            "num_steps": 8,
+            "speaker_kv_min_t": 0.7,
+        }
+        graphs = VelocityGraphs(model)
+        for mode, scale, layers in (
+            ("alternating", None, None),
+            ("independent", 1.25, 1),
+            ("alternating", 1.25, None),
+            ("alternating", 0.75, 0),
+        ):
+            with self.subTest(mode=mode, scale=scale, layers=layers):
+                args.update(
+                    cfg_guidance_mode=mode, speaker_kv_scale=scale, speaker_kv_max_layers=layers
+                )
+                expected = sample_euler_rf_cfg(model, cond, mask, **args)
+                # Packed MXFP8 models have no dense context weights for model.project_context.
+                with patch.object(model, "project_context", side_effect=AssertionError):
+                    actual = sample_euler_rf_cfg(
+                        model, cond, mask, **args, velocity_graphs=graphs, rf_cuda_graph=True
+                    )
+                torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+
     def test_tag_branch_is_needed_only_when_tags_are_guided_differently_from_text(self):
         for changes, expected in (
             ({}, True),  # defaults: tag scale 5, text scale 3

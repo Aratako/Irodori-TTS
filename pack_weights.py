@@ -16,7 +16,7 @@ from irodori_tts.checkpoint import (
 from irodori_tts.codec import FAST_DECODER_FORMAT, DACVAECodec
 from irodori_tts.devices import move_module, supports_triton_kernels
 from irodori_tts.packed_weights import FORMAT, PACKED_DTYPES, PREFIX, PROJECTIONS
-from irodori_tts.quantization import QUANTIZATION_METADATA_KEY
+from irodori_tts.quantization.torchao import QUANTIZATION_METADATA_KEY
 
 
 def _store(state, key, value):
