@@ -28,6 +28,10 @@ def save_wav(path: str | Path, audio: torch.Tensor, sample_rate: int) -> Path:
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     audio_cpu = audio.detach().to(device="cpu", dtype=torch.float32)
+    # One gain preserves channel balance and avoids a volume step at full scale.
+    peak = audio_cpu.abs().amax().item() if audio_cpu.numel() else 0.0
+    if 1.0 < peak < float("inf"):
+        audio_cpu = audio_cpu / peak
     try:
         torchaudio.save(str(out_path), audio_cpu, sample_rate)
     except RuntimeError:

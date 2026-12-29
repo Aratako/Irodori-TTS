@@ -651,7 +651,9 @@ uv run --no-sync python infer.py --hf-checkpoint Aratako/Irodori-TTS-v5-Small \
   rate of the file), and lengths in seconds do not change. Latents saved with one codec
   can be decoded with the other.
 - **Samples can exceed 1.0.** The decoder has no limiter, so a peak can pass full scale
-  where the speech is loud; a 16-bit file clips there. This is rarely audible.
+  where the speech is loud. If the absolute peak exceeds 1.0, `save_wav` divides all channels
+  by that peak to prevent clipping in 16-bit WAV files. Lower peaks and the waveform
+  returned by the Python API are unchanged.
 - `--codec-precision bf16` and `--codec-precision fp16` apply to the encoder only. The decoder runs in `fp32`.
 
 On NVIDIA GPUs, `synthesize_batch` can decode requests of different lengths together
