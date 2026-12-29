@@ -438,6 +438,18 @@ def _split_hf_checkpoint_source(source: str) -> tuple[str, str | None]:
     return "/".join(parts[:2]), "/".join(parts[2:])
 
 
+def download_hf_packed_codec(source: str) -> str | None:
+    """Resolve a packed codec if present. Ordinary DACVAE repos use weights.pth."""
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import EntryNotFoundError
+
+    repo_id, subfolder = _split_hf_checkpoint_source(source)
+    try:
+        return hf_hub_download(repo_id=repo_id, subfolder=subfolder, filename="codec.safetensors")
+    except EntryNotFoundError:
+        return None
+
+
 def download_hf_checkpoint(source: str) -> str:
     """Download an exported checkpoint and its bundled tokenizer; returns the local path of
     ``model.safetensors``.

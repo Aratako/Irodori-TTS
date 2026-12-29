@@ -507,15 +507,6 @@ precision setting to its file. You can mix packed and original files.
 The [fast decoder](#fast-decoder) always runs in FP32, so its codec precision
 setting applies only to the encoder.
 
-### Block-scaled inference
-
-On SM12x GPUs, use [packed MXFP8 files](packed_weights.md#mxfp8)
-for the model, the full codec or both. A few precision-sensitive operations
-will use higher precision to compute.
-
-`--attention-precision` controls the precision used for attention computation.
-The default value gives a good balance of speed and accuracy on the device.
-
 ### FP16 accumulation
 
 FP16 matrix multiplication can use FP16 accumulation to speed up inference on
@@ -533,7 +524,19 @@ and output dtypes unchanged.
 Pass these flags to `infer.py`, `gradio_app.py` or `profile_inference.py`.
 In Gradio, open **Precision, codec and tokenizer options** and use the
 **FP16 accumulation for model** and **FP16 accumulation for decoder**
-checkboxes. The flags only applies when using FP16.
+checkboxes. The flags only apply when using FP16.
+
+
+## MXFP8 inference
+
+Blackwell RTX and RTX PRO GPUs support optimized MXFP8 inference, using the
+weights from [Aratako/Irodori-TTS-v5-Small-MXFP8](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MXFP8)
+for the model, the full codec or both. A few precision-sensitive operations
+will use higher precision to compute. You can also [create these weights yourself](packed_weights.md#mxfp8).
+
+Under this mode, `--attention-precision` controls the precision used for attention computation.
+The default value gives a good balance of speed and accuracy on the device.
+
 
 ## CUDA graphs
 
