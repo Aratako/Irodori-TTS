@@ -233,6 +233,34 @@ class MXKernelTests(unittest.TestCase):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     @torch.inference_mode()
+    def test_seven_tap_schedules_agree_at_batch_and_window_boundaries(self):
+        from irodori_tts.kernels.triton.sm12x import mx_decoder
+        from irodori_tts.kernels.tuning.mx_sweep import MXSweep
+
+        sweep = MXSweep(torch.device("cuda", torch.cuda.current_device()), torch.half, False)
+        dispatch = mx_decoder.dispatch
+
+        def select(schedule):
+            def run(x, signature, options, launch):
+                if signature[0] == "mx_decoder":
+                    return launch(next(opt for opt in options if opt[1][3:] == schedule))
+                return dispatch(x, signature, options, launch)
+
+            return patch.object(mx_decoder, "dispatch", run)
+
+        for c in (96, 192):
+            # A 27-frame halo spans the three live frames of the final window.
+            x = sweep.tensor(2, 259, c)
+            x[1, :3] += 1
+            x[0, -3:] -= 1
+            layer = sweep.layer(c, 7, 9)
+            with select(()):
+                reference = mx_decoder.convolution(x, layer, None)
+            with select((2,) if c == 96 else (2, 2)):
+                actual = mx_decoder.convolution(x, layer, None)
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+    @torch.inference_mode()
     def test_window_means_and_dilated_halo(self):
         from irodori_tts.kernels.triton.sm12x import mx_decoder
         from irodori_tts.kernels.tuning.mx_sweep import MXSweep

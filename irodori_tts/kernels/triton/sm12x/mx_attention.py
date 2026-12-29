@@ -460,7 +460,7 @@ def attention(
         smooth = _smoothing(mx_weight, 1280)
 
     def run(config):
-        m, warps, stages = config
+        m, warps, stages = config[:3]
         _attention[(triton.cdiv(t, m), b * 20)](
             q,
             k,
@@ -490,12 +490,19 @@ def attention(
             int8,
             num_warps=warps,
             num_stages=stages,
+            maxnreg=config[3] if len(config) == 4 else None,
         )
 
+    tiles = [(64, 4, 2), (64, 4, 3), (128, 4, 2)]
+    # Long sequences can benefit from an extra resident CTA per SM.
+    if t >= 320:
+        tiles.append((64, 4, 2, 128 if int8 else 160))
+        if not int8:
+            tiles.append((64, 2, 2))
     dispatch(
         x,
         ("int8_attention" if int8 else "mx_attention", b, t, length, scales is not None),
-        (("triton", (64, 4, 2)), ("triton", (64, 4, 3)), ("triton", (128, 4, 2))),
+        tuple(("triton", tile) for tile in tiles),
         lambda choice: run(choice[1]),
     )
     if scales is None:

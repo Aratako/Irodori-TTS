@@ -98,13 +98,16 @@ def _conv(
     M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
+    UNROLL: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     batch = tl.program_id(1)
     m = pid // (C // N) * M + tl.arange(0, M)
     n = pid % (C // N) * N + tl.arange(0, N)
     acc = tl.full((M, N), 0, tl.float32)
-    for k in range(0, TAPS * C, K):
+    # On the two-warp 96-channel tile, unroll the 21 matrix products and
+    # stream the mean corrections to keep fewer values live at once.
+    for k in tl.range(0, TAPS * C, K, loop_unroll_factor=TAPS * C // K if UNROLL else 1):
         t = m + (k // C - TAPS // 2) * D
         valid = (t >= 0) & (t < T)
         idx = (batch * T + t[:, None]) * C + k % C + tl.arange(0, K)[None, :]
@@ -115,11 +118,11 @@ def _conv(
         sx = tl.load(S + scale, valid[:, None], 127)
         sw = tl.load(SW + (k // 32 + group) * C + n[:, None])
         acc = tl.dot_scaled(x, sx, "e4m3", w, sw, "e4m3", acc)
-    for j in tl.static_range(TAPS):
+    for j in tl.range(TAPS, loop_unroll_factor=1 if UNROLL else TAPS):
         t = m + (j - TAPS // 2) * D
         window = batch * tl.cdiv(T, L) + t // L
-        idx = (window[:, None] * TAPS + j) * C + n[None, :]
-        acc += tl.load(Mean + idx, (t[:, None] >= 0) & (t[:, None] < T), 0.0)
+        mean_idx = (window[:, None] * TAPS + j) * C + n[None, :]
+        acc += tl.load(Mean + mean_idx, (t[:, None] >= 0) & (t[:, None] < T), 0.0)
     idx = (batch * T + m[:, None]) * C + n[None, :]
     y = acc.to(tl.float16) + tl.load(Bias + n)[None, :]
     if Skip is not None:
@@ -228,13 +231,16 @@ def convolution(x, layer, alpha, skip=None):
     sizes = (64, 128, 256) if c == 96 and taps == 7 else (64, 128)
 
     tiles = [(size, *shape) for size in sizes]
+    if c == 96 and taps == 7:
+        tiles.append((256, 32, 32, 2))
     if c == 192 and taps == 7:
-        tiles.append((128, 64, 64, 2))
+        tiles.extend(((128, 64, 64, 2), (128, 64, 64, 2, 2)))
     if c >= 384 and taps == 7:
         tiles.append((128, 128, 64))
 
     def run(tile):
         m, n, k = tile[:3]
+        warps = tile[3] if len(tile) >= 4 else 4
         _conv[(triton.cdiv(t, m) * (c // n), b)](
             q,
             scales,
@@ -252,8 +258,9 @@ def convolution(x, layer, alpha, skip=None):
             m,
             n,
             k,
-            num_warps=tile[3] if len(tile) == 4 else 4,
-            num_stages=3,
+            UNROLL=c == 96 and warps == 2,
+            num_warps=warps,
+            num_stages=tile[4] if len(tile) == 5 else 3,
         )
 
     dispatch(
