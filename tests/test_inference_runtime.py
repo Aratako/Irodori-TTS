@@ -66,6 +66,26 @@ class RuntimeTests(unittest.TestCase):
         torch.set_num_threads(2)
         torch.manual_seed(17)
 
+    def test_mxfp8_accepts_base_model_aliases_and_rejects_adapters(self):
+        runtime = object.__new__(InferenceRuntime)
+        runtime.key = RuntimeKey(checkpoint="unused", model_device="cpu", model_precision="mxfp8")
+        runtime.model = tiny_model()
+        runtime.model_device = torch.device("cpu")
+        runtime._graph_adapter = None
+        runtime._adapters_disabled = False
+
+        def select(name):
+            request = SamplingRequest(text="a", lora_adapter=name)
+            return runtime._select_lora_adapter(
+                request, messages=[], stage_timings=[], log_fn=lambda _: None
+            )
+
+        for alias in ("base", "off", "None"):
+            with self.subTest(alias=alias):
+                self.assertIsInstance(select(alias), nullcontext)
+        with self.assertRaisesRegex(ValueError, "dense model"):
+            select("adapters/test")
+
     def test_fp16_availability_and_runtime_agree(self):
         for major, cuda, supported in (
             (7, "12.8", True),

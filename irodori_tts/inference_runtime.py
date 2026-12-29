@@ -483,7 +483,7 @@ class InferenceRuntime:
         use PEFT's forward path and suspend it for the base model.
         """
         timed = req.lora_adapter is not None and str(req.lora_adapter).strip() != ""
-        if timed and self.key.model_precision == "mxfp8":
+        if req.lora_adapter_dir is not None and self.key.model_precision == "mxfp8":
             raise ValueError("LoRA adapters require a dense model checkpoint.")
         start = start_timer(self.model_device) if timed else None
         try:
