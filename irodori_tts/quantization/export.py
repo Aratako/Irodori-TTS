@@ -125,7 +125,8 @@ def export_checkpoint(
     for component, source in (("model", input_checkpoint), ("codec", codec_repo)):
         if source is None:
             continue
-        source = source.expanduser().resolve()
+        # HF snapshots link to extensionless blobs. Keep the filename and sibling tokenizer.
+        source = source.expanduser().absolute()
         path = _destination(source, component, quantization, output, output_dir)
         if path in protected or path in destinations:
             raise ValueError(f"Input and output paths must be different: {path}")

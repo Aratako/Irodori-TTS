@@ -85,6 +85,27 @@ class CheckpointFormatTests(unittest.TestCase):
         self.assertTrue(is_torchao_quantized_state_dict(load_checkpoint(output).state))
         self.assertTrue((output.parent / "tokenizer" / "tokenizer_config.json").is_file())
 
+    def test_quantization_keeps_snapshot_name_and_tokenizer(self):
+        from irodori_tts.quantization.export import export_checkpoint
+
+        self.addCleanup(torch.set_float32_matmul_precision, torch.get_float32_matmul_precision())
+        blob = self.root / "blob"
+        source = self.root / "snapshot" / "model.safetensors"
+        source.parent.mkdir()
+        roundtrip_checkpoint(tiny_model(), source)
+        source.rename(blob)
+        try:
+            source.symlink_to(blob)
+        except OSError as exc:
+            self.skipTest(f"Symlinks unavailable: {exc}")
+        tokenizer = source.parent / "tokenizer"
+        tokenizer.mkdir()
+        (tokenizer / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+        output = self.root / "export" / "model.safetensors"
+        export_checkpoint(source, output=output, device="cpu")
+        self.assertTrue(output.is_file())
+        self.assertTrue((output.parent / "tokenizer" / "tokenizer_config.json").is_file())
+
     def test_mx_pair_checks_codec_destination_before_writing_model(self):
         source = self.root / "model.safetensors"
         codec = self.root / "weights.pth"
