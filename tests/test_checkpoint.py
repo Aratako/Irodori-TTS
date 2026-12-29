@@ -69,6 +69,8 @@ class CheckpointFormatTests(unittest.TestCase):
     def test_quantize_cli_roundtrips_torchao_and_copies_tokenizer(self):
         from irodori_tts.quantization.torchao import is_torchao_quantized_state_dict
 
+        self.addCleanup(torch.set_float32_matmul_precision, torch.get_float32_matmul_precision())
+
         source = self.root / "model.safetensors"
         roundtrip_checkpoint(tiny_model(), source)
         tokenizer = self.root / "tokenizer"
