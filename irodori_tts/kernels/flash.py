@@ -20,6 +20,14 @@ def prefer_flash_attention(device: torch.device) -> bool:
     )
 
 
+def is_hopper(device: torch.device) -> bool:
+    return (
+        device.type == "cuda"
+        and torch.version.cuda is not None
+        and torch.cuda.get_device_capability(device) == (9, 0)
+    )
+
+
 def is_blackwell(device: torch.device) -> bool:
     return (
         device.type == "cuda"

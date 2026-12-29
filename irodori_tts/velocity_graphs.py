@@ -1,4 +1,4 @@
-"""CUDA graphs for conditioning, sampling and fast decoding in one inference runtime."""
+"""CUDA graphs for conditioning, sampling and decoding in one inference runtime."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from .conditions import CONDITION_NAMES, Conditions
 from .duration_units import DurationTokenLayout, build_duration_token_layout
 from .kernels import fa2, fa3, fa4
-from .kernels.flash import is_blackwell
+from .kernels.flash import disabled, is_blackwell, is_hopper
 from .kernels.workspace import empty_workspace
 from .layers import half_rotary, masked_mean
 from .lfm_decoder import DECODER_BLOCK, LFMDecoder
@@ -64,10 +64,12 @@ def _modernbert(backbone, ids, mask, *, paged, dense=False):
         attend = F.scaled_dot_product_attention
     elif paged and is_blackwell(ids.device):
         attend = fa4.varlen
-    elif paged:
+    elif paged and not is_hopper(ids.device):
         attend = fa3.varlen
     else:
         attend = fa2.modernbert(ids.device, width, backbone.config.sliding_window)
+        if attend is None and paged and fa3.usable(ids.device, backbone.dtype):
+            attend = fa3.varlen
         if attend is None:
             hidden = backbone(
                 input_ids=ids, attention_mask=mask, return_dict=True
@@ -114,7 +116,7 @@ def _modernbert(backbone, ids, mask, *, paged, dense=False):
                 if layer.attention_type == "sliding_attention"
                 else -1
             )
-            options = {"window_size": (window, window)} if paged or 0 <= window < width - 1 else {}
+            options = {"window_size": (window, window)} if 0 <= window < width - 1 else {}
             y = attend(*qkv.unbind(1), offsets, offsets, max_length, max_length, **options)
         x = x + attn.Wo(y.flatten(1))
         x = x + layer.mlp(layer.mlp_norm(x))
@@ -169,6 +171,8 @@ class _PackedFrames:
         self.max_k = max(valid.shape[1], 64 + rows * context)
 
     def prepare_pages(self, keys, values, *, fused=False):
+        from .kernels.f16_dispatcher import hopper_cute
+
         heads, dim = keys.shape[-2:]
         n = self.take.numel()
         shape = (n + keys.numel() // (heads * dim), 1, heads, dim)
@@ -177,13 +181,15 @@ class _PackedFrames:
         ).unbind()
         self.keys[n:].copy_(keys.view(-1, 1, heads, dim))
         self.values[n:].copy_(values.view(-1, 1, heads, dim))
-        if not fused:
-            self.backend = fa4 if is_blackwell(keys.device) else fa3
-            if self.backend is fa3:
-                self.metadata = fa3.scheduler(self, heads, dim)
 
-    def paged_attention(self, q, layer):
-        return self.backend.paged(q[0], self, layer)
+        # Decide once per graph so the native path never probes or schedules FA3.
+        self.native = (
+            (heads, dim) == (20, 64)
+            and keys.dtype in (torch.float16, torch.bfloat16)
+            and hopper_cute(keys.device)
+        )
+        if not fused and not self.native and fa3.usable(keys.device, keys.dtype):
+            self.metadata = fa3.scheduler(self, heads, dim)
 
     def attend(self, q, k, v, key, value):
         from .kernels.triton.norm import pack_kv
@@ -280,7 +286,12 @@ class _Velocity:
         def step(ops):
             return velocity(model, self.x, self.mask, self.modulation, projections, ops)
 
-        if warmup or fused:
+        # Tuning needs a stream outside capture for every new packed row count.
+        if (
+            warmup
+            or fused
+            or (model.dtype in (torch.float16, torch.bfloat16) and is_hopper(model.device))
+        ):
             step(project())
         # Always replay the projection before its steps. Its KV storage can then be
         # reused by the next phase without retaining a copy for every cached shape.
@@ -315,13 +326,24 @@ class VelocityGraphs:
         self.model_fp16_accum = model_fp16_accum and model.dtype == torch.float16
         self.model_deterministic = model_deterministic
         flash = not self.fused and model.dtype in (torch.bfloat16, torch.float16)
-        self.paged = self.fused or (
-            flash
-            and (
-                fa3.usable(model.device, model.dtype)
-                or (
-                    model.cfg.model_dim // model.cfg.num_heads == 64
-                    and fa4.usable(model.device, model.dtype)
+        native_paged = False
+        if flash and is_hopper(model.device) and not disabled():
+            from .kernels.f16_dispatcher import hopper_cute
+
+            native_paged = (model.cfg.model_dim, model.cfg.num_heads) == (1280, 20) and hopper_cute(
+                model.device
+            )
+        self.paged = (
+            self.fused
+            or native_paged
+            or (
+                flash
+                and (
+                    fa3.usable(model.device, model.dtype)
+                    or (
+                        model.cfg.model_dim // model.cfg.num_heads == 64
+                        and fa4.usable(model.device, model.dtype)
+                    )
                 )
             )
         )
@@ -451,6 +473,46 @@ class VelocityGraphs:
             )
         return torch.log1p(frames.clamp_min(0))
 
+    def _capture_decoder(self, run, device):
+        # Decoding follows the last sampler replay. The CPU copy must finish
+        # before any other graph reuses the sampler pool.
+        graph = torch.cuda.CUDAGraph()
+        current = torch.cuda.current_stream(device)
+        self.stream.wait_stream(current)
+        with torch.cuda.stream(self.stream):
+            run()
+            output = _capture(graph, self.pool, run)
+        current.wait_stream(self.stream)
+        return graph, output
+
+    def decode_dacvae(self, codec, clips: torch.Tensor) -> torch.Tensor:
+        """Keep exact single-row convolution shapes, including the right boundary."""
+        key = clips.shape, clips.dtype
+        cached = self.decoders.get(key)
+        if cached is None:
+            # Replay retains cuDNN's transposed-convolution algorithm. Select
+            # a deterministic one for both the first decode and capture.
+            with torch.backends.cudnn.flags(
+                enabled=torch.backends.cudnn.enabled, deterministic=True
+            ):
+                # Predicted durations often occur only once. Capture only on reuse.
+                if key not in self.decoders:
+                    if len(self.decoders) == _CACHE_ENTRIES:
+                        self.decoders.popitem(last=False)
+                    self.decoders[key] = None
+                    return codec.decode_latent(clips).cpu()
+                inputs = clips.clone(memory_format=torch.contiguous_format)
+                graph, output = self._capture_decoder(
+                    lambda: codec.decode_latent(inputs), clips.device
+                )
+            self.decoders[key] = inputs, graph, output
+        else:
+            inputs, graph, output = cached
+            inputs.copy_(clips)
+        self.decoders.move_to_end(key)
+        graph.replay()
+        return output.cpu()
+
     def decode(
         self, decoder: LFMDecoder, clips: torch.Tensor, lengths: list[int]
     ) -> list[torch.Tensor]:
@@ -481,13 +543,7 @@ class VelocityGraphs:
             def run():
                 return decoder.decode_frames(inputs.transpose(1, 2), positions=positions)
 
-            graph = torch.cuda.CUDAGraph()
-            current = torch.cuda.current_stream(clips.device)
-            self.stream.wait_stream(current)
-            with torch.cuda.stream(self.stream):
-                run()
-                output = _capture(graph, self.pool, run)
-            current.wait_stream(self.stream)
+            graph, output = self._capture_decoder(run, clips.device)
             self.decoders[key] = inputs, positions, graph, output
         graph.replay()
         hop = decoder.samples_per_frame

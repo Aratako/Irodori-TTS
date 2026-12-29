@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import torch
 
 from .. import f16_dispatcher as f16
-from ..flash import prefer_flash_attention
+from ..flash import is_hopper, prefer_flash_attention
 from ..triton.attention import pack_key_mask
 from . import autotune
 
@@ -77,7 +77,9 @@ class Sweep:
             # up to the largest requested batch.
             sizes.update(self.scaled_rows(range(64, 4 * _FRAME_BUCKETS[-1] + 1, 64)))
         sizes.update(tokens for _, _, _, _, tokens in self.paged_layouts())
-        return sorted(sizes)
+        # Start with the largest outputs so both the warmup allocator and the
+        # private CUDA graph pool can reuse their blocks for smaller trials.
+        return sorted(sizes, reverse=True)
 
     def tensor(self, *shape):
         return torch.empty(shape, dtype=self.dtype, device=self.device).normal_(std=0.02)
@@ -121,12 +123,33 @@ class Sweep:
             del kv
             f16.swiglu(x, up, fp16_accum=half)
 
-    def paged_attention(self, half):
+    def _hopper_qkvg(self, x, weight, attn, keys, values):
+        angle = torch.rand(1, x.size(1), 32, device=self.device)
+        return f16.packed_qkvg(x, weight, attn, angle.cos(), angle.sin(), keys, values)
+
+    def hopper_projections(self):
+        attn = self._attention_weights()
+        weight = self.tensor(7360, 1280)
+        qkvg = self.tensor(5120, 1280)
+        shift, scale, gate = self.tensor(3, 1280)
+        for rows in self.packed_rows():
+            x = self.tensor(1, rows, 1280)
+            if f16.hopper_cute(self.device):
+                kv = x.new_empty(2, rows, 1, 20, 64)
+                self._hopper_qkvg(x, qkvg, attn, *kv.unbind())
+            f16.packed_swiglu(x, weight)
+            f16.modulated_rms(x, shift, scale, 1e-6)
+            f16.modulated_rms(x, shift, scale, 1e-6, self.tensor(*x.shape), gate)
+
+    def paged_attention(self, half=False):
         from ...velocity_graphs import _PackedFrames
 
+        hopper = is_hopper(self.device)
+        if hopper and not f16.hopper_cute(self.device):
+            return
         weight = self.tensor(5120, 1280)
         attn = self._attention_weights()
-        for batch, b, t, live, tokens in self.paged_layouts():
+        for batch, b, t, live, tokens in sorted(self.paged_layouts(), key=lambda x: -x[-1]):
             mask = self.mask(b, t)
             mask[:, live:] = False
             x = self.tensor(1, tokens, 1280)
@@ -134,16 +157,23 @@ class Sweep:
                 valid = torch.cat((mask, self.mask(b, width)), 1)
                 valid[:, -8:] = False
                 layout = _PackedFrames(mask, valid, tokens, batch, paged_layers=12)
-                layout.prepare_pages(*self.tensor(2, batch, width, 12, 20, 64), fused=True)
+                layout.prepare_pages(*self.tensor(2, batch, width, 12, 20, 64), fused=not hopper)
                 # Use the winning projection's actual Q and gate strides.
-                positions = layout.take % t
-                q, _, combined = f16.qkvg(
-                    x, weight, attn, positions, (layout.keys, layout.values), fp16_accum=half
-                )
-                f16.warp_paged_attention(q[0], layout, 0, combined, half)
+                if hopper:
+                    q, gate = self._hopper_qkvg(x, weight, attn, layout.keys, layout.values)
+                    f16.paged_attention(q.view(tokens, 20, 64), layout, 0, gate)
+                    del gate
+                else:
+                    positions = layout.take % t
+                    q, k, combined = f16.qkvg(
+                        x, weight, attn, positions, (layout.keys, layout.values), fp16_accum=half
+                    )
+                    f16.warp_paged_attention(q[0], layout, 0, combined, half)
+                    del k, combined
+                del q, layout
 
     def encoder(self, batch):
-        for t in (32, 128, 384, 768, 1504) if self.full else (128,):
+        for t in (1504, 768, 384, 128, 32) if self.full else (128,):
             # Latent encoder V and gate are views into a joined projection.
             joined = self.tensor(batch, t, 4 * 768)
             v = joined[..., 2 * 768 : 3 * 768].view(batch, t, 12, 64)
@@ -197,32 +227,58 @@ class Sweep:
         # DACVAE keeps the 96-channel upsample wide and uses FP32 for the
         # pointwise residual regardless of the decoder accumulation setting.
         both = self.full and self.dtype == torch.float16
-        for seconds in (5, 10, 15, 30, 60) if self.full else (5,):
+        durations = (60, 30, 15, 10, 5) if self.full else (5,)
+        if self.full and is_hopper(self.device):
+            durations = (*durations, 2, 1)
+        for seconds in durations:
             t = seconds * 25
             for c, stride in ((768, 12), (384, 10), (192, 8), (96, 2)):
                 x = self.tensor(1, t, 2 * c).transpose(1, 2)
+                if c == 768 and is_hopper(self.device):
+                    f16.snake(x, self.tensor(2 * c).add_(1))
                 weight = self.tensor(2 * c, 1, 2 * stride, c).permute(0, 3, 1, 2)
+                activated = (c == 96 or (c == 192 and t >= 2048)) and f16.hopper_cute(self.device)
+                post = self.tensor(c).add_(1) if activated else None
                 for wide in (True, False) if both and c != 96 else (True,):
-                    f16.upsample(x, weight, self.tensor(c), wide)
+                    f16.upsample(x, weight, self.tensor(c), wide, next_alpha=post)
                 t *= stride
                 x = self.tensor(1, t, c).transpose(1, 2)
                 bias = self.tensor(c)
                 alpha = self.tensor(c).add_(1)
-                if c == 768:
+                if c == 768 or is_hopper(self.device):
                     f16.snake(x, alpha)
                     f16.snake(x, alpha, bias)
+                if c == 768 and not is_hopper(self.device):
                     continue
                 weight = self.tensor(c, 1, 7, c).permute(0, 3, 1, 2)
                 proj = self.tensor(c, c, 1, 1)
                 skip = self.tensor(1, t, c).transpose(1, 2)
                 f16.decoder_conv(x, proj, bias, skip=skip)
-                for wide in (True, False) if both and c == 96 else (c == 96,):
+                for wide in (True, False) if both and c == 96 else (c in (96, 768),):
                     for dilation in (1, 3, 9):
                         f16.decoder_conv(x, weight, bias, alpha=alpha, dilation=dilation, wide=wide)
-                        if c == 96:
+                        if c == 96 or (c == 192 and is_hopper(self.device)):
                             f16.decoder_residual(
-                                x, weight, bias, alpha, dilation, proj, bias, skip, wide=wide
+                                x,
+                                weight,
+                                bias,
+                                alpha,
+                                dilation,
+                                proj,
+                                bias,
+                                skip,
+                                wide=wide,
+                                next_alpha=post if dilation != 9 else None,
                             )
+
+
+def _run_stage(measure, *args):
+    try:
+        measure(*args)
+    finally:
+        # The pool owner keeps graph scratch reserved even across empty_cache().
+        autotune._timing_resources.cache_clear()
+        torch.cuda.empty_cache()
 
 
 @torch.inference_mode()
@@ -234,7 +290,11 @@ def run(device, full, batches=(1,)):
             dtypes.append(torch.bfloat16)
         for dtype in dtypes:
             sweep = Sweep(device, dtype, full, batches)
-            if not prefer_flash_attention(device):
+            if is_hopper(device):
+                print(f"Measuring {dtype} packed QKVG, SwiGLU, RMS and paged attention", flush=True)
+                _run_stage(sweep.hopper_projections)
+                _run_stage(sweep.paged_attention)
+            elif not prefer_flash_attention(device):
                 for half in (
                     (True, False) if full and dtype == torch.float16 else (dtype == torch.float16,)
                 ):
@@ -242,21 +302,21 @@ def run(device, full, batches=(1,)):
                         f"Measuring {dtype} projections and attention, fp16_accum={half}",
                         flush=True,
                     )
-                    sweep.projections(half)
-                    sweep.paged_attention(half)
+                    _run_stage(sweep.projections, half)
+                    _run_stage(sweep.paged_attention, half)
                 print(f"Measuring {dtype} conditioning", flush=True)
-                for batch in batches:
+                for batch in sorted(batches, reverse=True):
                     sweep.encoder(batch)
                     sweep.duration(batch)
             print(f"Measuring {dtype} decoder", flush=True)
-            sweep.decoder()
+            _run_stage(sweep.decoder)
         # A non-atomic winner also wins in the restricted candidate set.
         for sig, choice in autotune.measurements(device):
             if sig[0] != "gemm" or choice[0] != "triton_atomic":
                 continue
             _, kind, m, n, k, half = sig
             dtype = torch.float16 if kind == "fp16" else torch.bfloat16
-            sweep = Sweep(device, dtype, full)
+            sweep = Sweep(device, dtype, full, batches)
             f16.half_linear(
                 sweep.tensor(1, m, k), sweep.tensor(n, k), fp16_accum=half, deterministic=True
             )

@@ -43,14 +43,14 @@ class ProfileTests(unittest.TestCase):
         profile._profiles.cache_clear()
 
     @contextmanager
-    def generated_profile(self, entries):
+    def generated_profile(self, entries, gpu=DESKTOP):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "example.json"
-            doc = generalize(profile.document(DESKTOP, ENVIRONMENT, entries))
+            doc = generalize(profile.document(gpu, ENVIRONMENT, entries))
             path.write_text(json.dumps(doc))
             profiles = profile.registry(path.parent)
         with (
-            patch.object(profile, "identify", return_value=DESKTOP),
+            patch.object(profile, "identify", return_value=gpu),
             patch.object(profile, "_profiles", return_value=profiles),
         ):
             yield
@@ -119,12 +119,74 @@ class ProfileTests(unittest.TestCase):
             self.assertIsNone(profile.lookup(0, ("attention", "fp16", 1, 160, 160, 12)))
             self.assertIsNone(profile.lookup(0, (*sig(1, 128, 192)[:-1], False)))
 
+    def test_packed_rms_and_attention_keep_distinct_launches(self):
+        rms = ("modulated_rms", "bf16", 384, 1280, True, True)
+        attention = ("paged_attention", "bf16", 3, 128, 224, 384, True, False)
+        gpu = profile.Device("H200", (9, 0), 132)
+        with self.generated_profile([(rms, ("cutedsl", (5,))), (attention, CUTE64)], gpu):
+            self.assertEqual(
+                profile.lookup(0, ("modulated_rms", "bf16", 512, 1280, True, True)),
+                ("cutedsl", (5,)),
+            )
+            self.assertIsNone(profile.lookup(0, (*rms[:-2], False, False)))
+            self.assertEqual(profile.lookup(0, attention), CUTE64)
+            self.assertEqual(profile.lookup(0, (*attention[:-3], 320, True, False)), CUTE64)
+            self.assertIsNone(profile.lookup(0, (*attention[:-2], False, False)))
+            long_clip = (*attention[:3], 768, 864, 2304, True, False)
+            self.assertIsNone(profile.lookup(0, long_clip))
+
+    def test_hopper_paged_ranges_keep_capacity_winners_and_launch_groups(self):
+        def sig(t, length, tokens):
+            return ("paged_attention", "fp16", 8, t, length, tokens, True, False)
+
+        n96, n112, n128 = (("cutedsl", (n,)) for n in (96, 112, 128))
+        entries = [
+            (sig(128, 192, 1024), n96),
+            (sig(128, 224, 1024), n112),
+            (sig(384, 480, 3072), n128),
+            (sig(768, 864, 6016), n96),
+            (sig(768, 864, 6144), CUTE64),
+        ]
+        with self.generated_profile(entries, profile.Device("H200", (9, 0), 132)):
+            for signature, winner in entries:
+                self.assertEqual(profile.lookup(0, signature), winner)
+            self.assertEqual(profile.lookup(0, sig(96, 128, 768)), n96)
+            self.assertEqual(profile.lookup(0, sig(160, 225, 1280)), n112)
+            self.assertEqual(profile.lookup(0, sig(736, 832, 5888)), n128)
+            self.assertEqual(profile.lookup(0, sig(768, 865, 6080)), n96)
+            self.assertEqual(profile.lookup(0, sig(800, 896, 6400)), CUTE64)
+            layout = sig(128, 192, 1024)
+            self.assertIsNone(profile.lookup(0, (*layout[:2], 4, *layout[3:])))
+            self.assertIsNone(profile.lookup(0, (*layout[:-1], True)))
+            self.assertIsNone(profile.lookup(0, layout, (TRITON, CUTE32)))
+
+    @unittest.skipUnless(importlib.util.find_spec("triton"), "requires Triton")
+    def test_hopper_swiglu_ranges_follow_eligible_tiles(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        def sig(m):
+            return ("swiglu", "bf16", m, False)
+
+        def native(m):
+            (tile,) = f16._hopper_glu_shapes(m, True, 0)
+            return ("sm90_cute", (*tile, 0))
+
+        gemm = ("gemm", ())
+        entries = [(sig(m), native(m)) for m in (128, 192, 256, 288, 384, 512, 640, 768)]
+        entries.append((sig(352), gemm))
+        with self.generated_profile(entries, profile.Device("H200", (9, 0), 132)):
+            for m in (128, 129, 192, 193, 256, 257, 384, 390, 512, 513, 640, 641, 768):
+                with self.subTest(m=m):
+                    self.assertEqual(profile.lookup(0, sig(m), (native(m), gemm)), native(m))
+            self.assertEqual(profile.lookup(0, sig(352), (native(352), gemm)), gemm)
+            self.assertIsNone(profile.lookup(0, sig(800)))
+
     def test_decoder_generalizes_lengths_and_keeps_arithmetic_and_layout(self):
         tile = ("triton", (128, 64, 32))
         with self.generated_profile(
             [
                 (("conv", "fp16", 1, 120000, 192, 3, False, False), tile),
-                (("decoder_residual", "fp16", 1, 240000, 96, 9, True), ("cutedsl", ())),
+                (("decoder_residual", "fp16", 1, 240000, 96, 9, True, True), ("cutedsl", ())),
                 (("snake", "fp16", 1500, 768, True), ("cutedsl", (64,))),
             ]
         ):
@@ -147,15 +209,16 @@ class ProfileTests(unittest.TestCase):
                 ("triton", ()),
             )
             self.assertIsNone(profile.lookup(0, ("snake", "bf16", 1740, 768, True)))
-            sig = ("decoder_residual", "fp16", 2, 480000, 96, 9, True)
+            sig = ("decoder_residual", "fp16", 2, 480000, 96, 9, True, True)
             self.assertEqual(profile.lookup(0, sig), ("cutedsl", ()))
             self.assertEqual(profile.lookup(0, sig, (("conv", ()),)), ("conv", ()))
+            self.assertIsNone(profile.lookup(0, (*sig[:-2], False, True)))
             self.assertIsNone(profile.lookup(0, (*sig[:-1], False)))
 
     def test_cudnn_profile_retains_portable_tiles(self):
         cudnn = ("cudnn", ())
         cases = [
-            (("upsample", "bf16", 1, 125, 768, 12, True), ("triton", (64, 64))),
+            (("upsample", "bf16", 1, 125, 768, 12, True, False), ("triton", (64, 64))),
             (("conv", "fp16", 1, 240000, 96, 9, False, True), ("triton", (64, 32, 32))),
         ]
         with self.generated_profile([(sig, cudnn) for sig, _ in cases]):
@@ -290,6 +353,48 @@ class ProfileTests(unittest.TestCase):
                 ):
                     profile.read_profile(path)
 
+    @unittest.skipUnless(importlib.util.find_spec("triton"), "requires Triton")
+    def test_hopper_projection_orders_follow_device_l2(self):
+        from irodori_tts.kernels import f16_dispatcher as f16
+
+        small, large = torch.device("cuda:98"), torch.device("cuda:99")
+        props = {
+            small: SimpleNamespace(L2_cache_size=30 << 20),
+            large: SimpleNamespace(L2_cache_size=60 << 20),
+        }
+        for fn in (f16._hopper_orders, f16._hopper_glu_tiles, f16._hopper_qkvg_options):
+            fn.cache_clear()
+            self.addCleanup(fn.cache_clear)
+        with patch.object(torch.cuda, "get_device_properties", side_effect=props.__getitem__):
+            for device, rows, orders in (
+                (large, 768, (0,)),
+                (large, 8191, (0, 1)),
+                (small, 8191, (1, 0)),
+                (large, 8192, (1, 0)),
+                (small, 12288, (1,)),
+                (large, 12288, (1, 0)),
+                (large, 24575, (1, 0)),
+                (large, 24576, (1,)),
+            ):
+                with self.subTest(device=device, rows=rows):
+                    glu = f16._hopper_glu_tiles(device, rows)
+                    options = f16._hopper_qkvg_options(device, rows)
+                    qkvg = [tile for backend, tile in options if backend == "sm90_cute"]
+                    for tiles in (glu, qkvg):
+                        self.assertEqual(tuple(dict.fromkeys(t[-1] for t in tiles)), orders)
+                    self.assertIn(("gemm", ()), options)
+
+    def test_hopper_projection_traversal_is_part_of_the_winner(self):
+        for op in ("qkvg", "swiglu"):
+            sig = (op, "bf16", 36032, False)
+            row = ("sm90_cute", (128, 128, 3, 0))
+            column = ("sm90_cute", (128, 128, 3, 1))
+            with self.subTest(op=op), self.generated_profile([(sig, column)]):
+                self.assertEqual(profile.lookup(0, sig, (row, column)), column)
+                self.assertIsNone(profile.lookup(0, sig, (row,)))
+                with self.assertRaisesRegex(ValueError, "column order"):
+                    profile.document(DESKTOP, ENVIRONMENT, [(sig, ("sm90_cute", (128, 128, 3, 2)))])
+
     def test_invalid_and_duplicate_profiles(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "a.json"
@@ -312,7 +417,7 @@ class ProfileTests(unittest.TestCase):
     "requires CUDA and Triton",
 )
 class ProjectionTimingTests(unittest.TestCase):
-    def test_projection_timing_reuses_graph_pool(self):
+    def test_projection_and_decoder_timing_reuse_graph_pool(self):
         from irodori_tts.kernels.tuning import autotune
 
         x = torch.ones(64, 1280, device="cuda")
@@ -324,7 +429,7 @@ class ProjectionTimingTests(unittest.TestCase):
             graphs.append(graph)
             return graph
 
-        # Keep both captures alive so a released pool cannot be recycled between trials.
+        # Keep captures alive so a released pool cannot be recycled between trials.
         with patch.object(torch.cuda, "CUDAGraph", record_graph):
             for rows, launches in ((64, 8), (8192, 1)):
                 calls = []
@@ -335,7 +440,8 @@ class ProjectionTimingTests(unittest.TestCase):
 
                 autotune._measure(run, 1, rows=rows)
                 self.assertEqual(len(calls), 1 + launches)
-        self.assertGreaterEqual(len(graphs), 2)
+            autotune._measure(lambda n: x + n, 1, repeats=3)
+        self.assertGreaterEqual(len(graphs), 3)
         self.assertEqual(len({graph.pool() for graph in graphs}), 1)
 
     def test_projection_trial_rotates_weights_when_memory_allows(self):
@@ -416,7 +522,9 @@ class TuningTests(unittest.TestCase):
         self.assertIn((1, 1, 1504, 1500, 1504), layouts)
         self.assertIn((8, 32, 128, 125, 4032), layouts)
         rows = sweep.packed_rows()
-        self.assertEqual(rows.count(8 * 128), 1)
+        # Each larger output would reserve another block in the graph pool.
+        self.assertEqual(rows, sorted(set(rows), reverse=True))
+        self.assertIn(8 * 128, rows)
         self.assertTrue({tokens for *_, tokens in layouts}.issubset(sweep.fused_rows()))
         self.assertTrue(sweep.fused_rows().issubset(rows))
         self.assertEqual(len(layouts), len({(b, t, n) for _, b, t, _, n in layouts}))

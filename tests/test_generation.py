@@ -269,6 +269,8 @@ class GuidanceTests(unittest.TestCase):
     @requires_graphs
     @torch.inference_mode()
     def test_pages_share_context_and_keep_each_branch_mask(self):
+        from irodori_tts.kernels.f16_dispatcher import paged_attention
+
         device = torch.device("cuda")
         if not (fa3.usable(device, torch.bfloat16) or fa4.usable(device, torch.bfloat16)):
             self.skipTest("requires paged attention")
@@ -285,7 +287,7 @@ class GuidanceTests(unittest.TestCase):
             q, k, v = torch.randn(3, 4, 12, 3, 64, **opts)
             layout.keys[:64, 0].copy_(k.flatten(0, 1)[layout.take])
             layout.values[:64, 0].copy_(v.flatten(0, 1)[layout.take])
-            actual = layout.paged_attention(q.flatten(0, 1)[layout.take][None], layer)
+            actual = paged_attention(q.flatten(0, 1)[layout.take], layout, layer)
             expected = torch.nn.functional.scaled_dot_product_attention(
                 q.float().transpose(1, 2),
                 torch.cat((k, keys[:, :, layer].repeat(2, 1, 1, 1)), 1).float().transpose(1, 2),
@@ -299,7 +301,11 @@ class GuidanceTests(unittest.TestCase):
     @requires_fa3
     @torch.inference_mode()
     def test_packed_modernbert_matches_padded_attention(self):
-        with patch("irodori_tts.kernels.fa3._varlen_func", wraps=fa3._varlen_func) as attend:
+        # Exercise the external fallback on builds without windowed PyTorch varlen.
+        with (
+            patch("irodori_tts.kernels.fa2.modernbert", return_value=None),
+            patch("irodori_tts.kernels.fa3._varlen_func", wraps=fa3._varlen_func) as attend,
+        ):
             self._check_modernbert(paged=True)
         calls = {call.args[0].shape[0]: call.args for call in attend.call_args_list}
         # Short batches pay for at most one extra sequence.

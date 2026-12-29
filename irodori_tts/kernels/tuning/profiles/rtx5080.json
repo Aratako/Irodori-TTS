@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "device": {"name": "GeForce RTX 5080", "sm": [12, 0], "multiprocessors": 84},
-  "environment": {"schema": 1, "revision": 19, "measured_revision": 16, "platform": "win32", "torch": "2.14.1", "cuda": "13.4", "triton": "3.9.0", "cutlass": "4.9.0"},
+  "environment": {"schema": 1, "revision": 24, "measured_revision": 16, "platform": "win32", "torch": "2.14.1", "cuda": "13.4", "triton": "3.9.0", "cutlass": "4.9.0"},
   "rules": {
     "gemm": [
       {"when": {"dtype": "fp16", "n": 1280, "k": 3680, "fp16_accum": true, "m": [113, 144]}, "backend": "triton_atomic", "param": [64, 64, 8]},

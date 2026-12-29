@@ -6,6 +6,7 @@ import cutlass as c
 import cutlass.cute as cute
 import torch
 
+from ..workspace import empty_activation
 from . import element_type
 
 
@@ -161,7 +162,7 @@ def build_snake(width, threads, biased, index_type):
                 h = h + read(bias, col)
             a = read(alpha, col).to(c.Float32)
             z = h.to(c.Float32)
-            wave = cute.math.sin(z * a, fastmath=False)
+            wave = cute.math.sin(z * a, fastmath=True)
             write(y, i, z + wave * wave * reciprocal(a + 1.0e-9))
 
     @cute.jit
@@ -196,7 +197,7 @@ def compile_snake(device, dtype, width, threads, biased, bits):
 
 
 def snake(x, alpha, bias=None, *, threads=64):
-    y = torch.empty_like(x)
+    y = empty_activation(x, *x.shape)
     bits = 32 if x.numel() < 2**31 else 64
     compile_snake(x.device, x.dtype, x.size(-1), threads, bias is not None, bits)(
         x.view(-1),

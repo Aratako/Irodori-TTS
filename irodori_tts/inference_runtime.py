@@ -57,7 +57,7 @@ from .devices import (
 )
 from .generation import generate_latents
 from .guidance import DEFAULT_TAG_SCALE
-from .kernels.flash import prefer_flash_attention
+from .kernels.flash import is_hopper, prefer_flash_attention
 from .lfm_decoder import LFMDecoder
 from .lora import apply_lora_in_place, is_lora_adapter_dir, load_lora_adapter
 from .model import TextToLatentRFDiT
@@ -1408,13 +1408,22 @@ class InferenceRuntime:
                 and self.model_device == self.codec_device
                 and plan.num_candidates == 1
                 and latents.shape[1] <= 512
-                and isinstance(self.codec.model.decoder, LFMDecoder)
             ):
-                graphs = self._graphs_for(plan.req)
-                if graphs is not None:
-                    return graphs.decode(self.codec.model.decoder, latents, [latents.shape[1]])[0][
-                        None
-                    ]
+                decoder = self.codec.model.decoder
+                if isinstance(decoder, LFMDecoder):
+                    graphs = self._graphs_for(plan.req)
+                    if graphs is not None:
+                        return graphs.decode(decoder, latents, [latents.shape[1]])[0][None]
+                elif (
+                    # Longer clips are compute-bound and need larger graph workspaces.
+                    latents.shape[1] <= 15 * FRAMES_PER_SECOND
+                    and self.key.codec_precision in ("fp16", "bf16")
+                    and self.key.codec_deterministic_decode
+                    and is_hopper(self.codec_device)
+                ):
+                    graphs = self._graphs_for(plan.req)
+                    if graphs is not None:
+                        return graphs.decode_dacvae(self.codec, latents)
             return self.codec.decode_latent(latents).cpu()
         # Decode a continuation with one second of its history as left context,
         # then drop that context from the output.

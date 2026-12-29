@@ -2,6 +2,10 @@
 
 import torch
 
+# Profiles and dispatch must use the same boundaries between launch families.
+HOPPER_GLU_LIMITS = (128, 192, 256, 384, 512, 640, 768)
+HOPPER_LONG_PAGED = 768
+
 
 def projection_orders(x, n):
     """Return eligible M-first (0) and N-first (1) schedules, fallback first."""

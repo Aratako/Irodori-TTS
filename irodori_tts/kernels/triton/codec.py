@@ -4,16 +4,26 @@ import torch
 import triton
 import triton.language as tl
 
-from ..workspace import empty_workspace
+from ..workspace import empty_activation
 from . import row_index
 
 
-def empty_activation(x, b, t, c):
-    # The 48 kHz output stage and half-rate 192-channel stage have the same
-    # footprint. Size both for clips up to one minute.
-    if c in (96, 192):
-        return empty_workspace(x, (b, t, c), max_elements=60 * 48000 * 96)
-    return x.new_empty(b, t, c)
+@triton.jit
+def snake_value(x, a):
+    if tl.target_info.is_cuda():
+        # A full libdevice argument reduction spills registers in large
+        # warp-group epilogues. Keep the phase and correction in FP32.
+        z = tl.inline_asm_elementwise(
+            "sin.approx.f32 $0, $1;",
+            constraints="=f,f",
+            args=[a * x],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        z = tl.sin(a * x)
+    return x + z * z / (a + 1.0e-9)
 
 
 @triton.jit
@@ -26,9 +36,7 @@ def _snake(X, A, Bias, Skip, Y, N, C: tl.constexpr, BLOCK: tl.constexpr):
         y = x + tl.load(Skip + i, i < N, 0.0)
     else:
         a = tl.load(A + i % C).to(tl.float32)
-        x = x.to(tl.float32)
-        z = tl.sin(a * x)
-        y = x + z * z / (a + 1.0e-9)
+        y = snake_value(x.to(tl.float32), a)
     tl.store(Y + i, y, i < N)
 
 
@@ -66,20 +74,22 @@ def _upsample(
     batch = tl.program_id(1).to(tl.int64)
     X += batch * T * (2 * C)
     Y += batch * T * (S * C)
-    rows = (pid // (S * C // N) * M + tl.arange(0, M)).to(INDEX)
-    col = pid % (S * C // N) * N + tl.arange(0, N)
+    m = pid // (S * C // N) * M
+    n = pid % (S * C // N) * N
+    rows = (m + tl.arange(0, M)).to(INDEX)
+    col = n + tl.arange(0, N)
     k = tl.arange(0, K)
     acc = tl.full((M, N), 0, tl.float32 if WIDE else tl.float16)
     for i in range(0, 4 * C, K):
-        r = rows - i // (2 * C)
-        idx = r[:, None] * (2 * C) + i % (2 * C) + k[None, :]
+        tap = i // (2 * C)
+        start = i % (2 * C)
+        r = rows - tap
+        idx = r[:, None] * (2 * C) + start + k[None, :]
         a = tl.load(X + idx, (r[:, None] >= 0) & (r[:, None] < T), 0.0)
-        b = tl.load(
-            W + (i % (2 * C) + k[:, None]) * (2 * S * C) + (i // (2 * C)) * S * C + col[None, :]
-        )
+        b = tl.load(W + (start + k[:, None]) * (2 * S * C) + tap * S * C + col[None, :])
         acc = tl.dot(a, b, acc, out_dtype=tl.float32 if WIDE else tl.float16)
     bias = tl.load(B + col % C)
-    y = acc.to(X.dtype.element_ty) + bias[None, :]
+    y = acc.to(Y.dtype.element_ty) + bias[None, :]
     pos = rows[:, None] * (S * C) + col[None, :] - (S // 2) * C
     tl.store(Y + pos, y, (pos >= 0) & (pos < tl.cast(T, INDEX) * S * C))
 
@@ -148,8 +158,7 @@ def _decoder_conv(
         y = y + tl.load(Skip + base + offset, valid, 0.0)
     else:
         a = tl.load(Alpha + col).to(tl.float32)[None, :]
-        z = tl.sin(a * y.to(tl.float32))
-        y = y.to(tl.float32) + z * z / (a + 1.0e-9)
+        y = snake_value(y.to(tl.float32), a)
     tl.store(Y + base + offset, y, valid)
 
 

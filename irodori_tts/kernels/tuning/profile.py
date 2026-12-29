@@ -11,7 +11,7 @@ import torch
 
 SCHEMA = 1
 # Raise this floor only when a kernel revision invalidates exported rules.
-MIN_PROFILE_REVISION = 19
+MIN_PROFILE_REVISION = 24
 FIELDS = {
     "gemm": "dtype m n k fp16_accum",
     "swiglu": "dtype m fp16_accum",
@@ -20,9 +20,10 @@ FIELDS = {
     "duration_modulation": "dtype n",
     "attention": "dtype batch time length heads",
     "paged_attention": "dtype batch time length tokens gated fp16_accum",
-    "upsample": "dtype batch time c stride wide",
+    "modulated_rms": "dtype rows dim update gated",
+    "upsample": "dtype batch time c stride wide activated",
     "conv": "dtype batch time c dilation pointwise wide",
-    "decoder_residual": "dtype batch time c dilation wide",
+    "decoder_residual": "dtype batch time c dilation wide activated",
     "qk": "dtype rows",
     "snake": "dtype rows c biased",
 }
@@ -37,15 +38,23 @@ PARAM_COUNTS = {
         "triton_split": 3,
         "triton_atomic": 3,
     },
-    "swiglu": {"gemm": 0, "triton": 4, "triton_tma": 4, "cutedsl": 4, "cutedsl_tma": 8},
-    "qkvg": {"gemm": 0, "triton": 6, "triton_tma": 6, "cutedsl": 6},
+    "swiglu": {
+        "gemm": 0,
+        "triton": 4,
+        "triton_tma": 4,
+        "sm90_cute": 4,
+        "cutedsl": 4,
+        "cutedsl_tma": 8,
+    },
+    "qkvg": {"gemm": 0, "triton": 6, "triton_tma": 6, "cutedsl": 6, "sm90_cute": 4},
     "duration_readout": {"triton": 1},
     "duration_modulation": {"triton": 1, "torch": 0},
     "attention": {"triton": 3},
     "paged_attention": {"triton": 3, "cutedsl": 1},
-    "upsample": {"triton": 2, "cudnn": 0},
-    "conv": {"triton": 3, "cudnn": 0},
-    "decoder_residual": {"conv": 0, "cutedsl": 0},
+    "modulated_rms": {"cutedsl": 1},
+    "upsample": {"triton": 2, "cutedsl": 2, "cudnn": 0},
+    "conv": {"triton": 3, "cutedsl": 3, "cudnn": 0},
+    "decoder_residual": {"conv": 0, "cutedsl": 0, "sm90_cute": 1},
     "qk": {"triton": 0, "cutedsl": 1},
     "snake": {"triton": 0, "cutedsl": 1},
 }
@@ -118,7 +127,7 @@ def _validate(op, rule):
         if key == "dtype":
             if test not in ("fp16", "bf16"):
                 raise ValueError("Expected fp16 or bf16")
-        elif key in ("fp16_accum", "gated", "wide", "pointwise", "biased"):
+        elif key in ("fp16_accum", "gated", "wide", "pointwise", "biased", "update", "activated"):
             if type(test) is not bool:
                 raise ValueError(f"Expected a boolean for {key}")
         elif isinstance(test, list):
@@ -142,6 +151,8 @@ def _validate(op, rule):
         or any(type(v) is not int or not 0 <= v < 2**31 for v in param)
     ):
         raise ValueError(f"Expected {count} integer parameters for {op}/{backend}")
+    if op in ("swiglu", "qkvg") and backend == "sm90_cute" and param[3] not in (0, 1):
+        raise ValueError("Expected SM90 projection column order 0 or 1")
     if backend in ("triton_split", "triton_atomic") and param[2] < 2:
         raise ValueError("Split-K requires at least two partitions")
 

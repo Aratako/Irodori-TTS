@@ -690,6 +690,61 @@ class RuntimeTests(unittest.TestCase):
             expected = runtime.synthesize(req)
             torch.testing.assert_close(result.audio, expected.audio, atol=1e-5, rtol=1e-5)
 
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0),
+        "requires Hopper",
+    )
+    @torch.inference_mode()
+    def test_dacvae_replay_isolates_padded_rows_and_refreshes_inputs(self):
+        for precision, dtype in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
+            with self.subTest(precision=precision):
+                self._check_dacvae_replay(precision, dtype)
+
+    def _check_dacvae_replay(self, precision, dtype):
+        runtime = self._runtime()
+        runtime.key = RuntimeKey("tiny", "cuda", codec_device="cuda", codec_precision=precision)
+        runtime.model_device = runtime.codec_device = torch.device("cuda")
+        runtime.model.cuda()
+        runtime._can_replay = True
+        runtime._velocity_graphs = runtime._packed_projections = None
+        decoder = torch.nn.Sequential(
+            torch.nn.Conv1d(4, 4, 3, padding=1), torch.nn.ConvTranspose1d(4, 1, 2, stride=2)
+        ).to("cuda", dtype)
+        runtime.codec.model.decoder = decoder
+        runtime.codec.decode_latent = lambda z: decoder(z.transpose(1, 2))
+        lengths = [60, 27, 60, 27, 60]
+        clips = torch.randn(len(lengths), max(lengths), 4, device="cuda", dtype=dtype)
+
+        def decode(x, enabled):
+            req = SamplingRequest(
+                text="input", trim_tail=False, rf_cuda_graph=enabled, mf_cuda_graph=enabled
+            )
+            plans = [
+                SimpleNamespace(
+                    req=req,
+                    num_candidates=1,
+                    decode_mode="batch",
+                    history_latent=[],
+                    target_frames=n,
+                    target_samples=2 * n - i % 2,
+                    stage_timings=[],
+                )
+                for i, n in enumerate(lengths)
+            ]
+            return [
+                audio for _, (audio,) in runtime._decode_requests(plans, x, log_fn=lambda _: None)
+            ]
+
+        with torch.backends.cudnn.flags(enabled=True, deterministic=True):
+            expected = decode(clips, False)
+            changed = decode(-clips, False)
+        self.assertIsNone(runtime._velocity_graphs)
+        original = decode(clips, True)
+        torch.testing.assert_close(original, expected, atol=0, rtol=0)
+        torch.testing.assert_close(decode(-clips, True), changed, atol=0, rtol=0)
+        torch.testing.assert_close(decode(clips, True), original, atol=0, rtol=0)
+        self.assertEqual(len(runtime._velocity_graphs.decoders), 2)
+
     def test_continuation_and_duration_inputs_of_a_request(self):
         runtime = self._runtime()
         # Force 25 frames; inspect that the predictor is called on the additional
