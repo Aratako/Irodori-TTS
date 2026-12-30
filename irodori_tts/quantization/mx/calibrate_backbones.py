@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from irodori_tts.checkpoint import load_tokenizer
-from irodori_tts.kernels.triton.sm12x.mxfp8 import pack
+from irodori_tts.kernels.triton.blackwell.mxfp8 import pack
 from irodori_tts.tokenizer import encode_strict
 from irodori_tts.velocity_graphs import _modernbert
 

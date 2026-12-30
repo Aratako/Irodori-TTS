@@ -4,10 +4,12 @@ import torch
 import triton
 import triton.language as tl
 
-from .. import attention, row_index
-from ..norm import _rms_values
-from ..norm import norm as dense_norm
-from .mxfp8 import _mx_buffers, _smoothing, _store_mx
+from ...mx_layout import mx_buffers, smoothing
+from .. import row_index
+from ..shared import attention
+from ..shared.norm import _rms_values
+from ..shared.norm import norm as dense_norm
+from .mxfp8 import _store_mx
 
 
 @triton.jit
@@ -53,8 +55,8 @@ def norm(x, w, eps, *, mod=False, residual=None, gate=None, mx_weight=None):
     x = x.contiguous()
     d = x.shape[-1]
     assert d % 32 == 0
-    y, scales = _mx_buffers(x, d)
-    smooth = _smoothing(mx_weight, d)
+    y, scales = mx_buffers(x, d)
+    smooth = smoothing(mx_weight, d)
     _norm[(x.numel() // d,)](
         x,
         y,
@@ -98,6 +100,6 @@ def gated_attention(q, gate, mx_weight, *, layout=None, layer=None, half=False, 
             return attention.paged(q[0], layout, layer, gate, y, tile, half, **kwargs)
         return attention.gated_attention(q, *encoder, gate, y, tile, **kwargs)
 
-    y, scales = _mx_buffers(q.view(shape), d)
-    run(y, store=_store_attention, scales=scales, smooth=_smoothing(mx_weight, d))
+    y, scales = mx_buffers(q.view(shape), d)
+    run(y, store=_store_attention, scales=scales, smooth=smoothing(mx_weight, d))
     return y, scales.view(torch.float8_e8m0fnu), shape

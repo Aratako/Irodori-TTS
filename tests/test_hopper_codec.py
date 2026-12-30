@@ -83,7 +83,7 @@ class HopperCodecTests(unittest.TestCase):
 
     @torch.inference_mode()
     def test_mono_unaligned_activated_input(self):
-        from irodori_tts.kernels.cutedsl.sm90.upsample import mono
+        from irodori_tts.kernels.cutedsl.sm90_plus.mono import mono
 
         rng = torch.Generator(device="cuda").manual_seed(87)
         for dtype in (torch.float16, torch.bfloat16):

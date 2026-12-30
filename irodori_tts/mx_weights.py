@@ -1,4 +1,4 @@
-"""Load pre-calibrated SM12x weights directly into inference modules."""
+"""Load pre-calibrated Blackwell weights directly into inference modules."""
 
 from math import ceil
 
@@ -22,10 +22,10 @@ def _take(state, key, shape, dtype, device, optional=False):
 
 def _mlp_weights(up, down):
     """Pair gate and up rows for the 128-column epilogue without requantizing."""
-    from .devices import has_b12x
+    from .devices import has_mx_cute
 
     codes, scales = up[:2]
-    if not has_b12x() or codes.shape != (7360, 1280) or len(down) != 3:
+    if not has_mx_cute() or codes.shape != (7360, 1280) or len(down) != 3:
         return up, down
     smooth = down[2]
     # Swizzled scale rows are split into four runs of 32. Unswizzle
@@ -147,9 +147,9 @@ def load_model(checkpoint, device, attention_precision):
     _load_conditioning(model, state, device)
     model.load_state_dict(state, assign=True)
     model = move_module(model, device=device, dtype=torch.half).eval()
+    model.mx_attention_precision = attention_precision
     if not supports_fused_f16(model):
         raise ValueError("MX inference requires the v5 Small head layout")
-    model.mx_attention_precision = attention_precision
     return model, load_projections(model, packed)
 
 
@@ -177,7 +177,6 @@ def _load_synthesis(model, state):
         layer.register_buffer("mx_data", packed.packed[0], persistent=False)
         layer.register_buffer("mx_scale", packed.packed[1], persistent=False)
         layer.smooth = packed.packed[2]
-        layer.b12x = packed.b12x
         for name, size in (("center", k), ("restore", n)):
             tensor = _take(state, key + "." + name, (size,), torch.half, "cpu")
             layer.register_buffer(name, tensor, persistent=False)

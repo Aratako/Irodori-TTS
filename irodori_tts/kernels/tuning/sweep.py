@@ -6,7 +6,7 @@ import torch
 
 from .. import f16_dispatcher as f16
 from ..flash import is_hopper, prefer_flash_attention
-from ..triton.attention import pack_key_mask
+from ..triton.shared.attention import pack_key_mask
 from . import autotune
 
 # The sampler pads a 25 Hz target to 32 tokens. Several CFG branches can
@@ -123,23 +123,26 @@ class Sweep:
             del kv
             f16.swiglu(x, up, fp16_accum=half)
 
-    def _hopper_qkvg(self, x, weight, attn, keys, values):
+    def _packed_qkvg(self, x, weight, attn, keys, values):
         angle = torch.rand(1, x.size(1), 32, device=self.device)
         return f16.packed_qkvg(x, weight, attn, angle.cos(), angle.sin(), keys, values)
 
-    def hopper_projections(self):
+    def packed_projections(self):
         attn = self._attention_weights()
         weight = self.tensor(7360, 1280)
         qkvg = self.tensor(5120, 1280)
-        shift, scale, gate = self.tensor(3, 1280)
+        hopper = is_hopper(self.device)
+        if hopper:
+            shift, scale, gate = self.tensor(3, 1280)
         for rows in self.packed_rows():
             x = self.tensor(1, rows, 1280)
-            if f16.hopper_cute(self.device):
+            if f16.hopper_cute(self.device) or f16.sm10x_cute(self.device):
                 kv = x.new_empty(2, rows, 1, 20, 64)
-                self._hopper_qkvg(x, qkvg, attn, *kv.unbind())
+                self._packed_qkvg(x, qkvg, attn, *kv.unbind())
             f16.packed_swiglu(x, weight)
-            f16.modulated_rms(x, shift, scale, 1e-6)
-            f16.modulated_rms(x, shift, scale, 1e-6, self.tensor(*x.shape), gate)
+            if hopper:
+                f16.modulated_rms(x, shift, scale, 1e-6)
+                f16.modulated_rms(x, shift, scale, 1e-6, self.tensor(*x.shape), gate)
 
     def paged_attention(self, half=False):
         from ...velocity_graphs import _PackedFrames
@@ -160,7 +163,7 @@ class Sweep:
                 layout.prepare_pages(*self.tensor(2, batch, width, 12, 20, 64), fused=not hopper)
                 # Use the winning projection's actual Q and gate strides.
                 if hopper:
-                    q, gate = self._hopper_qkvg(x, weight, attn, layout.keys, layout.values)
+                    q, gate = self._packed_qkvg(x, weight, attn, layout.keys, layout.values)
                     f16.paged_attention(q.view(tokens, 20, 64), layout, 0, gate)
                     del gate
                 else:
@@ -237,10 +240,13 @@ class Sweep:
                 if c == 768 and is_hopper(self.device):
                     f16.snake(x, self.tensor(2 * c).add_(1))
                 weight = self.tensor(2 * c, 1, 2 * stride, c).permute(0, 3, 1, 2)
-                activated = (c == 96 or (c == 192 and t >= 2048)) and f16.hopper_cute(self.device)
-                post = self.tensor(c).add_(1) if activated else None
+                fuse_up = (c == 96 or (c == 192 and t >= 2048)) and f16.hopper_cute(self.device)
+                fuse_residual = fuse_up or (c in (96, 192) and f16.sm10x_cute(self.device))
+                post = self.tensor(c).add_(1) if fuse_residual else None
                 for wide in (True, False) if both and c != 96 else (True,):
-                    f16.upsample(x, weight, self.tensor(c), wide, next_alpha=post)
+                    f16.upsample(
+                        x, weight, self.tensor(c), wide, next_alpha=post if fuse_up else None
+                    )
                 t *= stride
                 x = self.tensor(1, t, c).transpose(1, 2)
                 bias = self.tensor(c)
@@ -257,7 +263,9 @@ class Sweep:
                 for wide in (True, False) if both and c == 96 else (c in (96, 768),):
                     for dilation in (1, 3, 9):
                         f16.decoder_conv(x, weight, bias, alpha=alpha, dilation=dilation, wide=wide)
-                        if c == 96 or (c == 192 and is_hopper(self.device)):
+                        if c == 96 or (
+                            c == 192 and (is_hopper(self.device) or f16.sm10x_cute(self.device))
+                        ):
                             f16.decoder_residual(
                                 x,
                                 weight,
@@ -292,8 +300,11 @@ def run(device, full, batches=(1,)):
             sweep = Sweep(device, dtype, full, batches)
             if is_hopper(device):
                 print(f"Measuring {dtype} packed QKVG, SwiGLU, RMS and paged attention", flush=True)
-                _run_stage(sweep.hopper_projections)
+                _run_stage(sweep.packed_projections)
                 _run_stage(sweep.paged_attention)
+            elif f16.sm10x_cute(device):
+                print(f"Measuring {dtype} packed QKVG and SwiGLU", flush=True)
+                _run_stage(sweep.packed_projections)
             elif not prefer_flash_attention(device):
                 for half in (
                     (True, False) if full and dtype == torch.float16 else (dtype == torch.float16,)

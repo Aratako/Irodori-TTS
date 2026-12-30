@@ -37,7 +37,7 @@ FIELDS = {
 }
 
 PARAM_COUNTS = {
-    "mxfp8": {"torch": 0, "cutedsl": (1, 8)},
+    "mxfp8": {"torch": 0, "cutedsl": (1, 2, 8)},
     "mx_mlp": {"gemm": 0, "cutedsl": 0},
     "mx_swiglu": {"triton": 0, "cutedsl": 1},
     "int8_attention": {"triton": (3, 4)},
@@ -59,10 +59,18 @@ PARAM_COUNTS = {
         "triton": 4,
         "triton_tma": 4,
         "sm90_cute": 4,
+        "sm10x_cute": 2,
         "cutedsl": 4,
         "cutedsl_tma": 8,
     },
-    "qkvg": {"gemm": 0, "triton": 6, "triton_tma": 6, "cutedsl": 6, "sm90_cute": 4},
+    "qkvg": {
+        "gemm": 0,
+        "triton": 6,
+        "triton_tma": 6,
+        "cutedsl": 6,
+        "sm90_cute": 4,
+        "sm10x_cute": 2,
+    },
     "duration_readout": {"triton": 1},
     "duration_modulation": {"triton": 1, "torch": 0},
     "attention": {"triton": 3},
@@ -70,7 +78,7 @@ PARAM_COUNTS = {
     "modulated_rms": {"cutedsl": 1},
     "upsample": {"triton": 2, "cutedsl": 2, "cudnn": 0},
     "conv": {"triton": 3, "cutedsl": 3, "cudnn": 0},
-    "decoder_residual": {"conv": 0, "cutedsl": 0, "sm90_cute": 1},
+    "decoder_residual": {"conv": 0, "cutedsl": 0, "sm90_cute": 1, "sm10x_cute": 1},
     "qk": {"triton": 0, "cutedsl": 1},
     "snake": {"triton": 0, "cutedsl": 1},
 }

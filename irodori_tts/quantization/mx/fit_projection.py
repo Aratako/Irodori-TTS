@@ -3,7 +3,7 @@
 import torch
 import torch.nn.functional as F
 
-from irodori_tts.kernels.triton.sm12x.mxfp8 import pack
+from irodori_tts.kernels.triton.blackwell.mxfp8 import pack
 
 from .calibrate_backbones import fit
 from .emulation import mx

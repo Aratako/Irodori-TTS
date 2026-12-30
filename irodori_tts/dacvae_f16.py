@@ -5,7 +5,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from .kernels.f16_dispatcher import decoder_residual, hopper_cute, snake, upsample
+from .kernels.f16_dispatcher import decoder_residual, hopper_cute, sm10x_cute, snake, upsample
 from .kernels.flash import is_hopper
 
 
@@ -61,6 +61,7 @@ class ChannelsLastConv(torch.nn.Module):
         return (
             self.fast_upsample
             and x.is_cuda
+            and self.weight is not None
             and x.dtype == self.weight.dtype == self.bias.dtype in (torch.float16, torch.bfloat16)
             and x.device == self.weight.device == self.bias.device
             and x.size(1) == self.weight.size(0)
@@ -80,18 +81,18 @@ class ChannelsLastConv(torch.nn.Module):
             and 0 < x.size(2) < 2**31 // 96 - 64
             and x.transpose(1, 2).is_contiguous()
             and self.weight.is_contiguous(memory_format=torch.channels_last)
-            and hopper_cute(x.device)
+            and (hopper_cute(x.device) or sm10x_cute(x.device))
         )
 
     def forward(self, x, *, bias=True):
         if hasattr(self, "restore"):
-            from .kernels.triton.sm12x.mx_synthesis import synthesis
+            from .kernels.mx_decoder import synthesis
 
             return synthesis(x, self, bias=bias)
         if bias and self._can_upsample(x):
             return upsample(x, self.weight, self.bias, self.wide_upsample)
         if bias and self._can_mono(x):
-            from .kernels.cutedsl.sm90.upsample import mono
+            from .kernels.cutedsl.sm90_plus.mono import mono
 
             return mono(x, self.weight, self.bias)
         fn = F.conv_transpose2d if self.transpose else F.conv2d
@@ -139,7 +140,7 @@ class SnakeResidual(torch.nn.Module):
     def forward(self, x):
         first, conv, second, out = self.block
         if hasattr(conv, "mx_data"):
-            from .kernels.triton.sm12x.mx_decoder import residual
+            from .kernels.mx_decoder import residual
 
             return residual(x, self.block)
         if (
@@ -183,11 +184,14 @@ class _DecoderStage(torch.nn.Module):
     def forward(self, x):
         x = self.block[0](x)
         up, first, middle, last = (self.block[i] for i in (1, 4, 5, 8))
-        # At 192 channels, short grids don't amortize the extra epilogue work.
+        hopper = hopper_cute(x.device)
         if (
-            (up.channels == 192 and x.size(2) < 2048)
-            or not up._can_upsample(x)
-            or not hopper_cute(x.device)
+            not up._can_upsample(x)
+            or not (hopper or sm10x_cute(x.device))
+            # Short Hopper grids don't amortize the upsample epilogue.
+            or (hopper and up.channels == 192 and x.size(2) < 2048)
+            # MX loading replaces the dense residual weights after prepare_codec.
+            or any(hasattr(unit.block[1], "mx_data") for unit in (first, middle, last))
         ):
             x = up(x)
             x = first(x)
@@ -195,8 +199,16 @@ class _DecoderStage(torch.nn.Module):
             return last(x)
 
         # Only the upsample result is reused in place, never the stage input.
-        skip, h = upsample(x, up.weight, up.bias, up.wide_upsample, next_alpha=first.block[0].alpha)
-        del x
+        if hopper:
+            skip, h = upsample(
+                x, up.weight, up.bias, up.wide_upsample, next_alpha=first.block[0].alpha
+            )
+            del x
+        else:
+            # SM10x fuses the next Snake only into the residual kernels.
+            skip = upsample(x, up.weight, up.bias, up.wide_upsample)
+            del x
+            h = first.block[0](skip)
         skip, h = first._after_snake(h, skip, middle.block[0].alpha)
         skip, h = middle._after_snake(h, skip, last.block[0].alpha)
         return last._after_snake(h, skip)
@@ -211,7 +223,7 @@ class _MonoHead(torch.nn.Sequential):
             or activation.alpha.device != x.device
         ):
             return super().forward(x)
-        from .kernels.cutedsl.sm90.upsample import mono
+        from .kernels.cutedsl.sm90_plus.mono import mono
 
         return tail(tanh(mono(x, conv.weight, conv.bias, activation.alpha)))
 

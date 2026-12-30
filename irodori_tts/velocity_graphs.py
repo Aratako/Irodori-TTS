@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from .conditions import CONDITION_NAMES, Conditions
 from .duration_units import DurationTokenLayout, build_duration_token_layout
 from .kernels import fa2, fa3, fa4
-from .kernels.flash import disabled, is_blackwell, is_hopper
+from .kernels.flash import is_blackwell, is_hopper, prefer_flash_attention
 from .kernels.workspace import empty_workspace
 from .layers import half_rotary, masked_mean
 from .lfm_decoder import DECODER_BLOCK, LFMDecoder
@@ -55,26 +55,44 @@ def _capture(graph: torch.cuda.CUDAGraph, pool, fn, *args):
         graph.capture_end()
 
 
+def _bert_attention(backbone, device, width, paged):
+    cfg = backbone.config
+    if paged and is_blackwell(device):
+        from .kernels.f16_dispatcher import sm10x_cute
+
+        if cfg.hidden_size == 64 * cfg.num_attention_heads and sm10x_cute(device):
+            from .kernels.cutedsl.sm10x.attention import modernbert
+
+            return modernbert
+    elif paged and not is_hopper(device):
+        return fa3.varlen
+    if (
+        torch.backends.cuda.is_flash_attention_available()
+        and torch.backends.cuda.flash_sdp_enabled()
+    ):
+        attend = fa2.modernbert(device, width, cfg.sliding_window)
+        if attend is not None:
+            return attend
+    if paged:
+        flash = fa4 if is_blackwell(device) else fa3
+        if flash.usable(device, backbone.dtype):
+            return flash.varlen
+    return None
+
+
 def _modernbert(backbone, ids, mask, *, paged, dense=False):
     """Evaluate the resident ModernBERT layers over right-padded inference rows."""
-    from .kernels.triton.norm import bert_rope
+    from .kernels.triton.shared.norm import bert_rope
 
     rows, width = mask.shape
-    if dense:
-        attend = F.scaled_dot_product_attention
-    elif paged and is_blackwell(ids.device):
-        attend = fa4.varlen
-    elif paged and not is_hopper(ids.device):
-        attend = fa3.varlen
-    else:
-        attend = fa2.modernbert(ids.device, width, backbone.config.sliding_window)
-        if attend is None and paged and fa3.usable(ids.device, backbone.dtype):
-            attend = fa3.varlen
-        if attend is None:
-            hidden = backbone(
-                input_ids=ids, attention_mask=mask, return_dict=True
-            ).last_hidden_state
-            return hidden.masked_fill(~mask[..., None], 0)
+    attend = (
+        F.scaled_dot_product_attention
+        if dense
+        else _bert_attention(backbone, ids.device, width, paged)
+    )
+    if attend is None:
+        hidden = backbone(input_ids=ids, attention_mask=mask, return_dict=True).last_hidden_state
+        return hidden.masked_fill(~mask[..., None], 0)
     if dense:
         positions = torch.arange(width, device=ids.device)[None]
         distance = (positions.T - positions).abs()
@@ -171,7 +189,7 @@ class _PackedFrames:
         self.max_k = max(valid.shape[1], 64 + rows * context)
 
     def prepare_pages(self, keys, values, *, fused=False):
-        from .kernels.f16_dispatcher import hopper_cute
+        from .kernels.f16_dispatcher import native_paged
 
         heads, dim = keys.shape[-2:]
         n = self.take.numel()
@@ -182,17 +200,13 @@ class _PackedFrames:
         self.keys[n:].copy_(keys.view(-1, 1, heads, dim))
         self.values[n:].copy_(values.view(-1, 1, heads, dim))
 
-        # Decide once per graph so the native path never probes or schedules FA3.
-        self.native = (
-            (heads, dim) == (20, 64)
-            and keys.dtype in (torch.float16, torch.bfloat16)
-            and hopper_cute(keys.device)
-        )
+        # Select once so native graphs never probe or schedule external attention.
+        self.native = native_paged(keys.device, keys.dtype, heads, dim)
         if not fused and not self.native and fa3.usable(keys.device, keys.dtype):
             self.metadata = fa3.scheduler(self, heads, dim)
 
     def attend(self, q, k, v, key, value):
-        from .kernels.triton.norm import pack_kv
+        from .kernels.triton.shared.norm import pack_kv
 
         keys, values = pack_kv(k, v, key, value, self.kv)
         return fa2.varlen(q[0], keys, values, self.cu_q, self.cu_k, self.max_q, self.max_k)
@@ -251,6 +265,7 @@ class _Velocity:
         tag_rows: int,
         paged: bool,
         fused: bool,
+        mx_paged: bool,
         model_fp16_accum: bool,
         model_deterministic: bool,
         projections,
@@ -305,6 +320,7 @@ class _Velocity:
                         tag_rows,
                         precision=model.mx_attention_precision,
                         layers=len(model.blocks),
+                        use_paged=mx_paged,
                         fp16_accum=model_fp16_accum,
                         deterministic=model_deterministic,
                     )
@@ -326,7 +342,10 @@ class _Velocity:
         if (
             warmup
             or fused
-            or (model.dtype in (torch.float16, torch.bfloat16) and is_hopper(model.device))
+            or (
+                model.dtype in (torch.float16, torch.bfloat16)
+                and prefer_flash_attention(model.device)
+            )
         ):
             step(project())
         # Always replay the projection before its steps. Its KV storage can then be
@@ -362,27 +381,23 @@ class VelocityGraphs:
         self.model_fp16_accum = model_fp16_accum and model.dtype == torch.float16
         self.model_deterministic = model_deterministic
         flash = not self.fused and model.dtype in (torch.bfloat16, torch.float16)
-        native_paged = False
-        if flash and is_hopper(model.device) and not disabled():
-            from .kernels.f16_dispatcher import hopper_cute
-
-            native_paged = (model.cfg.model_dim, model.cfg.num_heads) == (1280, 20) and hopper_cute(
-                model.device
-            )
-        self.paged = (
-            self.fused
-            or native_paged
-            or (
-                flash
-                and (
-                    fa3.usable(model.device, model.dtype)
-                    or (
-                        model.cfg.model_dim // model.cfg.num_heads == 64
-                        and fa4.usable(model.device, model.dtype)
-                    )
-                )
-            )
+        mx = (
+            hasattr(model, "mx_attention_precision")
+            and torch.cuda.get_device_capability(model.device)[0] == 10
         )
+        paged = False
+        if flash or mx:
+            from .kernels.f16_dispatcher import native_paged
+
+            heads = model.cfg.num_heads
+            dim = model.cfg.model_dim // heads
+            paged = (
+                native_paged(model.device, model.dtype, heads, dim)
+                or fa3.usable(model.device, model.dtype)
+                or (dim == 64 and fa4.usable(model.device, model.dtype))
+            )
+        self.mx_paged = mx and paged
+        self.paged = self.fused or paged
         self.packed = self.paged or (
             flash
             and torch.backends.cuda.is_flash_attention_available()
@@ -451,7 +466,7 @@ class VelocityGraphs:
             else:
                 k, v = projection(state).view(rows, state.size(1), 2, layers, heads, dim).unbind(2)
             if self.fused:
-                from .kernels.triton.norm import norm
+                from .kernels.triton.shared.norm import norm
 
                 k = norm(k, self.context_norm, eps)
             else:
@@ -605,7 +620,7 @@ class VelocityGraphs:
             inputs["text_ids"],
             inputs["text_mask"],
             paged=self.paged,
-            dense=self.fused,
+            dense=self.fused and not self.mx_paged,
         )
         text = m.text_norm(m.text_encoder.project(text, inputs["text_mask"]))
         names = [k for k, enabled in (("voice", has_voice), ("style", has_style)) if enabled]
@@ -623,7 +638,7 @@ class VelocityGraphs:
                 combine("_ids"),
                 combine("_mask"),
                 paged=self.paged,
-                dense=self.fused,
+                dense=self.fused and not self.mx_paged,
             )
             captions = dict(zip(names, states.chunk(len(names)), strict=True))
 
@@ -848,6 +863,7 @@ class VelocityGraphs:
                     tag_rows=tag_rows,
                     paged=self.paged,
                     fused=self.fused,
+                    mx_paged=self.mx_paged,
                     model_fp16_accum=self.model_fp16_accum,
                     model_deterministic=self.model_deterministic,
                     projections=self.projections,

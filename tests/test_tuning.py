@@ -100,6 +100,45 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile.lookup(0, sig(96), (TORCH, CUTE64)), CUTE64)
             self.assertEqual(profile.lookup(0, sig(320), (TORCH, CUTE64)), TORCH)
 
+    def test_sm10x_profile_falls_back_when_winners_are_unavailable(self):
+        gpu = profile.Device("B200", (10, 0), 148)
+        mx = ("mxfp8", "mxfp8", 128, 1280, 3680)
+        stage3 = ("cutedsl", (3,))
+        with self.generated_profile([(mx, TORCH)], gpu):
+            self.assertEqual(profile.lookup(0, mx, (stage3,)), stage3)
+
+    @unittest.skipUnless(importlib.util.find_spec("triton"), "requires Triton")
+    def test_sm10x_projection_ranges_respect_launch_boundaries(self):
+        from irodori_tts.kernels.f16_dispatcher import _sm10x_options
+
+        gpu = profile.Device("B300 SXM6 AC", (10, 3), 148)
+        entries = []
+        for op, rows in (("swiglu", (256, 288, 384, 416)), ("qkvg", (384, 416, 640, 672))):
+            for m in rows:
+                entries.append(((op, "fp16", m, False), _sm10x_options(m, op == "swiglu")[0]))
+            entries.append(((op, "fp16", 1280, False), ("sm10x_cute", (256, 6))))
+
+        with self.generated_profile(entries, gpu):
+            for op in ("swiglu", "qkvg"):
+                # A new bracket must use its own winner, not the previous tile
+                # or the cluster fallback, even just one row past the cutoff.
+                for m in (128, 129, 256, 257, 384, 385, 640, 641, 896, 897, 1279, 1280):
+                    sig = (op, "fp16", m, False)
+                    options = _sm10x_options(m, op == "swiglu")
+                    expected = options[-1] if m == 1280 else options[0]
+                    self.assertEqual(profile.lookup(0, sig, options), expected, sig)
+                    self.assertEqual(profile.lookup(0, sig, options[-1:]), options[-1], sig)
+            self.assertIsNone(profile.lookup(0, ("qkvg", "bf16", 385, False)))
+
+        profile.lookup.cache_clear()
+        with patch.object(profile, "identify", return_value=gpu):
+            for op in ("swiglu", "qkvg"):
+                for dtype in ("fp16", "bf16"):
+                    for m in (128, 257, 272, 385, 400, 641, 656, 897, 1279, 1280):
+                        sig = (op, dtype, m, False)
+                        options = _sm10x_options(m, op == "swiglu")
+                        self.assertIn(profile.lookup(0, sig), options, sig)
+
     def test_atomic_and_deterministic_gemm_ranges_share_boundaries(self):
         def sig(m):
             return ("gemm", "fp16", m, 1280, 3680, True)

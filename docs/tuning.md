@@ -46,52 +46,39 @@ and reuse compatible measurements, so you can rerun an interrupted command.
 For an independent measurement, set `IRODORI_TUNING_CACHE` to a new SQLite
 file before starting.
 
-### MXFP8 on SM12x
+### MXFP8
 
-Both MX sweeps require CUDA 13 and CuTe DSL. Use `--batch-size` as above.
-The quick sweep covers MXFP8 projections, the decoder and both INT8 and MXFP8 Q/K attention.
+Both sweeps require an [MXFP8-compatible GPU](packed_weights.md#mxfp8),
+CUDA 13 and [CuTe DSL](inference.md#cute-dsl). Use `--batch-size` as above.
+For a quick profile, run
 
 ```bash
 python -m irodori_tts.kernels.tuning --tune mx-quick --export ../tuning/mx-quick/my-gpu.json
 ```
 
-For more projection lengths, guidance branches and decoder shapes, run
+For longer clips or a wider range of guidance settings, run
 
 ```bash
 python -m irodori_tts.kernels.tuning --tune mx-full --export ../tuning/mx-full/my-gpu.json
 ```
 
-The MX export includes the FP16 GEMMs that project the decoder's window
-means. They share the `gemm` rule list with the model's dense projections
-and use different weight shapes. To ship both sets of measurements, run
-both full sweeps on the same device and stack, then combine the files in
-a fresh directory.
+To cover FP16, BF16 and MXFP8 in one profile, run both full sweeps on
+the same GPU with the same software and a fresh tuning cache. Use the
+`combined` directory for inference.
 
 ```bash
-python - <<'PY'
-import json
-from pathlib import Path
-
-root = Path("../tuning")
-dense, mx = (json.loads((root / d / "my-gpu.json").read_text()) for d in ("full", "mx-full"))
-for field in ("device", "environment", "schema"):
-    assert dense[field] == mx[field], field
-for op, rules in mx["rules"].items():
-    assert op == "gemm" or op not in dense["rules"]
-    dense["rules"].setdefault(op, []).extend(rules)
-target = root / "combined" / "my-gpu.json"
-target.parent.mkdir(exist_ok=True)
-with target.open("x") as f:
-    json.dump(dense, f, indent=2)
-    f.write("\\n")
-PY
+(
+  set -e
+  export IRODORI_TUNING_CACHE=../tuning/combined.sqlite3
+  python -m irodori_tts.kernels.tuning --tune full --export ../tuning/dense-only/my-gpu.json
+  python -m irodori_tts.kernels.tuning --tune mx-full --export ../tuning/mx-only/my-gpu.json
+  python -m irodori_tts.kernels.tuning --generalize --export ../tuning/combined/my-gpu.json
+)
 ```
 
-To check a packed profile with real inputs, use `profile_inference.py`
-with `--packed-dir` and set both `--model-precision` and `--codec-precision`
-to `mxfp8`. Check both `--attention-precision int8` and
-`--attention-precision mxfp8`. Include a case with a reference, multiple
-candidates, and a duration between the sweep points.
+[Test the profile](#test-before-shipping) with the model and codec
+precisions you plan to use. Include a voice reference, multiple candidates
+and a duration between the sweep points.
 
 ## Using a profile
 

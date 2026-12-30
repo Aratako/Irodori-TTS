@@ -147,7 +147,7 @@ class RuntimeKey:
     model_fp16_accum: bool = True
     decoder_fp16_accum: bool = False
     model_deterministic: bool = True
-    attention_precision: str = "int8"
+    attention_precision: str = "auto"
 
 
 def _right_pad_cat(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
@@ -320,7 +320,7 @@ class InferenceRuntime:
 
             if projections is None:
                 projections = join_projections(model.blocks)
-            if not prefer_flash_attention(model_device):
+            if mx_model or not prefer_flash_attention(model_device):
                 for name in ("speaker_encoder", "prefix_encoder"):
                     encoder = getattr(model, name)
                     if encoder.head_dim == 64:
@@ -1316,25 +1316,41 @@ class InferenceRuntime:
         log_fn: LogFn,
     ) -> Iterator[tuple[RequestPlan, list[torch.Tensor]]]:
         """Keep decode and watermarking in request order, including in low-VRAM mode."""
-        # Bound each decoder call by one clip, including padding or gaps. Keep
-        # candidate and continuation decoding unchanged.
+        # Keep candidate and continuation decoding independent of other requests.
         rows = self.defaults.max_clip_frames // latents.shape[1]
-        if (
-            len(plans) > 1
-            and rows > 1
-            and self.codec_device.type == "cuda"
+        resident = (
+            self.codec_device.type == "cuda"
             and torch.version.cuda is not None
             and not self.key.low_vram
-            and isinstance(self.codec.model.decoder, LFMDecoder)
             and all(p.num_candidates == 1 and not len(p.history_latent) for p in plans)
-        ):
+        )
+        fast = resident and isinstance(self.codec.model.decoder, LFMDecoder)
+        # Full DACVAE becomes compute-bound on long clips. Limit retained graph
+        # workspace and never pad or concatenate convolution inputs.
+        replay_full = (
+            resident
+            and not fast
+            and self.model_device == self.codec_device
+            and latents.shape[1] <= 512
+            and self.key.codec_precision in ("fp16", "bf16", "mxfp8")
+            and self.key.codec_deterministic_decode
+            and torch.cuda.get_device_capability(self.codec_device)[0] == 10
+            and self._replay_enabled(plans[0].req)
+        )
+        if replay_full or (fast and len(plans) > 1 and rows > 1):
             decoder = self.codec.model.decoder
             graphs = None
             if self.model_device == self.codec_device:
                 graphs = self._graphs_for(plans[0].req)
             start = 0
             while start < len(plans):
-                if graphs is not None:
+                if replay_full:
+                    length = plans[start].target_frames
+                    stop = start + 1
+                    limit = min(len(plans), start + min(4, 512 // length))
+                    while stop < limit and plans[stop].target_frames == length:
+                        stop += 1
+                elif graphs is not None:
                     stop = start + 1
                     length = plans[start].target_frames
                     while stop < len(plans):
@@ -1348,7 +1364,9 @@ class InferenceRuntime:
                 timer = start_timer(self.model_device, self.codec_device)
                 lengths = [p.target_frames for p in group]
                 clips = latents[start : start + len(group), : max(lengths)]
-                if graphs is not None:
+                if replay_full:
+                    decoded = graphs.decode_dacvae(self.codec, clips)
+                elif graphs is not None:
                     decoded = graphs.decode(decoder, clips, lengths)
                 else:
                     z = clips.transpose(1, 2).contiguous().to(self.codec_device)

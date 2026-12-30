@@ -5,8 +5,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ...duration_predictor import DURATION_MAX_LOG_RATE
-from ...duration_units import (
+from ....duration_predictor import DURATION_MAX_LOG_RATE
+from ....duration_units import (
     BRACKET_CLOSE_FIRST,
     BRACKET_INSIDE_AFTER,
     BRACKET_OPEN,

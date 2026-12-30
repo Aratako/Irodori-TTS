@@ -4,8 +4,9 @@ import cutlass as c
 from cutlass import cute
 from cutlass.cute.nvgpu import warp
 
-from ..fusions import read, write
-from ..gemm import compile_gemm
+from ... import require_sm12x
+from ..shared.fusions import read, write
+from ..shared.gemm import compile_gemm
 
 
 @cute.jit
@@ -146,6 +147,7 @@ def _store_qkvg(ptr, y, i, j, m, tid, bm: c.Constexpr, bn: c.Constexpr, nthreads
 
 
 def linear(x, weight, tile, *, n_first=False):
+    require_sm12x(x.device)
     n, k = weight.shape
     y = x.new_empty(*x.shape[:-1], n)
     group = (n + tile[1] - 1) // tile[1] if n_first else 1
@@ -155,6 +157,7 @@ def linear(x, weight, tile, *, n_first=False):
 
 
 def qkvg(x, w, attn, positions, kv, tile, *, n_first=False):
+    require_sm12x(x.device)
     b, t, _ = x.shape
     q = x.new_empty(b, t, 20, 64)
     gate = x.new_empty(b, t, 1280)

@@ -4,8 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
-from ..workspace import empty_activation
-from . import row_index
+from ...workspace import empty_activation
+from .. import row_index
 
 
 @triton.jit

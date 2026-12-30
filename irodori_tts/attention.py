@@ -98,14 +98,14 @@ def prefix_key_mask_attention(
     ):
         lengths = key_mask.sum(dim=1, dtype=torch.int32)
         padding = ~key_mask[:, :, None, None]
-        if is_blackwell(q.device) and fa4.load() is not None:
-            used = lengths.clamp_min(1)
-            return fa4.varlen(q, k, v, seqused_q=used, seqused_k=used).masked_fill(padding, 0)
         if (
             torch.backends.cuda.is_flash_attention_available()
             and torch.backends.cuda.flash_sdp_enabled()
         ):
             return fa2.prefix(q, k, v, lengths, padding)
+        if is_blackwell(q.device) and fa4.load() is not None:
+            used = lengths.clamp_min(1)
+            return fa4.varlen(q, k, v, seqused_q=used, seqused_k=used).masked_fill(padding, 0)
     if (
         q.shape[-1] % 8 == 0
         and q.shape[-1] <= 256

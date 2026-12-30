@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import gc
 import time
+from functools import cache
 from importlib.util import find_spec
 
 import torch
 
 RUNTIME_DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
-QK_PRECISIONS = ("int8", "mxfp8", "fp16")
+QK_PRECISIONS = ("auto", "int8", "mxfp8", "fp16")
 RUNTIME_PRECISIONS = (*RUNTIME_DTYPES, "mxfp8")
 
 
@@ -20,7 +21,9 @@ def has_scaled_mm() -> bool:
     )
 
 
-def has_b12x() -> bool:
+@cache
+def has_mx_cute() -> bool:
+    """Check the software stack, independent of the selected Blackwell GPU."""
     return (
         bool(torch.version.cuda)
         and int(torch.version.cuda.split(".")[0]) >= 13
@@ -95,9 +98,11 @@ def default_runtime_device() -> str:
 
 def _precision_requirement(mode: str, device: torch.device) -> str | None:
     if mode == "mxfp8":
-        if not supports_triton_kernels(device) or torch.cuda.get_device_capability(device)[0] != 12:
-            return "an SM12x CUDA GPU with Triton"
-        if not has_b12x() and not has_scaled_mm():
+        if not supports_triton_kernels(device) or torch.cuda.get_device_capability(device)[
+            0
+        ] not in (10, 12):
+            return "an SM10x or SM12x CUDA GPU with Triton"
+        if not has_mx_cute() and not has_scaled_mm():
             return "CUDA 13 with CuTe DSL and apache-tvm-ffi"
     if mode == "bf16" and device.type not in ("cuda", "xpu"):
         return "a CUDA or XPU device"

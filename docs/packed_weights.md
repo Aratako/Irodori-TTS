@@ -53,9 +53,9 @@ Run `python quantize_checkpoint.py --help` for TorchAO weight-only profiles.
 ## MXFP8
 
 Use complete packed files or [calibrate and export them with `quantize_checkpoint.py --quantization mxfp8`](../irodori_tts/quantization/mx/README.md).
-MXFP8 requires an SM12x GPU and Triton. For the CuTe kernels, install CUDA 13,
-CuTe DSL and apache-tvm-ffi. PyTorch's block-scaled `scaled_mm` can also run
-the projections when available.
+MXFP8 requires an NVIDIA Blackwell GPU (SM10x or SM12x) and Triton.
+Install CUDA 13, [CuTe DSL and apache-tvm-ffi](inference.md#cute-dsl)
+unless your PyTorch build supports MXFP8 with `torch.nn.functional.scaled_mm`.
 
 ```bash
 python gradio_app.py --checkpoint ../opt_weights/mxfp8/model.safetensors \

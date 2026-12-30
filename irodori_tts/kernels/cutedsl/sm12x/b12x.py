@@ -50,7 +50,7 @@ from cutlass.cute.nvgpu.warp.mma import Field as WarpField
 from cutlass.memory import SmemAllocator
 from cutlass.tensor_utils import LayoutEnum
 
-from ... import tuning
+from ... import require_sm12x, tuning
 from .swiglu import smoothed_epilogue
 
 
@@ -939,8 +939,26 @@ class DenseGemmKernel:
         return tma_atom, tma_tensor
 
 
+def candidates(m, n, k):
+    # M, N, warp rows and columns, stages, K unroll, N-first traversal, K partitions.
+    tiles = [(64,), (128,), (64, 128, 2, 2, 3, 4, 0, 1), (128, 128, 2, 2, 2, 2, 0, 1)]
+    if m <= 768:
+        tiles.append((64, 64, 2, 2, 4, 2, 1, 1))
+    if m <= 128:
+        tiles.append((32, 64, 2, 2, 4, 2, 1, 1))
+    if m <= 256 and n <= 1280 and k >= 1280:
+        if m <= 128:
+            tiles.append((64, 64, 2, 2, 4, 2, 1, 2))
+        if m <= 64:
+            tiles.append((64, 64, 2, 2, 4, 2, 1, 4))
+        if k >= 3072 and m > 128:
+            tiles.append((64, 128, 2, 2, 3, 4, 0, 2))
+    return tuple(("cutedsl", tile) for tile in tiles)
+
+
 @cache
 def _compile_gemm(device, tile_n, *, glu=False, n_first=False):
+    require_sm12x(device)
     kernel = DenseGemmKernel(tile_n, glu)
     kernel.n_major = kernel.n_major or n_first
     clusters = torch.cuda.get_device_properties(device).multi_processor_count
